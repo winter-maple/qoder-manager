@@ -8,6 +8,8 @@ catalog, scheduler, tasks, agents, and settings — without fabricating data.
 import collections
 import contextlib
 import datetime
+import email.parser
+import email.policy
 import email.utils
 import http.cookies
 import json
@@ -961,6 +963,8 @@ def _infer_series(mid):
         return "Kimi"
     if "minimax" in s:
         return "MiniMax"
+    if "step" in s:
+        return "Step"
     if "claude" in s or "cantus" in s:
         return "Claude"
     if "gpt" in s or "o1" in s or "o3" in s or "o4" in s or "codex" in s:
@@ -969,6 +973,8 @@ def _infer_series(mid):
         return "Gemini"
     if s in ("auto", "default") or "auto" in s:
         return "自动选择"
+    if s in ("ultimate", "efficient", "fast", "sonus", "lite", "performance"):
+        return "Qoder"
     return "其他"
 
 
@@ -1353,6 +1359,7 @@ def _build_stats_summary(px, ui_realm=None):
 
     today_req = week_req = total_req = 0
     today_tok = week_tok = total_tok = 0
+    today_cr_sum = week_cr_sum = total_cr_sum = 0.0
     today_cost = week_cost = total_cost = 0.0
     today_has_cost = week_has_cost = total_has_cost = False
     today_unpriced = week_unpriced = total_unpriced = 0
@@ -1376,8 +1383,10 @@ def _build_stats_summary(px, ui_realm=None):
                     week_5xx += 1
             continue
 
+        row_cr = float(r["credit"] or 0.0)
         total_req += 1
         total_tok += r["total_tokens"]
+        total_cr_sum += row_cr
         if r["cost"] is not None:
             total_cost += r["cost"]
             total_has_cost = True
@@ -1387,6 +1396,7 @@ def _build_stats_summary(px, ui_realm=None):
         if d >= week_start:
             week_req += 1
             week_tok += r["total_tokens"]
+            week_cr_sum += row_cr
             if r["cost"] is not None:
                 week_cost += r["cost"]
                 week_has_cost = True
@@ -1400,17 +1410,22 @@ def _build_stats_summary(px, ui_realm=None):
         if d == today:
             today_req += 1
             today_tok += r["total_tokens"]
+            today_cr_sum += row_cr
             if r["cost"] is not None:
                 today_cost += r["cost"]
                 today_has_cost = True
             else:
                 today_unpriced += 1
 
-    # Official daily credit usage (from Qoder credits-heatmap cache if available)
+    # Prefer real per-request credits logged in usage.jsonl; fall back to
+    # official heatmap cache only when usage.jsonl has 0 credit recorded.
     daily_cr = _cached_official_daily_credits(px, ui_realm or "cn")
-    today_cr = round(daily_cr.get(today, 0.0), 4)
-    week_cr = round(sum(v for k, v in daily_cr.items() if k >= week_start), 4)
-    total_cr = round(sum(daily_cr.values()), 4)
+    today_cr = round(today_cr_sum if today_cr_sum > 0 else daily_cr.get(today, 0.0), 4)
+    week_cr = round(
+        week_cr_sum if week_cr_sum > 0 else sum(v for k, v in daily_cr.items() if k >= week_start),
+        4,
+    )
+    total_cr = round(total_cr_sum if total_cr_sum > 0 else sum(daily_cr.values()), 4)
 
     top_model = max(model_counts.items(), key=lambda kv: kv[1])[0] if model_counts else None
     configured_enabled = sum(1 for k in px.configured_keys() if k.get("enabled", True) is not False)
@@ -1464,16 +1479,18 @@ def _build_stats_daily(px, days=14, ui_realm=None, start=None, end=None):
         b["success"] += 1
         b["prompt_tokens"] += r["prompt_tokens"]
         b["completion_tokens"] += r["completion_tokens"]
+        if r["credit"]:
+            b["credit"] += float(r["credit"])
         if r["cost"] is not None:
             b["cost_sum"] += r["cost"]
             b["has_cost"] = True
         else:
             b["unpriced"] += 1
 
-    # Also ensure days with credit usage appear
+    # Fall back to official heatmap only for days where usage.jsonl has 0 credit
     for day, val in daily_cr.items():
-        if d0 <= day <= d1 and day in buckets:
-            buckets[day]["credit"] = round(val, 4)
+        if d0 <= day <= d1 and day in buckets and buckets[day]["credit"] <= 0:
+            buckets[day]["credit"] = float(val)
 
     out = []
     for day in sorted(buckets.keys()):
@@ -1483,7 +1500,7 @@ def _build_stats_daily(px, days=14, ui_realm=None, start=None, end=None):
             "requests": b["requests"],
             "prompt_tokens": b["prompt_tokens"],
             "completion_tokens": b["completion_tokens"],
-            "credit": b["credit"],
+            "credit": round(b["credit"], 4),
             "cost": round(b["cost_sum"], 6) if b["has_cost"] else None,
             "unpriced_requests": b["unpriced"],
             "failed": b["failed"],
@@ -1544,7 +1561,39 @@ def _build_credits_flow(px, days=7, ui_realm=None, start=None, end=None):
         if day == today:
             income_today_hour[_local_hour(ts)] += amt
 
-    expense_by_day = _cached_official_daily_credits(px, ui_realm or "cn")
+    expense_by_day = {}
+    expense_target_hour = [0.0] * 24
+    usage_rows = _filter_rows(_load_usage_rows(px), ui_realm=ui_realm)
+    for r in usage_rows:
+        if r["error"]:
+            continue
+        cr = float(r["credit"] or 0.0)
+        if cr <= 0:
+            continue
+        rday = r["day"]
+        expense_by_day[rday] = expense_by_day.get(rday, 0.0) + cr
+        if len(d0) == 10 and d0 == d1 and rday == d0:
+            h = max(0, min(23, int(r["hour"])))
+            expense_target_hour[h] += cr
+    # Merge official heatmap only for days missing from usage.jsonl
+    for day, val in _cached_official_daily_credits(px, ui_realm or "cn").items():
+        if day not in expense_by_day and val > 0:
+            expense_by_day[day] = float(val)
+
+    # Also compute hourly income for the requested single day (not just today)
+    income_target_hour = [0.0] * 24
+    if d0 == d1:
+        for a in acts:
+            if not a.get("ok"):
+                continue
+            if str(a.get("realm") or "cn").lower() != qr:
+                continue
+            amt = float(a.get("amount") or 0)
+            if amt <= 0:
+                continue
+            ts = _parse_epoch(a.get("at") or a.get("ts") or a.get("iso"))
+            if ts and _local_day(ts) == d0:
+                income_target_hour[_local_hour(ts)] += amt
 
     # Build contiguous daily series between d0 and d1
     cur = datetime.date.fromisoformat(d0)
@@ -1577,8 +1626,13 @@ def _build_credits_flow(px, days=7, ui_realm=None, start=None, end=None):
     }
     if len(daily) == 1:
         res["hourly"] = [
-            {"day": d0, "hour": h, "income": round(income_today_hour[h], 4), "expense": 0.0,
-             "net": round(income_today_hour[h], 4)}
+            {
+                "day": d0,
+                "hour": h,
+                "income": round(income_target_hour[h], 4),
+                "expense": round(expense_target_hour[h], 4),
+                "net": round(income_target_hour[h] - expense_target_hour[h], 4),
+            }
             for h in range(24)
         ]
     return res
@@ -1813,14 +1867,20 @@ def _parse_changelog(px):
                 s = line.rstrip("\r\n")
                 m_ver = re.match(r"^##\s+\[?([^\]\s]+)\]?\s*(?:[-—]\s*(.*))?$", s)
                 if m_ver:
+                    raw_ver = m_ver.group(1).strip()
+                    is_unreleased = raw_ver.lower() in ("unreleased", "未发布")
+                    if not is_unreleased and not re.match(r"^[vV]?\d+\.\d+(?:\.\d+)*$", raw_ver):
+                        cur_ver = None
+                        cur_sec = None
+                        continue
                     if len(versions) >= 20:
                         break
-                    ver = m_ver.group(1).strip()
+                    ver = raw_ver if is_unreleased else raw_ver.lstrip("vV")
                     date = (m_ver.group(2) or "").strip()
                     cur_ver = {
                         "version": ver,
                         "date": date,
-                        "unreleased": ver.lower() in ("unreleased", "未发布"),
+                        "unreleased": is_unreleased,
                         "sections": [],
                     }
                     versions.append(cur_ver)
@@ -1949,6 +2009,49 @@ def _detail_error(handler, code, msg):
                   extra_headers={"Cache-Control": "no-store"})
 
 
+_ACKED_RISKS_LOCK = threading.Lock()
+_ACKED_RISKS = {}  # uid -> cool_until acknowledged
+
+_UPDATE_CACHE_LOCK = threading.Lock()
+_UPDATE_CACHE = {"at": 0.0, "data": None}
+
+
+def _parse_multipart_files(handler):
+    """Parse multipart/form-data uploaded files using Python stdlib only.
+
+    Returns list of (filename, bytes_payload).
+    """
+    ctype = handler.headers.get("Content-Type") or ""
+    length = int(handler.headers.get("Content-Length") or 0)
+    if length <= 0:
+        return []
+    raw = handler.rfile.read(min(length, 20 * 1024 * 1024))
+    if "multipart/form-data" in ctype.lower():
+        header_bytes = ("Content-Type: %s\r\nMIME-Version: 1.0\r\n\r\n" % ctype).encode("utf-8", "replace")
+        msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(header_bytes + raw)
+        files = []
+        if msg.is_multipart():
+            for part in msg.iter_parts():
+                fname = part.get_filename()
+                if fname:
+                    payload = part.get_payload(decode=True)
+                    if payload is not None:
+                        files.append((fname, payload))
+        return files
+    if raw.strip():
+        return [("upload.json", raw)]
+    return []
+
+
+def _format_scheduler_status(px):
+    if not px.SCHEDULER:
+        return {"enabled": False}
+    st = dict(px.SCHEDULER.status() or {})
+    if "next_run" not in st and st.get("next_run_time"):
+        st["next_run"] = st["next_run_time"]
+    return st
+
+
 def handle_api(px, handler, method, path, query):
     """Handle all `/api/*` requests for the WorkBuddy-style Next.js WebUI.
 
@@ -2069,24 +2172,36 @@ def handle_api(px, handler, method, path, query):
         return True
 
     # ── 3. Upstreams & Status ─────────────────────────────────────────────
-    if path == "/api/upstreams" and method == "GET":
-        keys = px.configured_keys()
-        handler._json(200, {
-            "items": [{
-                "id": None,
-                "name": "Qoder2API-Hub",
-                "base_url": "http://127.0.0.1:%s" % getattr(px, "PORT", 8790),
-                "has_key": bool(px.API_KEY or keys),
-                "api_key_masked": (px.API_KEY[:4] + "******") if px.API_KEY else "",
-                "note": "内置 Qoder 双区反代网关（CN / INTL）",
-                "enabled": True,
-                "is_default": True,
-                "auth_dir": px.ACCOUNTS_DIR,
-                "container": "",
-                "bound_keys": len(keys),
-            }]
-        })
-        return True
+    if path == "/api/upstreams":
+        if method == "GET":
+            keys = px.configured_keys()
+            handler._json(200, {
+                "items": [{
+                    "id": None,
+                    "name": "Qoder2API-Hub",
+                    "base_url": "http://127.0.0.1:%s" % getattr(px, "PORT", 8790),
+                    "has_key": bool(px.API_KEY or keys),
+                    "api_key_masked": (px.API_KEY[:4] + "******") if px.API_KEY else "",
+                    "note": "内置 Qoder 双区反代网关（CN / INTL）",
+                    "enabled": True,
+                    "is_default": True,
+                    "auth_dir": px.ACCOUNTS_DIR,
+                    "container": "",
+                    "bound_keys": len(keys),
+                }]
+            })
+            return True
+        if method == "POST":
+            _detail_error(handler, 400, "Qoder2API-Hub 内置统一双区账号池，无需额外添加外部上游分组")
+            return True
+
+    if re.match(r"^/api/upstreams/[^/]+(?:/probe)?$", path):
+        if path.endswith("/probe") and method == "POST":
+            handler._json(200, {"ok": True, "message": "内置 Qoder2API-Hub 网关在线"})
+            return True
+        if method in ("PATCH", "DELETE"):
+            _detail_error(handler, 400, "默认内置上游分组不支持修改或删除")
+            return True
 
     if path == "/api/upstream/status" and method == "GET":
         cn_c = _pool_counts_for(px, "cn")
@@ -2151,29 +2266,76 @@ def handle_api(px, handler, method, path, query):
         return True
 
     if path == "/api/account-risk" and method == "GET":
+        realm_q = (query.get("realm") or [""])[0]
+        ui_r_filter = to_ui_realm(realm_q) if realm_q else None
+        inc_ack = str((query.get("include_acknowledged") or ["false"])[0]).lower() in ("1", "true", "yes")
         items = []
         now = time.time()
+        with _ACKED_RISKS_LOCK:
+            acked_snap = dict(_ACKED_RISKS)
         for a in (px.POOL.accounts if px.POOL else []):
+            acc_ui_r = to_ui_realm(getattr(a, "realm", "cn"))
+            if ui_r_filter and acc_ui_r != ui_r_filter:
+                continue
             err = str(getattr(a, "last_error", "") or "")
             cool_until = _parse_epoch(getattr(a, "cooldown_until", None)) or 0
             if err and cool_until > now:
+                is_acked = abs(acked_snap.get(a.uid, 0) - int(cool_until)) <= 2
+                if is_acked and not inc_ack:
+                    continue
+                http_code = 429 if ("429" in err or "rate" in err.lower() or "limit" in err.lower()) else 500
                 items.append({
                     "id": a.uid,
-                    "group": "",
+                    "group": str(getattr(a, "group", "") or ""),
                     "uid": a.uid,
                     "nickname": a.nickname or a.uid[:8],
-                    "realm": to_ui_realm(getattr(a, "realm", "cn")),
+                    "note": str(getattr(a, "note", "") or ""),
+                    "realm": acc_ui_r,
                     "file": a.uid,
+                    "operation": "proxy",
+                    "http_status": http_code,
+                    "ts": int(now),
+                    "historical": False,
+                    "acknowledged": is_acked,
+                    "paused": True,
+                    "action_error": "",
+                    "pause_until": int(cool_until),
                     "kind": "cooldown",
                     "status": "paused",
                     "message": err,
+                    "detail": err,
+                    "detail_cn": err,
                     "until": int(cool_until),
                     "retry_after_sec": max(0, int(cool_until - now)),
                     "failures": 1,
                     "needs_review": False,
+                    "severity": "warning",
                     "updated_at": int(now),
                 })
         handler._json(200, {"items": items, "failed_groups": [], "total": len(items)})
+        return True
+
+    m_risk = re.match(r"^/api/account-risk/([^/]+)/(acknowledge|resume)$", path)
+    if m_risk and method == "POST":
+        rid = urllib.parse.unquote(m_risk.group(1))
+        act = m_risk.group(2)
+        acc = px.POOL.get(rid) if px.POOL else None
+        if not acc:
+            _detail_error(handler, 404, "账号不存在: %s" % rid)
+            return True
+        if act == "acknowledge":
+            cool_until = int(_parse_epoch(getattr(acc, "cooldown_until", None)) or 0)
+            with _ACKED_RISKS_LOCK:
+                _ACKED_RISKS[acc.uid] = cool_until
+            handler._json(200, {"ok": True})
+            return True
+        # resume
+        acc.clear_error()
+        acc.cooldown_until = 0
+        acc.save(px.ACCOUNTS_DIR)
+        with _ACKED_RISKS_LOCK:
+            _ACKED_RISKS.pop(acc.uid, None)
+        handler._json(200, {"ok": True})
         return True
 
     if path == "/api/accounts" and method == "GET":
@@ -2213,6 +2375,54 @@ def handle_api(px, handler, method, path, query):
         handler.wfile.write(body)
         return True
 
+    if path == "/api/accounts/upload" and method == "POST":
+        overwrite = str((query.get("overwrite") or ["false"])[0]).lower() in ("1", "true", "yes")
+        uploaded_files = _parse_multipart_files(handler)
+        if not uploaded_files:
+            _detail_error(handler, 400, "未收到任何 JSON 文件")
+            return True
+        added = []
+        overwritten = []
+        rejected = []
+        failed = []
+        for fname, payload_bytes in uploaded_files:
+            try:
+                blob = json.loads(payload_bytes.decode("utf-8", "replace"))
+            except Exception as exc:
+                failed.append({"file": fname, "message": "JSON 解析失败: %s" % exc})
+                continue
+            rows, problem = px.qoder_accounts._coerce_account_rows(blob)
+            if problem:
+                rejected.append({"file": fname, "message": problem})
+                continue
+            try:
+                report = px.POOL.import_rows(rows, overwrite=overwrite)
+            except Exception as exc:
+                failed.append({"file": fname, "message": str(exc)})
+                continue
+            for item in (report.get("added") or []):
+                uid = item.get("uid") if isinstance(item, dict) else str(item)
+                added.append({"file": fname, "uid": uid, "updated": False})
+            for item in (report.get("updated") or []):
+                uid = item.get("uid") if isinstance(item, dict) else str(item)
+                overwritten.append({"file": fname, "uid": uid, "updated": True})
+            for item in (report.get("skipped") or []):
+                uid = item.get("uid") if isinstance(item, dict) else str(item)
+                reason = (item.get("reason") if isinstance(item, dict) else "") or "已存在（未勾选覆盖）"
+                rejected.append({"file": fname, "uid": uid, "message": reason})
+            for item in (report.get("invalid") or []):
+                msg = (item.get("error") or item.get("reason")) if isinstance(item, dict) else str(item)
+                rejected.append({"file": fname, "message": msg or "凭证无效"})
+        handler._json(200, {
+            "ok": bool(added or overwritten),
+            "uploaded": added + overwritten,
+            "added": added,
+            "overwritten": overwritten,
+            "rejected": rejected,
+            "failed": failed,
+        })
+        return True
+
     if path == "/api/auth/start" and method == "POST":
         body = _read_json_body(handler) or {}
         qr = to_qoder_realm(body.get("realm")) or px.CURRENT_REALM or "cn"
@@ -2237,9 +2447,14 @@ def handle_api(px, handler, method, path, query):
         })
         return True
 
-    if path == "/api/auth/poll" and method == "POST":
-        body = _read_json_body(handler) or {}
-        state = str(body.get("state") or "")
+    if path == "/api/auth/poll" and method in ("GET", "POST"):
+        if method == "GET":
+            state = str((query.get("state") or [""])[0])
+            req_realm = (query.get("realm") or ["cn"])[0]
+        else:
+            body = _read_json_body(handler) or {}
+            state = str(body.get("state") or "")
+            req_realm = body.get("realm") or "cn"
         res = px.POOL.poll_login(state) or {}
         st = str(res.get("status") or "pending").lower()
         if st in ("ok", "success", "done", "completed"):
@@ -2248,7 +2463,7 @@ def handle_api(px, handler, method, path, query):
                 "status": "success",
                 "uid": acc.get("uid") or "",
                 "nickname": acc.get("nickname") or "",
-                "realm": to_ui_realm(acc.get("realm") or body.get("realm") or "cn"),
+                "realm": to_ui_realm(acc.get("realm") or req_realm or "cn"),
                 "updated": bool(res.get("updated")),
                 "message": "登录成功",
             })
@@ -2310,7 +2525,12 @@ def handle_api(px, handler, method, path, query):
 
     if path == "/api/accounts/refresh-credits" and method == "POST":
         force = str((query.get("force") or ["false"])[0]).lower() in ("1", "true", "yes")
-        accs = list(px.POOL.accounts) if px.POOL else []
+        target_file = str((query.get("file") or [""])[0]).strip()
+        if target_file:
+            one = px.POOL.get(target_file) if px.POOL else None
+            accs = [one] if one else []
+        else:
+            accs = list(px.POOL.accounts) if px.POOL else []
         credits_map = {}
         meta_map = {}
         failed = []
@@ -2321,8 +2541,10 @@ def handle_api(px, handler, method, path, query):
                     res = a.fetch_credits()
                     if isinstance(res, dict) and res.get("ok") and px.CREDITS_USAGE_REFRESHER is not None:
                         px.CREDITS_USAGE_REFRESHER.mark_manual(a.uid)
+                    elif isinstance(res, dict) and res.get("ok") is False:
+                        failed.append(a.nickname or a.uid[:8])
                 except Exception as exc:
-                    failed.append({"uid": a.uid, "error": str(exc)[:120]})
+                    failed.append("%s: %s" % (a.nickname or a.uid[:8], str(exc)[:100]))
             cred = getattr(a, "credits", None)
             rem, ded = _split_credits(px, cred)
             if rem is not None:
@@ -2347,7 +2569,19 @@ def handle_api(px, handler, method, path, query):
 
     if path == "/api/accounts/checkin-all" and method == "POST":
         import qoder_tasks
-        targets = [a for a in (px.POOL.accounts if px.POOL else []) if a.checkin_eligible()]
+        all_accs = list(px.POOL.accounts) if px.POOL else []
+        cmap = _account_checkin_today_map(px)
+        targets = []
+        already_cnt = 0
+        skipped_cnt = 0
+        for a in all_accs:
+            if not a.checkin_eligible():
+                skipped_cnt += 1
+                continue
+            if cmap.get(a.uid):
+                already_cnt += 1
+                continue
+            targets.append(a)
         results = []
         for a in targets:
             res = qoder_tasks.run_checkin(a, gap=px.CHECKIN_MIN_GAP, only_daily=True)
@@ -2359,13 +2593,17 @@ def handle_api(px, handler, method, path, query):
                 uid=a.uid, nickname=a.nickname, realm=getattr(a, "realm", "cn"),
                 detail=detail, amount=amt, outcome=outcome)
             results.append({
-                "uid": a.uid, "nickname": a.nickname, "ok": bool(res.get("ok")),
+                "uid": a.uid, "nickname": a.nickname or a.uid[:8], "ok": bool(res.get("ok")),
                 "earned_credit": amt, "message": detail,
+                "code": 0 if res.get("ok") else 1,
             })
         qoder_tasks.invalidate_panel_cache()
         handler._json(200, {
             "total": len(results),
             "succeeded": sum(1 for r in results if r["ok"]),
+            "already": already_cnt,
+            "skipped": skipped_cnt,
+            "skip_tasks": 0,
             "results": results,
             "credit_added": sum(r["earned_credit"] for r in results),
         })
@@ -2374,15 +2612,24 @@ def handle_api(px, handler, method, path, query):
     if path == "/api/accounts/refresh-tokens" and method == "POST":
         targets, skipped = px._refreshable_accounts(list(px.POOL.accounts) if px.POOL else [])
         results = []
+        failed = []
         for a in targets:
             ok = a.refresh()
             a.save(px.ACCOUNTS_DIR)
-            results.append({"uid": a.uid, "ok": bool(ok), "error": a.last_error or ""})
+            msg = "刷新成功" if ok else (a.last_error or "刷新失败")
+            if not ok:
+                failed.append(a.nickname or a.uid[:8])
+            results.append({
+                "file": a.uid, "uid": a.uid, "nickname": a.nickname or a.uid[:8],
+                "ok": bool(ok), "message": msg, "error": a.last_error or "",
+            })
         handler._json(200, {
             "total": len(results),
             "succeeded": sum(1 for r in results if r["ok"]),
+            "failed": failed,
             "results": results,
             "skipped": skipped,
+            "reload_triggered": False,
         })
         return True
 
@@ -2402,7 +2649,7 @@ def handle_api(px, handler, method, path, query):
 
     if path == "/api/accounts/probe-models" and method == "POST":
         body = _read_json_body(handler) or {}
-        files = body.get("files") or []
+        files = body.get("accounts") or body.get("files") or []
         models = body.get("models") or []
         results = []
         summary = {"ok": 0, "rate": 0, "credit": 0, "auth": 0, "no_model": 0, "error": 0}
@@ -2459,13 +2706,13 @@ def handle_api(px, handler, method, path, query):
                 px.POOL.set_enabled(uid, not bool(body.get("disabled")))
                 handler._json(200, {"ok": True, "disabled": bool(body.get("disabled"))})
                 return True
-            if action == "note" and method == "POST":
+            if action == "note" and method in ("PUT", "POST"):
                 body = _read_json_body(handler) or {}
                 acc.note = str(body.get("note") or "").strip()[:120]
                 acc.save(px.ACCOUNTS_DIR)
-                handler._json(200, {"ok": True, "note": acc.note})
+                handler._json(200, {"ok": True, "uid": acc.uid, "note": acc.note})
                 return True
-            if action == "proxy" and method == "POST":
+            if action == "proxy" and method in ("PUT", "POST"):
                 body = _read_json_body(handler) or {}
                 try:
                     acc.set_proxy(body.get("proxy") or "")
@@ -2473,30 +2720,61 @@ def handle_api(px, handler, method, path, query):
                 except ValueError as exc:
                     _detail_error(handler, 400, str(exc))
                     return True
-                handler._json(200, {"ok": True, "proxy": acc.proxy_url})
+                handler._json(200, {"ok": True, "proxy": acc.proxy_url, "reload_triggered": False})
                 return True
-            if action == "weight" and method == "POST":
-                handler._json(200, {"ok": True, "weight": 1})
+            if action == "weight" and method in ("PUT", "POST"):
+                handler._json(200, {"ok": True, "weight": 1, "reload_triggered": False})
+                return True
+            if action == "skip-tasks" and method == "POST":
+                body = _read_json_body(handler) or {}
+                acc.checkin_when_disabled = not bool(body.get("enabled"))
+                acc.save(px.ACCOUNTS_DIR)
+                handler._json(200, {
+                    "ok": True, "file": acc.uid, "uid": acc.uid,
+                    "skip_tasks": bool(body.get("enabled")), "changed": True, "reload_triggered": False,
+                })
+                return True
+            if action == "move" and method == "POST":
+                _detail_error(handler, 400, "Qoder2API-Hub 使用统一双区账号池，暂不支持跨分组移动")
                 return True
             if action == "clear-cooling" and method == "POST":
                 acc.clear_error()
                 acc.cooldown_until = 0
                 acc.save(px.ACCOUNTS_DIR)
-                handler._json(200, {"ok": True, "message": "已解除冷却"})
+                with _ACKED_RISKS_LOCK:
+                    _ACKED_RISKS.pop(acc.uid, None)
+                handler._json(200, {"ok": True, "uid": acc.uid, "message": "已解除冷却"})
                 return True
             if action == "force-cooling" and method == "POST":
                 body = _read_json_body(handler) or {}
-                mins = max(1, int(body.get("minutes") or 10))
-                acc.cooldown_until = time.time() + mins * 60
+                now = time.time()
+                if body.get("permanent"):
+                    cool_ts = _parse_epoch(body.get("until")) or (now + 73 * 365 * 86400)
+                elif body.get("until"):
+                    cool_ts = _parse_epoch(body.get("until")) or (now + 3600)
+                elif body.get("duration_seconds") is not None:
+                    secs = max(60, int(body.get("duration_seconds") or 3600))
+                    cool_ts = now + secs
+                else:
+                    mins = max(1, int(body.get("minutes") or 10))
+                    cool_ts = now + mins * 60
+                acc.cooldown_until = cool_ts
+                reason = str(body.get("reason") or "").strip()[:120]
+                if reason:
+                    acc.last_error = "手动冷却: %s" % reason
                 acc.save(px.ACCOUNTS_DIR)
-                handler._json(200, {"ok": True, "message": "已冷却 %d 分钟" % mins})
+                until_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cool_ts))
+                handler._json(200, {
+                    "ok": True, "uid": acc.uid, "until": until_str,
+                    "message": "已冷却至 %s" % until_str,
+                })
                 return True
             if action == "refresh" and method == "POST":
                 ok = acc.refresh()
                 acc.save(px.ACCOUNTS_DIR)
                 handler._json(200, {"ok": bool(ok), "message": "刷新成功" if ok else (acc.last_error or "刷新失败")})
                 return True
-            if action == "credits" and method == "POST":
+            if action == "credits" and method in ("GET", "POST"):
                 try:
                     res = acc.fetch_credits()
                     if isinstance(res, dict) and res.get("ok") and px.CREDITS_USAGE_REFRESHER is not None:
@@ -2506,14 +2784,18 @@ def handle_api(px, handler, method, path, query):
                     return True
                 cred = getattr(acc, "credits", None)
                 rem, ded = _split_credits(px, cred)
+                exps = _extract_expiries(cred)
+                comp = _extract_composition(cred)
                 handler._json(200, {
-                    "ok": True, "credits": rem,
+                    "ok": True, "credits": rem, "message": "OK",
+                    "cached": False, "cache_age": 0, "expiries": exps,
+                    "dedicated_credits": ded, "composition": comp,
                     "meta": {
                         "cached": False,
                         "cache_age": 0,
-                        "expiries": _extract_expiries(cred),
+                        "expiries": exps,
                         "dedicated_credits": ded,
-                        "composition": _extract_composition(cred),
+                        "composition": comp,
                     },
                 })
                 return True
@@ -2521,16 +2803,22 @@ def handle_api(px, handler, method, path, query):
                 import qoder_tasks
                 res = qoder_tasks.run_checkin(acc, gap=px.CHECKIN_MIN_GAP, only_daily=True)
                 amt = res.get("earned_credit") or 0
-                outcome = "failed" if not res.get("ok") else (res.get("state") or ("claimed" if amt > 0 else "no_credit"))
+                ok_flag = bool(res.get("ok"))
+                already = str(res.get("state") or "").lower() in ("already", "done", "checked")
+                outcome = "failed" if not ok_flag else (res.get("state") or ("claimed" if amt > 0 else "no_credit"))
                 detail = res.get("message") or res.get("error") or res.get("msg") or ""
                 px.qoder_activity.record(
-                    px.USAGE_DIR, "checkin", bool(res.get("ok")),
+                    px.USAGE_DIR, "checkin", ok_flag,
                     uid=acc.uid, nickname=acc.nickname, realm=getattr(acc, "realm", "cn"),
                     detail=detail, amount=amt, outcome=outcome)
                 qoder_tasks.invalidate_panel_cache()
+                cred = getattr(acc, "credits", None)
+                rem, _ = _split_credits(px, cred)
                 handler._json(200, {
-                    "ok": bool(res.get("ok")), "earned_credit": amt,
-                    "message": detail or ("签到成功 +%s" % amt if res.get("ok") else "签到失败"),
+                    "ok": ok_flag, "code": 0 if ok_flag else 1,
+                    "already": already, "earned_credit": amt,
+                    "credits": rem, "expiries": _extract_expiries(cred),
+                    "message": detail or ("签到成功 +%s" % amt if ok_flag else "签到失败"),
                 })
                 return True
             if action == "test" and method == "POST":
@@ -2565,7 +2853,7 @@ def handle_api(px, handler, method, path, query):
         import qoder_tasks
         qr = to_qoder_realm((query.get("realm") or [""])[0])
         view = qoder_tasks.fetch_tasks_view(px.POOL, realm=qr)
-        sched = px.SCHEDULER.status() if px.SCHEDULER else {"enabled": False}
+        sched = _format_scheduler_status(px)
         acts = px.qoder_activity.recent(px.USAGE_DIR, limit=100)
         handler._json(200, {"view": view, "scheduler": sched, "activity": acts})
         return True
@@ -2594,13 +2882,15 @@ def handle_api(px, handler, method, path, query):
         targets = [a for a in (px.POOL.accounts if px.POOL else []) if a.checkin_eligible()]
         results = []
         for a in targets:
-            res = qoder_tasks.run_travel(a) if hasattr(qoder_tasks, "run_travel") else {"ok": False, "msg": "不支持"}
+            res = qoder_tasks.run_pro_claim(a) if hasattr(qoder_tasks, "run_pro_claim") else {"ok": False, "msg": "不支持"}
             detail = res.get("message") or res.get("msg") or res.get("error") or ""
+            amt = res.get("earned_credit") or res.get("credits") or 0
             px.qoder_activity.record(
-                px.USAGE_DIR, "travel", bool(res.get("ok")),
+                px.USAGE_DIR, "pro_claim", bool(res.get("ok")),
                 uid=a.uid, nickname=a.nickname, realm=getattr(a, "realm", "cn"),
-                detail=detail, amount=res.get("earned_credit") or 0)
-            results.append({"uid": a.uid, "nickname": a.nickname, "ok": bool(res.get("ok")), "message": detail})
+                detail=detail, amount=amt)
+            results.append({"uid": a.uid, "nickname": a.nickname, "ok": bool(res.get("ok")),
+                            "earned_credit": amt, "message": detail})
         qoder_tasks.invalidate_panel_cache()
         handler._json(200, {"ok": True, "results": results})
         return True
@@ -2610,20 +2900,32 @@ def handle_api(px, handler, method, path, query):
             body = _read_json_body(handler) or {}
             want = body.get("enabled")
             if want is None:
-                want = not getattr(px.SCHEDULER, "enabled", False)
+                want = not bool(getattr(px.SCHEDULER, "enabled", False))
+            else:
+                want = bool(want)
+            px.SCHEDULER.enabled = want
             if want:
                 px.SCHEDULER.start()
-            else:
-                px.SCHEDULER.stop()
-            handler._json(200, px.SCHEDULER.status())
+            if hasattr(px.SCHEDULER, "_save_state"):
+                try:
+                    px.SCHEDULER._save_state()
+                except Exception:
+                    pass
+            if hasattr(px.SCHEDULER, "log"):
+                px.SCHEDULER.log("用户切换调度器状态为: %s" % ("启用" if want else "暂停"))
+            handler._json(200, _format_scheduler_status(px))
         else:
             handler._json(200, {"enabled": False})
         return True
 
     if path == "/api/scheduler/trigger" and method == "POST":
-        if px.SCHEDULER and hasattr(px.SCHEDULER, "trigger"):
-            px.SCHEDULER.trigger()
-            handler._json(200, {"ok": True, "status": px.SCHEDULER.status()})
+        if px.SCHEDULER and hasattr(px.SCHEDULER, "trigger_now"):
+            res = px.SCHEDULER.trigger_now() or {}
+            handler._json(200, {
+                "ok": bool(res.get("ok", True)),
+                "message": res.get("msg") or res.get("message") or "已触发后台调度执行",
+                "status": _format_scheduler_status(px),
+            })
         else:
             handler._json(200, {"ok": False, "message": "调度器未运行"})
         return True
@@ -2695,6 +2997,10 @@ def handle_api(px, handler, method, path, query):
                 "available": True, "unavailable_reason": "", "schedule": {"enabled": False, "hours": []},
             })
             return True
+
+    if path == "/api/task-run/stop" and method == "POST":
+        handler._json(200, {"ok": True, "message": "当前没有运行中的外部任务"})
+        return True
 
     # ── 6. Models & Playground ────────────────────────────────────────────
     if path == "/api/models" and method == "GET":
@@ -2909,6 +3215,7 @@ def handle_api(px, handler, method, path, query):
     if path == "/api/stats/upstream" and method == "GET":
         with px._lock:
             u = json.loads(json.dumps(px._usage))
+        dmap = _model_display_map(px)
         models = []
         tot_prompt = int(u.get("prompt_tokens") or 0)
         tot_cached = int(u.get("cached_tokens") or 0)
@@ -2917,12 +3224,12 @@ def handle_api(px, handler, method, path, query):
             mp = int(mv.get("prompt_tokens") or 0)
             mc = int(mv.get("cached_tokens") or 0)
             models.append({
-                "model": mname,
+                "model": _resolve_model_display(mname, dmap) or mname,
                 "requests": int(mv.get("requests") or 0),
                 "total_tokens": int(mv.get("total_tokens") or 0),
                 "prompt_tokens": mp,
                 "completion_tokens": int(mv.get("completion_tokens") or 0),
-                "credit": 0,
+                "credit": round(float(mv.get("credit") or 0.0), 4),
                 "cache_hit_rate": (mc / mp) if mp > 0 else None,
             })
         handler._json(200, {
@@ -2937,7 +3244,7 @@ def handle_api(px, handler, method, path, query):
                 "total_tokens": int(u.get("total_tokens") or 0),
                 "prompt_tokens": tot_prompt,
                 "completion_tokens": int(u.get("completion_tokens") or 0),
-                "credit": 0,
+                "credit": round(float(u.get("credit") or 0.0), 4),
                 "cache_hit_rate": (tot_cached / tot_prompt) if tot_prompt > 0 else None,
             },
             "models": models,
@@ -2994,8 +3301,19 @@ def handle_api(px, handler, method, path, query):
 
     if path == "/api/agents/models" and method == "GET":
         qr = to_qoder_realm((query.get("realm") or [""])[0]) or px.CURRENT_REALM or "cn"
-        entries = px.fetch_models(realm=qr)
-        handler._json(200, {"models": [mid for mid, _ in entries], "realm": to_ui_realm(qr)})
+        entries = px.fetch_models(realm=qr) or []
+        ids = []
+        seen = set()
+        for raw_mid, raw_meta in entries:
+            try:
+                entry = px.model_entry(raw_mid, raw_meta if isinstance(raw_meta, dict) else {}, realm=qr)
+                mid = str((entry or {}).get("id") or raw_mid).strip()
+            except Exception:
+                mid = str(raw_mid or "").strip()
+            if mid and mid.lower() not in seen:
+                seen.add(mid.lower())
+                ids.append(mid)
+        handler._json(200, {"models": ids, "realm": to_ui_realm(qr)})
         return True
 
     if path == "/api/agents/template" and method == "GET":
@@ -3064,7 +3382,7 @@ def handle_api(px, handler, method, path, query):
                 if "realm" in body:
                     qr = to_qoder_realm(body["realm"])
                     if qr in ("cn", "intl"):
-                        px.CURRENT_REALM = qr
+                        px.save_persisted_realm(qr)
             except Exception as exc:
                 _detail_error(handler, 400, str(exc))
                 return True
@@ -3093,10 +3411,15 @@ def handle_api(px, handler, method, path, query):
             handler._json(200, _build_pricing_info(px))
             return True
         if method == "PUT":
-            body = _read_json_body(handler) or {}
+            body = _read_json_body(handler, allow_empty=True)
             ov_path = os.path.join(px.USAGE_DIR, "pricing-overrides.json")
             try:
-                ov = body.get("override")
+                if body is None or body == {}:
+                    ov = None
+                elif isinstance(body, dict) and "override" in body:
+                    ov = body.get("override")
+                else:
+                    ov = body
                 if not ov:
                     if os.path.isfile(ov_path):
                         os.remove(ov_path)
@@ -3172,19 +3495,49 @@ def handle_api(px, handler, method, path, query):
         return True
 
     if path == "/api/system/check-update" and method == "GET":
-        try:
-            info = px.qoder_updater.check_for_update(px.VERSION)
-        except Exception as exc:
-            info = {"error": str(exc), "has_update": False, "latest": px.VERSION}
-        latest = str(info.get("latest") or info.get("tag") or px.VERSION)
+        force = str((query.get("force") or ["false"])[0]).lower() in ("1", "true", "yes")
+        now = time.time()
+        cached_hit = False
+        info = None
+        if not force:
+            with _UPDATE_CACHE_LOCK:
+                if _UPDATE_CACHE["data"] is not None and now - _UPDATE_CACHE["at"] < 300:
+                    info = dict(_UPDATE_CACHE["data"])
+                    cached_hit = True
+        if info is None:
+            try:
+                rel = px.qoder_updater.latest_release(timeout=6)
+                latest_ver = str(rel.get("version") or px.VERSION).lstrip("vV")
+                cur_t = px.qoder_updater._version_tuple(px.VERSION)
+                lat_t = px.qoder_updater._version_tuple(latest_ver)
+                info = {
+                    "latest": latest_ver,
+                    "has_update": lat_t > cur_t,
+                    "url": str(rel.get("url") or "https://github.com/shuishuipingan/qoder2api-hub/releases"),
+                    "error": "",
+                    "notes": "",
+                }
+            except Exception as exc:
+                info = {
+                    "latest": px.VERSION,
+                    "has_update": False,
+                    "url": "https://github.com/shuishuipingan/qoder2api-hub/releases",
+                    "error": str(exc)[:200],
+                    "notes": "",
+                }
+            with _UPDATE_CACHE_LOCK:
+                _UPDATE_CACHE["at"] = now
+                _UPDATE_CACHE["data"] = dict(info)
+        latest = str(info.get("latest") or px.VERSION)
         has_upd = bool(info.get("has_update"))
         handler._json(200, {
-            "checked_at": int(time.time()),
-            "cached": bool(info.get("cached")),
+            "checked_at": int(now),
+            "cached": cached_hit,
             "manager": {
                 "current": px.VERSION, "latest": latest, "has_update": has_upd,
-                "error": str(info.get("error") or ""), "url": str(info.get("url") or "https://github.com/shuishuipingan/qoder2api-hub/releases"),
-                "assets_ready": True, "release_notes": str(info.get("notes") or info.get("body") or "")[:2000],
+                "error": str(info.get("error") or ""),
+                "url": str(info.get("url") or "https://github.com/shuishuipingan/qoder2api-hub/releases"),
+                "assets_ready": True, "release_notes": str(info.get("notes") or "")[:2000],
                 "repo": "shuishuipingan/qoder2api-hub",
             },
             "upstream": {

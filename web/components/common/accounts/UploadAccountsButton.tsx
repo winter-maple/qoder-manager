@@ -88,7 +88,7 @@ export function UploadAccountsButton({
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = 'accounts.zip';
+      anchor.download = 'qoder-accounts.json';
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();

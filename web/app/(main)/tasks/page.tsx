@@ -178,7 +178,7 @@ export default function TasksPage() {
         <StatCard
           label="后台定时调度"
           value={schedEnabled ? '运行中' : '已暂停'}
-          hint={scheduler.next_run ? `下次执行：${String(scheduler.next_run)}` : '整点自动签到与保活'}
+          hint={(scheduler.next_run_time || scheduler.next_run) ? `下次执行：${String(scheduler.next_run_time || scheduler.next_run)}` : '整点自动签到与保活'}
           icon={Power}
           tone={schedEnabled ? 'success' : 'warning'}
         />

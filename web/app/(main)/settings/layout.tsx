@@ -68,7 +68,9 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   }, []);
 
   const cfg = (values.qoder ?? {}) as Record<string, unknown>;
-  const updateInfo = values.update;
+  const [freshUpdate, setFreshUpdate] = useState<typeof values.update | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const updateInfo = freshUpdate ?? values.update;
 
   // Editable form state synced from server
   const [realm, setRealm] = useState('cn');
@@ -156,6 +158,25 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       notify.err(errText(e));
     } finally {
       setDiagBusy(false);
+    }
+  }
+
+  async function handleCheckUpdate() {
+    setCheckingUpdate(true);
+    try {
+      const res = await systemApi.checkUpdate(true);
+      setFreshUpdate(res);
+      if (res.manager?.error) {
+        notify.warn('版本检测失败', res.manager.error);
+      } else if (res.manager?.has_update) {
+        notify.ok(`发现新版本 v${res.manager.latest}`, `当前版本 v${res.manager.current}`);
+      } else {
+        notify.ok('当前已是最新版本', `v${res.manager?.current || cfg.version || ''}`);
+      }
+    } catch (e) {
+      notify.err(errText(e));
+    } finally {
+      setCheckingUpdate(false);
     }
   }
 
@@ -347,8 +368,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                     )}
                   </p>
                 </div>
-                <Button variant="outline" size="sm" className="rounded-full" onClick={() => void reload()}>
-                  <RefreshCw className="h-3.5 w-3.5" />
+                <Button variant="outline" size="sm" className="rounded-full" disabled={checkingUpdate} onClick={() => void handleCheckUpdate()}>
+                  {checkingUpdate ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
                   重新检测版本
                 </Button>
               </div>

@@ -48,18 +48,18 @@ const PREFIX = '/workbuddy-manager';
 
 /* ── 清单本身 ─────────────────────────────────────────────────── */
 
-check('三节', [...SECTIONS], ['accounts', 'keys', 'models']);
+check('两节', [...SECTIONS], ['accounts', 'models']);
 
 check(
   '每节两项（只有一项就不该叫「二级导航」）',
   SECTIONS.map((s) => SECTION_NAV[s].length),
-  [2, 2, 2],
+  [2, 2],
 );
 
 check(
   '每节第一项是该节的落点，且 href 与节名一致',
   SECTIONS.map((s) => SECTION_NAV[s][0].href),
-  ['/accounts', '/keys', '/models'],
+  ['/accounts', '/models'],
 );
 
 check(
@@ -103,11 +103,11 @@ check(
   [],
 );
 
-check('sectionNavItems 与 SECTION_NAV 一致', sectionNavItems('keys'), SECTION_NAV.keys);
+check('sectionNavItems 与 SECTION_NAV 一致', sectionNavItems('accounts'), SECTION_NAV.accounts);
 
 /* ── isSectionKey ─────────────────────────────────────────────── */
 
-check('isSectionKey 认三节', SECTIONS.map((s) => isSectionKey(s)), [true, true, true]);
+check('isSectionKey 认两节', SECTIONS.map((s) => isSectionKey(s)), [true, true]);
 check(
   'isSectionKey 不认别的',
   ['', 'accounts2', 'Accounts', 'settings', null, undefined, 7, {}, []]
@@ -119,8 +119,7 @@ check(
 
 check('/accounts', at('/accounts'), ['accounts', 'accounts']);
 check('/tasks', at('/tasks'), ['accounts', 'tasks']);
-check('/keys', at('/keys'), ['keys', 'keys']);
-check('/red-packets', at('/red-packets'), ['keys', 'redPackets']);
+check('/keys 认不出（单页无二级导航）', at('/keys'), null);
 check('/models', at('/models'), ['models', 'models']);
 check('/playground', at('/playground'), ['models', 'playground']);
 
@@ -128,7 +127,7 @@ check('/playground', at('/playground'), ['models', 'playground']);
 
 check('/accounts/ 也认', at('/accounts/'), ['accounts', 'accounts']);
 check('/tasks/ 也认', at('/tasks/'), ['accounts', 'tasks']);
-check('/red-packets/// 也认', at('/red-packets///'), ['keys', 'redPackets']);
+check('/playground/// 也认', at('/playground///'), ['models', 'playground']);
 
 /* ── 部署前缀（子路径部署）：前缀由调用方传进来，剥掉后精确匹配 ── */
 
@@ -139,8 +138,8 @@ check(
 );
 check(
   '前缀 + 尾斜杠',
-  at(`${PREFIX}/red-packets/`, PREFIX),
-  ['keys', 'redPackets'],
+  at(`${PREFIX}/playground/`, PREFIX),
+  ['models', 'playground'],
 );
 check(
   '前缀本身不是任何一项',
@@ -217,7 +216,7 @@ check(
     const found = sectionNavFromPath(i.href, '');
     return found ? found.item.href === i.href && found.section === s : false;
   })),
-  [true, true, true, true, true, true],
+  [true, true, true, true],
 );
 
 check(
@@ -226,7 +225,7 @@ check(
     const found = sectionNavFromPath(`${PREFIX}${i.href}`, PREFIX);
     return found ? found.item.href === i.href && found.section === s : false;
   })),
-  [true, true, true, true, true, true],
+  [true, true, true, true],
 );
 
 if (failed > 0) {

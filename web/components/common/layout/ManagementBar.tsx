@@ -822,6 +822,8 @@ export function ManagementBar() {
                     <div className="flex flex-wrap items-center gap-2">
                       <a
                         href="/legacy"
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
                       >
                         <div className="flex items-center gap-2">

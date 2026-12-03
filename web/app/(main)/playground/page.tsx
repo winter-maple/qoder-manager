@@ -41,7 +41,9 @@ const NO_MODELS: ChatModelOption[] = [];
 interface Msg {
   role: 'user' | 'assistant';
   content: string;
-  /** 本条回答的实测消耗（上游 usage.credit） */
+  /** 思考模型流式输出的 reasoning_content */
+  reasoning?: string;
+  /** 本条回答的实测消耗（上游 usage.credits / usage.credit） */
   credit?: number | null;
   tokens?: number;
   /** 是否由流式拼出来的（用于显示光标/反馈按钮） */
@@ -160,6 +162,7 @@ export default function PlaygroundPage() {
       const decoder = new TextDecoder();
       let buf = '';
       let answer = '';
+      let reasoning = '';
       let credit: number | null = null;
       let tokens = 0;
 
@@ -177,17 +180,30 @@ export default function PlaygroundPage() {
           if (!payload || payload === '[DONE]') continue;
           try {
             const obj = JSON.parse(payload);
-            const delta = obj?.choices?.[0]?.delta?.content;
+            const choiceDelta = obj?.choices?.[0]?.delta;
+            const deltaReasoning = choiceDelta?.reasoning_content;
+            const delta = choiceDelta?.content;
+            if (typeof deltaReasoning === 'string' && deltaReasoning) {
+              reasoning += deltaReasoning;
+            }
             if (typeof delta === 'string' && delta) {
               answer += delta;
+            }
+            if ((typeof deltaReasoning === 'string' && deltaReasoning) || (typeof delta === 'string' && delta)) {
               setMsgs((cur) => {
                 const copy = [...cur];
-                copy[copy.length - 1] = {...copy[copy.length - 1], content: answer, done: false};
+                copy[copy.length - 1] = {
+                  ...copy[copy.length - 1],
+                  content: answer,
+                  reasoning: reasoning || undefined,
+                  done: false,
+                };
                 return copy;
               });
             }
             if (obj?.usage) {
-              if (typeof obj.usage.credit === 'number') credit = obj.usage.credit;
+              const rawCredit = obj.usage.credits ?? obj.usage.credit;
+              if (typeof rawCredit === 'number') credit = rawCredit;
               tokens = (obj.usage.prompt_tokens || 0) + (obj.usage.completion_tokens || 0);
             }
           } catch {
@@ -200,7 +216,8 @@ export default function PlaygroundPage() {
         const copy = [...cur];
         copy[copy.length - 1] = {
           role: 'assistant',
-          content: answer || t('playground.emptyAnswer'),
+          content: answer || (reasoning ? '' : t('playground.emptyAnswer')),
+          reasoning: reasoning || undefined,
           credit,
           tokens,
           done: true,
@@ -375,7 +392,20 @@ export default function PlaygroundPage() {
                                 : 'bg-muted',
                           )}
                         >
-                          {m.content || <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                          {m.reasoning && (
+                            <details
+                              open={!m.done && !m.content}
+                              className="mb-2 rounded-xl border border-border/60 bg-background/50 px-2.5 py-1.5 text-[11px] text-muted-foreground"
+                            >
+                              <summary className="cursor-pointer select-none font-medium">
+                                思考过程{!m.done && !m.content ? '…' : ''}
+                              </summary>
+                              <div className="mt-1.5 whitespace-pre-wrap break-words leading-5 opacity-90">
+                                {m.reasoning}
+                              </div>
+                            </details>
+                          )}
+                          {m.content || (!m.reasoning && <Loader2 className="h-3.5 w-3.5 animate-spin" />)}
                           {m.role === 'assistant' && !m.done && m.content && (
                             <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-foreground/50 align-middle" />
                           )}

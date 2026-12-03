@@ -61,6 +61,8 @@ const SERIES_STYLE: Record<string, string> = {
   DeepSeek: 'border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-400',
   Kimi: 'border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-400',
   MiniMax: 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400',
+  Step: 'border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-400',
+  Qoder: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
   腾讯混元: 'border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-400',
   自动选择: 'border-border bg-muted text-muted-foreground',
 };

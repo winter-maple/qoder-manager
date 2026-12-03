@@ -612,7 +612,7 @@ export default function LogsPage() {
               <TableHead className="whitespace-nowrap text-[11px] text-muted-foreground">
                 {t('logs.colCost')}
               </TableHead>
-              <TableHead className="pr-4 text-[11px] text-muted-foreground">速率 / {t('metric.paid')}</TableHead>
+              <TableHead className="pr-4 text-[11px] text-muted-foreground">{t('metric.paid')} / {t('stats.tokensPerSec')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -737,14 +737,16 @@ export default function LogsPage() {
                   )}
                 </TableCell>
                 <TableCell className="pr-4 text-xs tabular-nums">
-                  {typeof l.credit === 'number' ? (
-                    <span className={l.credit > 0 ? 'text-amber-600 dark:text-amber-400' : ''}>
+                  {typeof l.credit === 'number' && l.credit > 0 ? (
+                    <span className="text-amber-600 dark:text-amber-400">
                       {fmtCredit(l.credit)}
                     </span>
                   ) : typeof l.tokens_per_sec === 'number' && l.tokens_per_sec > 0 ? (
                     <span className="text-emerald-600 dark:text-emerald-400">
                       {l.tokens_per_sec.toFixed(1)} t/s
                     </span>
+                  ) : typeof l.credit === 'number' ? (
+                    <span>{fmtCredit(l.credit)}</span>
                   ) : (
                     <span className="text-muted-foreground/70" title={t('logs.noCreditTitle')}>—</span>
                   )}

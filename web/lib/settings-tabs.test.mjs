@@ -39,10 +39,9 @@ function check(name, got, want) {
 /* ── 清单本身 ─────────────────────────────────────────────────── */
 
 check(
-  '清单就是这 10 项，顺序固定（导航顺序 = 路由顺序 = i18n 键顺序）',
+  '清单就是这 5 项，顺序固定（导航顺序 = 路由顺序 = i18n 键顺序）',
   SETTINGS_TABS,
-  ['upstream', 'proxy', 'models', 'users', 'tokens', 'system', 'watchdog',
-   'backup', 'changelog', 'about'],
+  ['upstream', 'models', 'system', 'changelog', 'about'],
 );
 
 check('清单里没有重复项', new Set(SETTINGS_TABS).size, SETTINGS_TABS.length);
@@ -79,11 +78,11 @@ const pathCases = [
   ['/settings/models', 'models'],
   ['/settings/changelog', 'changelog'],
   // export 模式开了 trailingSlash，客户端拿到的可能带尾斜杠
-  ['/settings/users/', 'users'],
-  ['/settings/users///', 'users'],
+  ['/settings/system/', 'system'],
+  ['/settings/system///', 'system'],
   // 子路径部署（basePath 前缀）：判据是「匹配后缀」，所以前缀是什么都不影响
-  ['/workbuddy-manager/settings/tokens', 'tokens'],
-  ['/workbuddy-manager/settings/tokens/', 'tokens'],
+  ['/workbuddy-manager/settings/about', 'about'],
+  ['/workbuddy-manager/settings/about/', 'about'],
   // 不在设置页 / 没有子路径 / 子路径不是已知 Tab
   ['/settings', null],
   ['/settings/', null],

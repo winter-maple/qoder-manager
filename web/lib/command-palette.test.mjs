@@ -39,16 +39,11 @@ function check(name, got, want) {
 /** 测试用的假翻译：只认下面这张表，认不出就把键原样返回（于是漏翻译会显形） */
 const STUB = {
   'nav.dashboard': '总览', 'nav.accounts': '账号', 'nav.tasks': '任务', 'nav.keys': '密钥',
-  'nav.redPackets': '红包', 'nav.models': '模型', 'nav.playground': '测试台',
-  'nav.stats': '统计', 'nav.logs': '日志', 'nav.traces': '轨迹',
-  'nav.security': '安全', 'nav.settings': '设置',
+  'nav.agents': '智能体', 'nav.models': '模型', 'nav.playground': '测试台',
+  'nav.stats': '统计', 'nav.logs': '日志', 'nav.settings': '设置',
   'nav.groupOverview': '总览', 'nav.groupOps': '运营', 'nav.groupGovernance': '治理',
-  'settings.tabUpstream': '上游配置', 'settings.tabProxy': '代理',
-  'settings.tabModels': '模型映射',
-  'settings.tabUsers': '用户', 'settings.tabTokens': '令牌', 'settings.tabSystem': '系统',
-  'settings.tabWatchdog': '页面监控',
-  'settings.tabBackup': '数据备份',
-  'settings.tabChangelog': '更新日志', 'settings.tabAbout': '关于',
+  'settings.tabUpstream': '上游配置', 'settings.tabModels': '模型映射',
+  'settings.tabSystem': '系统', 'settings.tabChangelog': '更新日志', 'settings.tabAbout': '关于',
 };
 const t = (key) => STUB[key] ?? key;
 
@@ -90,7 +85,7 @@ check(
 // 剩下的是「只在底栏里出现、任何零依赖模块里都没有」的页面。这里写死它们，
 // 是为了让「多出来的那一项」变成失败；它们与底栏是否一致由 Python 守卫比对
 // （那边能从 ManagementBar.tsx 里解析出真实的 dockItems）。
-const DOCK_ONLY = ['/dashboard', '/stats', '/logs', '/traces', '/security', '/settings'];
+const DOCK_ONLY = ['/dashboard', '/keys', '/agents', '/stats', '/logs', '/settings'];
 
 check(
   '不在 section-nav / settings-tabs 里的项，正好是那 6 个底栏专属页',
@@ -102,15 +97,15 @@ check(
 );
 
 check(
-  '被吸收的三页紧跟在它们所属的那一节后面（扫一眼就能看出归属）',
-  NAV_COMMANDS.map((c) => c.href).filter((h) => ['/tasks', '/red-packets', '/playground'].includes(h)),
-  ['/tasks', '/red-packets', '/playground'],
+  '被吸收的两页紧跟在它们所属的那一节后面（扫一眼就能看出归属）',
+  NAV_COMMANDS.map((c) => c.href).filter((h) => ['/tasks', '/playground'].includes(h)),
+  ['/tasks', '/playground'],
 );
 
 check(
   '被吸收的页面的 groupKey 是它所属的那一节（不是「运营」那种更粗的分组）',
-  ['/tasks', '/red-packets', '/playground'].map((h) => byHref.get(h).groupKey),
-  ['nav.accounts', 'nav.keys', 'nav.models'],
+  ['/tasks', '/playground'].map((h) => byHref.get(h).groupKey),
+  ['nav.accounts', 'nav.models'],
 );
 
 /* ── navCommands：翻译 ────────────────────────────────────────── */
@@ -153,8 +148,8 @@ check('归属提示也参与匹配（「测试台」的归属是「模型」，�
 check('大小写不敏感', ids(matchCommands(nav, 'DASHBOARD')), ['/dashboard']);
 check('中英混排：中文名 + 英文关键词', ids(matchCommands(nav, '密钥 key')), ['/keys']);
 check('搜不到就是空', ids(matchCommands(nav, 'zzz')), []);
-check('多个词是 AND（不是 OR）：「设置」只在归属里，「用户」在名字里',
-      ids(matchCommands(nav, '设置 用户')), ['/settings/users']);
+check('多个词是 AND（不是 OR）：「设置」只在归属里，「系统」在名字里',
+      ids(matchCommands(nav, '设置 系统')), ['/settings/system']);
 check('多词 AND 不会退化成 OR', ids(matchCommands(nav, '设置 zzz')), []);
 
 // 排序：用一个自造清单，各项档次不同/相同，直接看顺序。
@@ -176,21 +171,19 @@ check('同分时按清单原顺序（不依赖 sort 的实现）',
 
 /* ── matchCommands：归一化（分隔符） ──────────────────────────── */
 
-check('redpackets 能搜到「红包」（写作 red-packets）',
-      ids(matchCommands(nav, 'redpackets')), ['/red-packets']);
-check('red packets 也一样', ids(matchCommands(nav, 'red packets')), ['/red-packets']);
-check('red-packets 也一样', ids(matchCommands(nav, 'red-packets')), ['/red-packets']);
-check('路径可直接搜（/settings/tokens）',
-      ids(matchCommands(nav, 'settings/tokens')), ['/settings/tokens']);
+check('路径可直接搜（/settings/system）',
+      ids(matchCommands(nav, 'settings/system')), ['/settings/system']);
+check('路径分隔符归一化（settings system）',
+      ids(matchCommands(nav, 'settings system')), ['/settings/system']);
 
 /* ── matchCommands：排序稳定性与纯度 ─────────────────────────── */
 
 check('同一次输入两次给同一个顺序（否则列表在眼前跳）',
       ids(matchCommands(nav, '设置')), ids(matchCommands(nav, '设置')));
 
-check('「设置」能搜到设置页与它的 8 个 Tab',
+check('「设置」能搜到设置页与它的 Tab',
       ids(matchCommands(nav, '设置')).includes('/settings') &&
-      ids(matchCommands(nav, '设置')).includes('/settings/users'),
+      ids(matchCommands(nav, '设置')).includes('/settings/system'),
       true);
 
 check('不改动入参', (() => {

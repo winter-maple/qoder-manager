@@ -24,9 +24,7 @@ import {
   ArrowDown,
   RotateCcw,
   Snowflake,
-  Sparkles,
   StickyNote,
-  Scale,
   ListX,
   FolderInput,
   TriangleAlert,
@@ -82,12 +80,10 @@ import {AddAccountDialog} from '@/components/common/accounts/AddAccountDialog';
 import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsButton';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
-import {AccountWeightDialog} from '@/components/common/accounts/AccountWeightDialog';
 import {MoveAccountDialog} from '@/components/common/accounts/MoveAccountDialog';
 import {UpstreamFormDialog} from '@/components/common/upstreams/UpstreamFormDialog';
 import {AccountCoolingDialog} from '@/components/common/accounts/AccountCoolingDialog';
 import {AccountModelLimitsDialog} from '@/components/common/accounts/AccountModelLimitsDialog';
-import {AccountTaskDialog} from '@/components/common/accounts/AccountTaskDialog';
 import {ReloginQueueDialog} from '@/components/common/accounts/ReloginQueue';
 import {ModelProbeDialog} from '@/components/common/accounts/ModelProbeDialog';
 import {AccountRiskWarnings} from '@/components/common/accounts/AccountRiskWarnings';
@@ -173,13 +169,8 @@ export default function AccountsPage() {
   // 备注编辑（issue #67）：记的是**哪个账号**而不是布尔——弹窗要以该账号当前的
   // 备注为初值，否则会拿上一个账号的内容去保存。
   const [noteTarget, setNoteTarget] = useState<Account | null>(null);
-  // 权重弹窗的目标账号（issue #187）：与备注分开两个弹窗 —— 备注存本端库，
-  // 权重写上游账号文件，混在一起容易让人以为「改了不用重启」。
-  const [weightTarget, setWeightTarget] = useState<Account | null>(null);
   const [coolingTarget, setCoolingTarget] = useState<Account | null>(null);
   const [modelLimitTarget, setModelLimitTarget] = useState<Account | null>(null);
-  // 活动任务（单账号执行成长任务）的目标账号；null = 对话框关闭
-  const [taskTarget, setTaskTarget] = useState<Account | null>(null);
   /** 账号 × 模型主动探测（issue #270） */
   const [probeOpen, setProbeOpen] = useState(false);
   const [busyFile, setBusyFile] = useState<string | null>(null);
@@ -1371,48 +1362,6 @@ export default function AccountsPage() {
         >
           <StickyNote className={'h-3.5 w-3.5 ' + (a.note ? 'text-amber-600 dark:text-amber-400' : '')} />
         </Button>
-        {/* 手写权重（issue #187）：上游选号的乘数，默认 1。
-            与备注同一类「账号元数据」，所以挨着放；但它是**写上游账号文件**的，
-            改完要重载上游才生效——弹窗里写清了这一点。设过权重（≠1）时图标染成
-            主题色，否则一眼看不出这个号被特殊对待过。 */}
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7 rounded-md"
-          title={`${t('accounts.weight')}${a.weight ? ' ×' + a.weight : ''}`}
-          disabled={busy}
-          onClick={() => setWeightTarget(a)}
-        >
-          <Scale
-            className={
-              'h-3.5 w-3.5 ' + (a.weight ? 'text-primary' : '')
-            }
-          />
-        </Button>
-        {/* 不参与定时任务（issue #437）：只停任务、不退池。企业账号不支持签到
-            （上游恒 400/10001），「临时停用」会把转发一起停掉，这个开关才是
-            「保留转发、静音任务」的那一档。写的是上游 auth 文件，改完重载生效。 */}
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7 rounded-md"
-          title={a.skip_tasks ? t('accounts.skipTasksDisable') : t('accounts.skipTasksEnable')}
-          disabled={busy}
-          onClick={() => run(
-            a.file,
-            () => accountApi.setSkipTasks(a.file, a.skip_tasks !== true, groupId),
-            a.skip_tasks ? t('accounts.skipTasksSavedOff') : t('accounts.skipTasksSavedOn'),
-          )}
-        >
-          <ListX
-            className={
-              'h-3.5 w-3.5 ' + (a.skip_tasks ? 'text-primary' : '')
-            }
-          />
-        </Button>
-        {/* 临时停用 / 启用（issue #21、#45）。放在最前：它是最轻的「止血」动作——
-            某个号在拖后腿（一直失败、触发风控）时，先停用它比删掉更合适
-            （删除会丢凭证、只能重新扫码；停用是可逆的）。 */}
         {(!off || viaBit) && canCheckin && (
           <Button
             variant="ghost"
@@ -1433,23 +1382,6 @@ export default function AccountsPage() {
                                t('accounts.opDone'))}
           >
             {checkinDone ? <Check className="h-3.5 w-3.5" /> : <Gift className="h-3.5 w-3.5" />}
-          </Button>
-        )}
-        {/* 活动任务（单账号）：与「任务」页的一键执行是同一套（调用上游
-            task_runner.py），区别是只对这一个账号跑 —— 池子里某个号想单独
-            补一轮任务时，不必把全部账号再跑一遍。国际版不适用 CN 任务中心
-            （脚本自己会 skip），所以与签到按钮同一个可见条件。
-            分组账号同样可用（issue #274）：脚本通过 WB2A_AUTHS 读该分组的目录。 */}
-        {(!off || viaBit) && canCheckin && (
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 rounded-md"
-            title={t('accounts.taskRun')}
-            disabled={busy}
-            onClick={() => setTaskTarget(a)}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
           </Button>
         )}
         {(!off || viaBit) && (
@@ -2190,13 +2122,6 @@ export default function AccountsPage() {
         onSaved={reloadAll}
         upstreamId={groupId}
       />
-      <AccountWeightDialog
-        account={weightTarget}
-        open={weightTarget !== null}
-        onOpenChange={(open) => { if (!open) setWeightTarget(null); }}
-        onSaved={reloadAll}
-        upstreamId={groupId}
-      />
       <AccountCoolingDialog
         account={coolingTarget}
         open={coolingTarget !== null}
@@ -2208,14 +2133,6 @@ export default function AccountsPage() {
         account={modelLimitTarget}
         open={modelLimitTarget !== null}
         onOpenChange={(open) => { if (!open) setModelLimitTarget(null); }}
-      />
-      <AccountTaskDialog
-        account={taskTarget}
-        upstreamId={groupId}
-        groupName={groups.find((g) => g.id === groupId)?.name ?? ''}
-        open={taskTarget !== null}
-        onOpenChange={(open) => { if (!open) setTaskTarget(null); }}
-        onFinished={reloadAll}
       />
       {probeOpen && (
         <ModelProbeDialog
