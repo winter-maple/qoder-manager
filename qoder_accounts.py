@@ -1833,13 +1833,101 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _opener_for_request(*, follow_redirects=True):
-    """每请求现建 opener：代理 = 当前环境变量（空 = 直连）。
+def validate_proxy_url(raw):
+    """校验账号级代理 URL，返回 (规范化值, 错误说明)。
+
+    合法取值：
+      - 空串 / None       -> ("", "")，继承全局环境变量代理
+      - "direct" / "none" -> ("direct", "")，显式直连（绕过全局环境变量代理）
+      - http://host:port 或 https://host:port（支持可选认证信息）
+    非法协议（如 stdlib 不支持的 socks5://）、缺主机、非法端口、空白控制字符一律拒绝。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return "", ""
+    if text.lower() in ("direct", "none"):
+        return "direct", ""
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
+        return text, "proxy URL must not contain whitespace or control characters"
+    parsed = urllib.parse.urlsplit(text)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return text, "unsupported proxy scheme %r (only http:// or https:// is supported)" % (scheme or "")
+    if not parsed.hostname:
+        return text, "proxy URL is missing hostname"
+    try:
+        port = parsed.port
+    except ValueError:
+        return text, "proxy URL has an invalid port"
+    if port is not None and not (1 <= port <= 65535):
+        return text, "proxy port out of range (1-65535)"
+    return text, ""
+
+
+def sanitize_proxy_url(raw):
+    """脱敏代理 URL（隐藏密码与 query/path），用于日志和面板展示。"""
+    text = str(raw or "").strip()
+    if not text or text.lower() in ("direct", "none"):
+        return text.lower() if text else ""
+    try:
+        p = urllib.parse.urlsplit(text)
+        if not p.scheme or not p.hostname:
+            return "<invalid-proxy>"
+        host = ("[%s]" % p.hostname) if ":" in p.hostname else p.hostname
+        try:
+            port_part = (":%d" % p.port) if p.port else ""
+        except ValueError:
+            return "<invalid-proxy>"
+        auth = "***@" if (p.username is not None or p.password is not None) else ""
+        return "%s://%s%s%s" % (p.scheme.lower(), auth, host, port_part)
+    except Exception:
+        return "<invalid-proxy>"
+
+
+ENCRYPTED_ACCOUNT_FIELDS = ("accessToken", "refreshToken", "personalToken")
+
+
+def encrypt_accounts_enabled():
+    """QD_ENCRYPT_ACCOUNTS=1 时，落盘 accounts/*.json 用 Windows DPAPI 加密凭证字段。"""
+    raw = str(os.environ.get("QD_ENCRYPT_ACCOUNTS") or "").strip().lower()
+    return raw in ("1", "on", "true", "yes", "enable", "enabled")
+
+
+_ACCOUNT_PROXY_CTX = threading.local()
+
+
+class _AccountProxyScope(object):
+    """线程局部账号代理作用域：让账号名下所有 http_json 调用走同一代理。"""
+
+    def __init__(self, account):
+        self._account = account
+        self._prev = None
+
+    def __enter__(self):
+        self._prev = getattr(_ACCOUNT_PROXY_CTX, "proxy_map", None)
+        _ACCOUNT_PROXY_CTX.proxy_map = self._account.effective_proxy_map()
+        return _ACCOUNT_PROXY_CTX.proxy_map
+
+    def __exit__(self, *exc):
+        _ACCOUNT_PROXY_CTX.proxy_map = self._prev
+        return False
+
+
+def account_proxy_scope(account):
+    return _AccountProxyScope(account)
+
+
+def _opener_for_request(*, follow_redirects=True, proxy_map=None):
+    """每请求现建 opener：代理 = 显式 proxy_map > 账号线程作用域 > 全局环境变量（空 = 直连）。
 
     「现建」是对 #27 固化行为的修复——默认 opener（urllib.request.urlopen）
     首次使用时缓存代理配置；本函数让每次请求看到的环境变化立即生效。
     """
-    proxies = _proxy_map_from_env()
+    if proxy_map is None:
+        scoped = getattr(_ACCOUNT_PROXY_CTX, "proxy_map", None)
+        proxies = _proxy_map_from_env() if scoped is None else dict(scoped)
+    else:
+        proxies = dict(proxy_map)
     redirects = _VpcRedirectHandler() if follow_redirects else _NoRedirectHandler()
     return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), redirects)
 
@@ -1864,7 +1952,8 @@ def upstream_clock_skew(timeout=4.0):
 
 
 def http_json(url, data=None, method=None, headers=None, timeout=30,
-              retries=3, backoff=1.0, log=None, *, follow_redirects=True):
+              retries=3, backoff=1.0, log=None, *, follow_redirects=True,
+              proxy_map=None):
     """urlopen + json decode with retries. 所有 openapi 调用统一走这里。"""
     validate_public_http_url(url)
     attempts = max(1, int(retries or 1))
@@ -1877,7 +1966,11 @@ def http_json(url, data=None, method=None, headers=None, timeout=30,
             headers=headers or {},
         )
         try:
-            opener = _opener_for_request(follow_redirects=follow_redirects)
+            if proxy_map is None:
+                opener = _opener_for_request(follow_redirects=follow_redirects)
+            else:
+                opener = _opener_for_request(follow_redirects=follow_redirects,
+                                             proxy_map=proxy_map)
             with opener.open(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:
@@ -1946,9 +2039,11 @@ class Account(object):
         with _VPC_LOCK:
             _VPC_ACCOUNTS.add(self)
         self.platform = str(data.get("platform") or "CLI")
-        self.access_token = str(data.get("accessToken") or "")
-        self.refresh_token = str(data.get("refreshToken") or "")
-        self.personal_token = str(data.get("personalToken") or "")
+        from qoder_sign import unprotect_secret_str
+        self.access_token = unprotect_secret_str(str(data.get("accessToken") or ""))
+        self.refresh_token = unprotect_secret_str(str(data.get("refreshToken") or ""))
+        self.personal_token = unprotect_secret_str(str(data.get("personalToken") or ""))
+        self.proxy_url, self.proxy_error = validate_proxy_url(data.get("proxyUrl"))
         self.expires_at = normalize_epoch(data.get("expiresAt"))
         self.added_at = data.get("addedAt") or time.time()
         self.source = str(data.get("source") or "oauth")
@@ -2049,7 +2144,7 @@ class Account(object):
         return not name.endswith("." + VPC_DOMAIN_SUFFIX)
 
     def to_dict(self):
-        return {
+        out = {
             "uid": self.uid,
             "nickname": self.nickname,
             "group": self.group,
@@ -2081,9 +2176,33 @@ class Account(object):
             "organizationName": self.organization_name,
             "note": self.note,
         }
+        if self.proxy_url:
+            out["proxyUrl"] = self.proxy_url
+        return out
+
+    def set_proxy(self, raw):
+        """设置并校验账号独立代理；非法时抛 ValueError（不修改原值）。"""
+        norm, err = validate_proxy_url(raw)
+        if err:
+            raise ValueError(err)
+        self.proxy_url = norm
+        self.proxy_error = ""
+        return self.proxy_url
+
+    def effective_proxy_map(self):
+        """返回该账号生效的代理映射；配置非法时 fail-closed 抛错（绝不静默直连）。"""
+        if self.proxy_error:
+            raise ValueError("invalid account proxy (fail-closed): %s" % self.proxy_error)
+        if self.proxy_url == "direct":
+            return {}
+        if self.proxy_url:
+            return {"http": self.proxy_url, "https": self.proxy_url}
+        return _proxy_map_from_env()
 
     def inference_eligible(self):
-        """能否接推理流量：启用 + 有凭证（历史语义，未改）。"""
+        """能否接推理流量：启用 + 有凭证 + 代理配置合法（非法代理 fail-closed 拒选）。"""
+        if self.proxy_error:
+            return False
         return bool(self.enabled and self.access_token)
 
     def checkin_eligible(self):
@@ -2091,10 +2210,9 @@ class Account(object):
 
         与推理口径解耦：只要凭证在，禁用账号也可以照常签到（账号级白拿的
         每日奖励），前提是该账号显式打开了「暂停期间仍签到」。
-        凭证失效（无 access_token）一律不参与——signin 必然失败，还会用退化
-        响应覆盖余额快照。过期判定由调用方（调度器 stale_uids）负责。
+        凭证失效（无 access_token）或代理配置非法（fail-closed）一律不参与。
         """
-        if not self.access_token:
+        if not self.access_token or self.proxy_error:
             return False
         return bool(self.enabled or self.checkin_when_disabled)
 
@@ -2205,9 +2323,11 @@ class Account(object):
             # （面板 /accounts 的数据源）漏了——保存后当场能看见，15 秒后
             # 轮询覆盖就消失。纯展示字段，加进来没有副作用。
             "note": self.note,
+            "proxyUrl": sanitize_proxy_url(self.proxy_url),
+            "proxyError": self.proxy_error,
         }
 
-    def save(self, directory):
+    def save(self, directory, *, encrypt=None):
         base = Path(directory).resolve()
         base.mkdir(parents=True, exist_ok=True)
         safe_uid = re.sub(r"[^A-Za-z0-9_-]", "_", str(self.uid or "")).strip("_ ")
@@ -2219,12 +2339,20 @@ class Account(object):
         tmp = base / (name + ".tmp")
         if not (path.is_relative_to(base) and tmp.is_relative_to(base)):
             raise ValueError("invalid path for account save")
+        payload = self.to_dict()
+        use_enc = encrypt_accounts_enabled() if encrypt is None else bool(encrypt)
+        if use_enc:
+            from qoder_sign import protect_secret_str
+            for field in ENCRYPTED_ACCOUNT_FIELDS:
+                val = payload.get(field)
+                if val:
+                    payload[field] = protect_secret_str(val)
         # 并发保护：/tasks 面板接口会并行刷新同一账号的多个字段（credits/plan/…），
         # 每个都可能触发 save；同一 tmp 路径被两个线程同时写会落出坏 JSON。
         with _SAVE_LOCK:
             if getattr(self, "_superseded", False):
                 return str(path)  # obsolete refresh cannot overwrite endpoint edits
-            tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                            encoding="utf-8")
             os.replace(tmp, path)
         self.path = str(path)
@@ -2236,7 +2364,7 @@ class Account(object):
 
     # -- 健康与冷却 --------------------------------------------------------
     def ready(self, model=None):
-        if not self.enabled or not self.access_token:
+        if not self.enabled or not self.access_token or self.proxy_error:
             return False
         if self.cooldown_until > time.time():
             return False
@@ -2732,8 +2860,9 @@ class Account(object):
             "User-Agent": self.realm_config().get("ua") or CLIENT_UA,
         }
         try:
-            data = http_json(url, data=json.dumps(payload).encode(), method="POST",
-                             headers=headers, timeout=30)
+            with account_proxy_scope(self):
+                data = http_json(url, data=json.dumps(payload).encode(), method="POST",
+                                 headers=headers, timeout=30)
         except urllib.error.HTTPError as exc:
             try:
                 body = exc.read().decode("utf-8", "replace")
@@ -3019,9 +3148,10 @@ class Account(object):
             url = base + path
             tried += 1
             try:
-                return http_json(url, method=method, headers=headers,
-                                 data=data, timeout=timeout,
-                                 retries=retries), 200, ""
+                with account_proxy_scope(self):
+                    return http_json(url, method=method, headers=headers,
+                                     data=data, timeout=timeout,
+                                     retries=retries), 200, ""
             except urllib.error.HTTPError as exc:
                 body = ""
                 try:
@@ -3086,10 +3216,11 @@ class Account(object):
                 and getattr(self, "machine_headers_state", "") == MACHINE_HEADERS_OMITTED \
                 and not _machine_minimal_disabled():
             try:
-                q2 = http_json(self.realm_config()["openapi"] + PATH_CAMPAIGNS,
-                               method="GET",
-                               headers=self.desktop_headers(minimal=True),
-                               timeout=15, retries=1)
+                with account_proxy_scope(self):
+                    q2 = http_json(self.realm_config()["openapi"] + PATH_CAMPAIGNS,
+                                   method="GET",
+                                   headers=self.desktop_headers(minimal=True),
+                                   timeout=15, retries=1)
             except Exception:
                 q2 = None
             if isinstance(q2, dict) and q2.get("showCampaign"):
@@ -3190,8 +3321,9 @@ class Account(object):
         cfg = self.realm_config()
         url = cfg["openapi"] + (PATH_CAMPAIGN_REWARD % campaign_id)
         try:
-            return http_json(url, method="GET", headers=self.desktop_headers(),
-                             timeout=20, retries=1)
+            with account_proxy_scope(self):
+                return http_json(url, method="GET", headers=self.desktop_headers(),
+                                 timeout=20, retries=1)
         except Exception as exc:
             return {"error": str(exc)}
 
@@ -3210,8 +3342,9 @@ class Account(object):
         try:
             headers = self.desktop_headers()
             headers["Content-Type"] = "application/json"
-            r = http_json(url, data=b"{}", method="POST",
-                          headers=headers, timeout=20, retries=1)
+            with account_proxy_scope(self):
+                r = http_json(url, data=b"{}", method="POST",
+                              headers=headers, timeout=20, retries=1)
         except urllib.error.HTTPError as exc:
             try:
                 body = exc.read().decode("utf-8", "replace")
@@ -3679,8 +3812,9 @@ class Account(object):
         if not self._credits_source_allowed(host):
             return None  # 忽略公网或其它实例遗留的额度来源缓存。
         try:
-            body = http_json(host + path, method="GET", headers=self.headers(),
-                             timeout=20, retries=0)
+            with account_proxy_scope(self):
+                body = http_json(host + path, method="GET", headers=self.headers(),
+                                 timeout=20, retries=0)
         except Exception:
             return None
         norm = normalize_quota_payload(body, self.realm)
@@ -3708,15 +3842,17 @@ class Account(object):
         url = cfg["openapi"] + PATH_QUOTA
         hint = ""
         try:
-            q = http_json(url, method="GET", headers=self.headers(), timeout=30)
+            with account_proxy_scope(self):
+                q = http_json(url, method="GET", headers=self.headers(), timeout=30)
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 # issue #40：403 常见于 WAF/出口被拦、或令牌区域标记错误。
                 # 先用**桌面端同款头**重试一次（官方客户端会用这套），仍失败
                 # 再给出可操作说明——不再把裸 403 当唯一信息。
                 try:
-                    q = http_json(url, method="GET",
-                                  headers=self.desktop_headers(), timeout=30)
+                    with account_proxy_scope(self):
+                        q = http_json(url, method="GET",
+                                      headers=self.desktop_headers(), timeout=30)
                 except Exception as exc2:
                     # issue #141：默认端点失败 -> 主动探测一次（限 6 个候选），
                     # 命中就立刻改用新端点，别让 INTL 用户一直看到 0/0。
@@ -3936,8 +4072,9 @@ class Account(object):
         cfg = self.realm_config()
         url = cfg["openapi"] + PATH_PLAN
         try:
-            p = http_json(url, method="GET", headers=self.headers(), timeout=15,
-                          retries=1)
+            with account_proxy_scope(self):
+                p = http_json(url, method="GET", headers=self.headers(), timeout=15,
+                              retries=1)
         except Exception:
             return self.plan
         name = str(p.get("plan_tier_name") or p.get("user_type") or "")
@@ -3952,8 +4089,9 @@ class Account(object):
         cfg = self.realm_config()
         url = cfg["openapi"] + PATH_PRO_ELIGIBILITY
         try:
-            m = http_json(url, method="GET", headers=self.headers(), timeout=15,
-                          retries=1)
+            with account_proxy_scope(self):
+                m = http_json(url, method="GET", headers=self.headers(), timeout=15,
+                              retries=1)
             return True, bool(m.get("eligible"))
         except urllib.error.HTTPError as exc:
             if exc.code in (404, 403, 410):
@@ -3967,8 +4105,9 @@ class Account(object):
         cfg = self.realm_config()
         url = cfg["openapi"] + PATH_PRO_CLAIM
         try:
-            m = http_json(url, data=b"{}", method="POST", headers=self.headers(),
-                          timeout=15, retries=1)
+            with account_proxy_scope(self):
+                m = http_json(url, data=b"{}", method="POST", headers=self.headers(),
+                              timeout=15, retries=1)
         except urllib.error.HTTPError as exc:
             try:
                 body = exc.read().decode("utf-8", "replace")
@@ -4418,6 +4557,9 @@ class AccountPool(object):
                     account.last_checkin = existing.last_checkin
                 if not account.personal_token and existing.personal_token:
                     account.personal_token = existing.personal_token
+                if not account.proxy_url and existing.proxy_url:
+                    account.proxy_url = existing.proxy_url
+                    account.proxy_error = existing.proxy_error
                 self.accounts[self.accounts.index(existing)] = account
             else:
                 self.accounts.append(account)
@@ -5528,4 +5670,29 @@ def normalise_import_row(row, realm=None, group=None):
         "organizationName": str(pick("organizationName") or ""),
         "lastError": "",
         "cooldownUntil": 0.0,
+        "proxyUrl": str(pick("proxyUrl") or "").strip(),
     }
+
+
+def encrypt_accounts_in_dir(directory):
+    """用 Windows DPAPI 原地加密 accounts/ 下所有账号文件的凭证字段，返回处理数。"""
+    if os.name != "nt":
+        raise OSError("Windows DPAPI credential encryption is only available on Windows")
+    pool = AccountPool(directory)
+    pool.load()
+    count = 0
+    for acc in pool.accounts:
+        acc.save(directory, encrypt=True)
+        count += 1
+    return count
+
+
+def decrypt_accounts_in_dir(directory):
+    """将 accounts/ 下 DPAPI 加密的账号文件还原为明文（便于跨机迁移），返回处理数。"""
+    pool = AccountPool(directory)
+    pool.load()
+    count = 0
+    for acc in pool.accounts:
+        acc.save(directory, encrypt=False)
+        count += 1
+    return count

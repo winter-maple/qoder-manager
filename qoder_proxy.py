@@ -57,6 +57,8 @@ import qoder_anthropic_web
 
 # issue #116：把宿主日志注入 anthropic 模块（它自己只 import 标准库）
 import qoder_catalog
+import qoder_fingerprint
+import qoder_http_pool
 import qoder_keepalive
 import qoder_images
 import qoder_cache
@@ -68,6 +70,7 @@ import qoder_pricing
 import qoder_settings
 import qoder_session_cache
 import qoder_sign
+import qoder_traffic_guard
 import qoder_updater
 import qoder_webtools
 import qoder_web_response
@@ -75,6 +78,8 @@ from qoder_sign import qoder_encode, SESSIONS
 from qoder_accounts import (get_realm_config, gateway_candidates,
                             local_vm_status)
 from pathlib import Path
+
+_ORIG_URLOPEN = urllib.request.urlopen
 
 VERSION = "1.10.4"
 
@@ -7846,7 +7851,9 @@ def note_queue_observation(scope, detail=None, success=False):
         _queue_observation_prune(now)
         if success:
             _QUEUE_OBSERVATIONS.pop(scope, None)
+            _ADAPTIVE_THROTTLE.note_success()
             return
+        _ADAPTIVE_THROTTLE.note_queue()
         item = _QUEUE_OBSERVATIONS.get(scope)
         if item is None or now - item["last"] > _QUEUE_OBSERVATION_GAP:
             item = {"first": now, "count": 0}
@@ -8203,6 +8210,12 @@ def env_report():
         "identity_cached": os.path.exists(ident),
         "clock_skew_s": _CLOCK_SKEW["seconds"],
         "traffic_guard": _traffic_guard_mode() or "auto",
+        "adaptive_throttle": qoder_traffic_guard.adaptive_throttle_enabled(
+            _traffic_guard_mode()),
+        "cosy_version": qoder_sign.COSY_VERSION,
+        "cosy_version_source": getattr(qoder_sign, "COSY_VERSION_SOURCE", "default"),
+        "machine_salt_active": bool(qoder_fingerprint.get_install_salt()),
+        "accounts_encrypted": qoder_accounts.encrypt_accounts_enabled(),
     }
 
 
@@ -9068,6 +9081,9 @@ def _traffic_guard_mode():
     return ""
 
 
+_ADAPTIVE_THROTTLE = qoder_traffic_guard.AdaptiveThrottle()
+
+
 def _team_guard_on(account):
     forced = _traffic_guard_mode()
     if forced == "on":
@@ -9082,51 +9098,66 @@ def _team_guard_on(account):
     return _is_team_account(account)
 
 
+def _pop_pending_soft_lease(account):
+    """取回本线程刚由 _team_acquire 登记的软放行租约 ID（一次性消费）。"""
+    pending = getattr(_CLIENT_CTX, "pending_soft_lease", None)
+    _CLIENT_CTX.pending_soft_lease = None
+    if isinstance(pending, tuple) and len(pending) == 2 and pending[0] is account:
+        return pending[1]
+    return None
+
+
 def _team_acquire(account, model=""):
-    """拿一个团队账号租约（并发闸门 + 最小间隔）。拿不到返回 None（fail-open）。"""
+    """拿一个账号并发租约（并发闸门 + 最小间隔 + 自适应节流 + 有上限软放行）。
+
+    主租约返回非空租约 ID；超时进入有上限软放行时把软租约登记在线程上下文并返回
+    None（保持既有 fail-open 约定，由 open_upstream 取出并在响应关闭时释放）；
+    触及软放行硬上限时抛出 TrafficGuardRejected。
+    """
+    _CLIENT_CTX.pending_soft_lease = None
     if not _team_guard_on(account):
         return None
     try:
-        now = time.time()
-        gap = _team_min_gap()
-        with account._team_lock:
-            # 过期租约（>10min）视为泄漏，惰性清理，避免异常路径永久占坑
-            account.team_leases = {k: v for k, v in
-                                   (getattr(account, "team_leases", {}) or {}).items()
-                                   if now - v < 600}
-            last = float(getattr(account, "team_last_start", 0) or 0)
-        wait = max(0.0, last + gap - now)
-        if wait > 0:
-            time.sleep(min(wait, 5.0) + random.uniform(0, 0.12))
-        deadline = time.time() + float(os.environ.get("QD_TEAM_WAIT_SECS") or 30)
-        limit = _team_max_concurrency()
-        while True:
-            with account._team_lock:
-                if len(getattr(account, "team_leases", {})) < limit:
-                    lid = uuid.uuid4().hex
-                    account.team_leases[lid] = time.time()
-                    account.team_last_start = time.time()
-                    return lid
-            if time.time() >= deadline:
-                if not _TEAM_GUARD_LOG["warned_wait"]:
-                    _TEAM_GUARD_LOG["warned_wait"] = True
-                    log("team guard: concurrency limit %d reached for %s - "
-                        "proceeding without lease (issue #56)"
-                        % (limit, account.uid[:8]), level="WARN", tag="chat")
-                return None
-            time.sleep(0.05)
+        wait_secs = float(os.environ.get("QD_TEAM_WAIT_SECS") or 30)
+    except Exception:
+        wait_secs = 30.0
+    t_enabled = qoder_traffic_guard.adaptive_throttle_enabled(_traffic_guard_mode())
+
+    def _on_warn(kind, eff_limit, active, hard_cap):
+        if kind == "soft":
+            if not _TEAM_GUARD_LOG["warned_wait"]:
+                _TEAM_GUARD_LOG["warned_wait"] = True
+                log("team guard: concurrency limit %d reached for %s - "
+                    "using bounded soft lease (%d/%d)"
+                    % (eff_limit, account.uid[:8], active, hard_cap),
+                    level="WARN", tag="chat")
+        else:
+            log("team guard: hard concurrency cap %d/%d reached for %s - rejecting with 429"
+                % (active, hard_cap, account.uid[:8]), level="WARN", tag="chat")
+
+    try:
+        lid, is_soft = qoder_traffic_guard.acquire_lease(
+            account,
+            base_limit=_team_max_concurrency(),
+            base_gap=_team_min_gap(),
+            wait_secs=wait_secs,
+            soft_mult=qoder_traffic_guard.soft_limit_multiplier(),
+            throttle=_ADAPTIVE_THROTTLE,
+            throttle_enabled=t_enabled,
+            log_warn=_on_warn,
+        )
+        if is_soft:
+            _CLIENT_CTX.pending_soft_lease = (account, lid)
+            return None
+        return lid
+    except qoder_traffic_guard.TrafficGuardRejected:
+        raise
     except Exception:
         return None
 
 
 def _team_release(account, lease):
-    if not lease or account is None:
-        return
-    try:
-        with account._team_lock:
-            (getattr(account, "team_leases", {}) or {}).pop(lease, None)
-    except Exception:
-        pass
+    qoder_traffic_guard.release_lease(account, lease)
 
 
 def _team_note_client(account):
@@ -9160,18 +9191,29 @@ def _team_note_client(account):
 
 
 class _TeamLeaseResp(object):
-    """把响应包一层：关闭/退出时释放团队租约（issue #56）。"""
+    """把响应包一层：流式迭代期间周期心跳续租，关闭/退出时释放租约（issue #56）。"""
+
+    _HEARTBEAT_INTERVAL = 30.0
 
     def __init__(self, resp, account, lease):
         self._resp = resp
         self._account = account
         self._lease = lease
+        self._last_touch = time.monotonic()
+
+    def _maybe_touch(self):
+        now = time.monotonic()
+        if now - self._last_touch >= self._HEARTBEAT_INTERVAL:
+            self._last_touch = now
+            qoder_traffic_guard.touch_lease(self._account, self._lease)
 
     def __getattr__(self, name):
         return getattr(self._resp, name)
 
     def __iter__(self):
-        return iter(self._resp)
+        for chunk in self._resp:
+            self._maybe_touch()
+            yield chunk
 
     def __enter__(self):
         return self
@@ -9482,6 +9524,8 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
 
         # issue #56：团队账号的并发闸门 + 最小间隔（非团队账号直接返回 None）
         _team_lease = _team_acquire(account, model)
+        if _team_lease is None:
+            _team_lease = _pop_pending_soft_lease(account)
         _team_note_client(account)
 
         # ---- 发起请求（瞬时上游故障同账号快速重试） ----
@@ -9498,11 +9542,21 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 req = urllib.request.Request(chat_url,
                                              data=encoded.encode("utf-8"),
                                              method="POST", headers=headers)
+                _ADAPTIVE_THROTTLE.note_request()
+                _acct_proxy_map = account.effective_proxy_map()
                 if qoder_accounts.is_configured_vpc_host(
                         urllib.parse.urlsplit(chat_url).hostname):
-                    resp = qoder_accounts._opener_for_request().open(req, timeout=600)
-                else:
+                    with qoder_accounts.account_proxy_scope(account):
+                        resp = qoder_accounts._opener_for_request().open(req, timeout=600)
+                elif urllib.request.urlopen is not _ORIG_URLOPEN:
+                    # 单元测试打桩 urllib.request.urlopen 时保持兼容
                     resp = urllib.request.urlopen(req, timeout=600)
+                elif qoder_http_pool.pool_enabled():
+                    resp = qoder_http_pool.open_request(
+                        req, timeout=600, proxy_map=_acct_proxy_map)
+                else:
+                    resp = qoder_accounts._opener_for_request(
+                        proxy_map=_acct_proxy_map).open(req, timeout=600)
                 break
             except urllib.error.HTTPError as exc:
                 try:
@@ -9644,6 +9698,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
             for note, msg in blame:
                 note(msg)
             account.note_success(model=model)
+            _ADAPTIVE_THROTTLE.note_success()
             if qoder_keepalive.enabled() and only_account is None:
                 # 缓存保温：登记这条刚成功的真实对话（默认关闭，见
                 # qoder_keepalive 模块说明）。配套 issue：上游隐式前缀缓存
@@ -9683,6 +9738,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 raise exc
             if exc.code == 429:
                 note_risk("rate", detail)
+                _ADAPTIVE_THROTTLE.note_rate()
                 account.note_error("HTTP 429 (model throttled)", model=model,
                                    cooldown=60)
                 # task-74 三族之一：账号级软限流退避（连续才涨；单号池不接，
@@ -12147,6 +12203,10 @@ class Handler(BaseHTTPRequestHandler):
                 "quality": quality_snapshot(),
                 "image_preflight": qoder_images.status(),
                 "analytics_cache": _USAGE_REPORT_CACHE.status(),
+                "adaptive_throttle": _ADAPTIVE_THROTTLE.snapshot(
+                    enabled=qoder_traffic_guard.adaptive_throttle_enabled(
+                        _traffic_guard_mode())),
+                "http_pool": qoder_http_pool.status(),
             }
             if self._key_ok():
                 info.update({
@@ -14026,6 +14086,9 @@ class Handler(BaseHTTPRequestHandler):
                          account=account.uid if account else None,
                          key_id=self._key_id_for_usage())
             return self._rate_limited(exc)
+        except qoder_traffic_guard.TrafficGuardRejected as exc:
+            return self._error(429, "本地并发保护已达上限，请稍后重试: %s" % exc.detail,
+                               "rate_limit_error", retry_after=exc.retry_after)
         except UpstreamQueued as exc:
             # issue #99：这个入口以前没接 #87 的排队分支，10605 排队会零等待
             # 直接 503 且丢掉 Retry-After。此刻**还没写过任何字节**
@@ -14656,6 +14719,9 @@ class Handler(BaseHTTPRequestHandler):
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
+        except qoder_traffic_guard.TrafficGuardRejected as exc:
+            return self._error(429, "本地并发保护已达上限，请稍后重试: %s" % exc.detail,
+                               "rate_limit_error", retry_after=exc.retry_after)
         except UpstreamQueued as exc:
             # issue #87：排队——visible 在流内等待并持续报告进度；
             # fast / 非流式直接 503 + Retry-After + 中文原因。
@@ -15003,6 +15069,45 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._error(500, "save failed: %s" % exc)
             return self._json(200, {"ok": True, "uid": uid, "note": note})
+        if path == "/accounts/proxy":
+            # 按账号独立配置出口代理（空串=继承全局环境变量，"direct"=显式直连，
+            # 或合法 http:// / https:// 代理地址；非法配置拒绝保存）。
+            if not self._panel_ok():
+                return self._error(401, "panel password required",
+                                   "invalid_request_error")
+            try:
+                body = self._read_payload()
+            except Exception as exc:
+                return self._error(400, "invalid json: %s" % exc,
+                                   "invalid_request_error")
+            uid = str((body or {}).get("uid") or "").strip()
+            proxy_raw = (body or {}).get("proxyUrl")
+            if proxy_raw is None:
+                proxy_raw = (body or {}).get("proxy_url")
+            if not uid:
+                return self._error(400, "uid is required",
+                                   "invalid_request_error")
+            if not POOL:
+                return self._error(503, "account pool not ready",
+                                   "invalid_request_error")
+            hit = POOL.get(uid)
+            if hit is None:
+                return self._error(404, "account not found: %s" % uid,
+                                   "invalid_request_error")
+            try:
+                hit.set_proxy(proxy_raw)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            try:
+                hit.save(ACCOUNTS_DIR)
+            except Exception as exc:
+                return self._error(500, "save failed: %s" % exc)
+            return self._json(200, {
+                "ok": True,
+                "uid": uid,
+                "proxyUrl": qoder_accounts.sanitize_proxy_url(hit.proxy_url),
+                "proxyError": hit.proxy_error,
+            })
         if path == "/update/apply":
             # 一键更新：下载官方 release -> 校验 -> 备份 -> 替换 -> 自动重启。
             # 只允许面板会话 + 本机（可用 QD_UPDATE_ALLOW_REMOTE=1 放开）。
@@ -15260,6 +15365,9 @@ class Handler(BaseHTTPRequestHandler):
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
+        except qoder_traffic_guard.TrafficGuardRejected as exc:
+            return self._error(429, "本地并发保护已达上限，请稍后重试: %s" % exc.detail,
+                               "rate_limit_error", retry_after=exc.retry_after)
         except UpstreamQueued as exc:
             # issue #87：排队——visible 在流内等待并持续报告进度；
             # fast / 非流式给 503 + Retry-After + 中文原因。
@@ -15634,6 +15742,10 @@ def main():
                          help="write a restorable account backup to a new file without starting the server")
     offline.add_argument("--import-local-credential", metavar="FILE",
                          help="import a local credentials file without starting the server")
+    offline.add_argument("--encrypt-accounts", action="store_true",
+                         help="encrypt stored account tokens on disk using Windows DPAPI without starting the server")
+    offline.add_argument("--decrypt-accounts", action="store_true",
+                         help="decrypt Windows DPAPI-protected account tokens back to plaintext without starting the server")
     ap.add_argument("--credential-format", choices=("cli", "app"), default=None,
                     help="input format for --import-local-credential (default: cli)")
     ap.add_argument("--credential-realm", choices=("cn", "intl"), default=None,
@@ -15646,7 +15758,9 @@ def main():
         ACCOUNTS_DIR = os.path.abspath(args.accounts_dir)
     if args.import_local_credential is None and (args.credential_realm or args.credential_format):
         ap.error("credential options require --import-local-credential")
-    if args.set_panel_password or args.backup_accounts is not None or args.import_local_credential is not None:
+    if (args.set_panel_password or args.backup_accounts is not None
+            or args.import_local_credential is not None
+            or args.encrypt_accounts or args.decrypt_accounts):
         if args.panel_password is not None:
             ap.error("--panel-password is a server startup option")
         try:
@@ -15661,6 +15775,12 @@ def main():
             elif args.backup_accounts is not None:
                 count = _write_local_account_backup(ACCOUNTS_DIR, args.backup_accounts)
                 print("Local backup written (%d accounts)." % count)
+            elif args.encrypt_accounts:
+                count = qoder_accounts.encrypt_accounts_in_dir(ACCOUNTS_DIR)
+                print("Encrypted %d account file(s) with Windows DPAPI." % count)
+            elif args.decrypt_accounts:
+                count = qoder_accounts.decrypt_accounts_in_dir(ACCOUNTS_DIR)
+                print("Decrypted %d account file(s) back to plaintext." % count)
             else:
                 if not args.credential_realm:
                     ap.error("--import-local-credential requires --credential-realm")
@@ -15675,6 +15795,12 @@ def main():
         except (ValueError, OSError, EOFError) as exc:
             ap.error(str(exc))
         return
+    if not qoder_fingerprint.no_machine_salt_env():
+        try:
+            _msalt = qoder_settings.ensure_machine_salt(ACCOUNTS_DIR)
+            qoder_fingerprint.set_install_salt(_msalt)
+        except Exception:
+            pass
     if qoder_accounts.vpc_config_error():
         sys.stderr.write(
             "[ERROR] invalid QD_CN_VPC_ENDPOINT: %s\n"

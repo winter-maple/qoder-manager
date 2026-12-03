@@ -461,3 +461,19 @@ lenient 是**折中**：它把「整轮丢失」换成「这一轮没有工具�
 - 匹配的是字面形态，不区分来源：用户消息、工具结果里的同形文本（包括代码中的字符串字面量）同样会被插入空格。
 - 上游若改用语义识别或新增其他句式，需要重新评估规则；匹配不到的变体不会被处理。
 - 开关切换会改变出站文本，已有会话在上游的提示词缓存前缀会失效一次。
+
+## 本仓库增强配置（风控加固 / 性能 / 安全）
+
+以下配置均为向后兼容增强，不修改未显式启用的上游默认行为：
+
+| 变量 / 命令 | 默认值 | 说明 |
+|---|---|---|
+| `QD_COSY_VERSION=auto` | `1.1.75` | 设为 `auto` 时按纯文件只读方式探测本机 Qoder CLI 版本（`~/.qoder/bin/qodercli/version.txt` 等），取最高合法版本自动对齐 `cosy-version`；显式版本号优先 |
+| `QD_NO_MACHINE_SALT=1` | `0`（自动持久化本机安装盐） | 默认启动时在 `accounts/settings.json` 生成持久化 32 位 `machine_salt` 隔离各安装实例的设备指纹；老号池需逐字节兼容旧指纹时设 `QD_NO_MACHINE_SALT=1` |
+| `QD_ADAPTIVE_THROTTLE` | 随 `QD_TRAFFIC_GUARD=on` 开启 | 60 桶滑动窗口自适应节流（normal / tight / strict，只紧不松 + 滞回逐级恢复），可通过 `QD_ADAPTIVE_THROTTLE=on\|off` 单独控制 |
+| `QD_TRAFFIC_SOFT_LIMIT_MULT` | `2` | 并发租约等待超时后的有上限软放行倍数（总上限 = 有效并发 × 倍数）；超出硬上限直接返回 HTTP 429 + `Retry-After`；流式输出期间每 30s 心跳续租 |
+| `QD_CHECKIN_STAGGER_SECS` | `300` | 定时多账号批量签到时按账号 UID 稳定哈希错峰的窗口（秒），设为 `0` 关闭 |
+| `QD_HTTP_POOL` | `on` | 上游推理 HTTP/1.1 Keep-Alive 连接池（支持直连及 HTTP 代理 CONNECT 隧道、陈旧连接自动重建）；设为 `off` 回退每次新建连接 |
+| `POST /accounts/proxy` | 继承全局代理 | 为单个账号设置独立 `proxyUrl`（支持 `http://...`、`https://...`、`direct` 或留空继承全局）；非法代理 fail-closed 禁止出站，绝不静默直连 |
+| `QD_ENCRYPT_ACCOUNTS=1` | `0` | Windows 下启用 DPAPI (`CryptProtectData`) 加密本地 `accounts/*.json` 敏感令牌字段；提供 CLI 一键迁移 `python qoder_proxy.py --encrypt-accounts` / `--decrypt-accounts` |
+| `start-claude-code-gateway.bat` | — | Windows 单号 + Claude Code 推荐启动脚本，默认开启 `QD_IDENTITY_GUARD=1`、`QD_TRAFFIC_GUARD=on`、`QD_ADAPTIVE_THROTTLE=on`、`QD_COSY_VERSION=auto` 并保留系统代理 |

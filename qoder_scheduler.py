@@ -487,8 +487,13 @@ class Scheduler(object):
         checkin_count = 0
         earned = 0
         if pending:
-            self.log("检测到 %d 个账号需要签到，执行自动签到..." % len(pending))
-            res = run_batch_checkin(pending, gap=1.0, inter_gap=1.0)
+            import qoder_traffic_guard as _tg
+            stagger = _tg.checkin_stagger_secs()
+            if stagger <= 0 and cycle_kind != CYCLE_MANUAL and len(pending) > 1:
+                stagger = max(0, int(self.jitter_secs or 0))
+            self.log("检测到 %d 个账号需要签到，执行自动签到%s..."
+                     % (len(pending), ("（稳定错峰窗口 %ds）" % stagger) if stagger > 0 else ""))
+            res = run_batch_checkin(pending, gap=1.0, inter_gap=1.0, stagger_secs=stagger)
             checkin_count = res["accounts_count"]
             earned = res.get("credit_added") or 0
             for line in res["logs"]:

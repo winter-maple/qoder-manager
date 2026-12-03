@@ -897,3 +897,33 @@ def set_limit(accounts_dir, key, scope, value):
         data[LIMITS_KEY] = limits
         save(accounts_dir, data)
     return entry
+
+
+# ---------------------------------------------------------------------------
+# 本机指纹安装盐（防全网同源部署按固定 uid 派生公式批量聚类）
+# ---------------------------------------------------------------------------
+MACHINE_SALT_KEY = "machine_salt"
+
+
+def machine_salt(accounts_dir):
+    """读取已持久化的本机指纹盐；未生成返回空串。"""
+    raw = load(accounts_dir).get(MACHINE_SALT_KEY)
+    if isinstance(raw, str) and re.fullmatch(r"[0-9a-f]{32}", raw.strip()):
+        return raw.strip()
+    return ""
+
+
+def ensure_machine_salt(accounts_dir):
+    """返回持久化的本机指纹盐；首次调用自动生成 32 位随机 hex 并原子落盘。"""
+    existing = machine_salt(accounts_dir)
+    if existing:
+        return existing
+    with _lock:
+        data = _load_for_update(accounts_dir)
+        cur = data.get(MACHINE_SALT_KEY)
+        if isinstance(cur, str) and re.fullmatch(r"[0-9a-f]{32}", cur.strip()):
+            return cur.strip()
+        generated = secrets.token_hex(16)
+        data[MACHINE_SALT_KEY] = generated
+        save(accounts_dir, data)
+        return generated

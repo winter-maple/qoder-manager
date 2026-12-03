@@ -928,13 +928,16 @@ def _checkin_workers():
         return 3
 
 
-def run_batch_checkin(targets, gap=1.0, inter_gap=1.5):
+def run_batch_checkin(targets, gap=1.0, inter_gap=1.5, stagger_secs=0):
     """批量签到（并发执行）。返回 {ok, logs, credit_added, accounts_count}。
 
     为什么并发：签到是「每账号一次上游往返」，串行时 5 个账号要等 5 个 RTT +
     5 次 inter_gap（旧默认 1.5s），面板上就是「点了半天没反应」。现在默认
     3 个并发（`QD_CHECKIN_CONCURRENCY` 可调 1–8），并在每个账号启动前加
     0~0.8s 抖动，避免同一秒打同一上游形成机器枪特征。
+
+    当 stagger_secs > 0 且多于 1 个账号（通常来自自动定时排程）时，按账号 UID
+    SHA-256 哈希派生跨天稳定的错峰偏移，既打散多号节奏又不让单号画像逐日漂移。
 
     日志仍按**账号顺序**输出（与并发无关），保证可读。
     """
@@ -946,10 +949,30 @@ def run_batch_checkin(targets, gap=1.0, inter_gap=1.5):
     done = 0
     blocks = [None] * len(accounts)
 
+    stagger_window = max(0, int(stagger_secs or 0))
+    stagger_offsets = {}
+    if stagger_window > 0 and len(accounts) > 1:
+        try:
+            import qoder_traffic_guard as _tg
+            raw_offs = {i: _tg.checkin_stagger_offset(a.uid, stagger_window)
+                        for i, a in enumerate(accounts)}
+            base_off = min(raw_offs.values()) if raw_offs else 0.0
+            stagger_offsets = {i: max(0.0, off - base_off) for i, off in raw_offs.items()}
+        except Exception:
+            stagger_offsets = {}
+
     def _one(idx, acc):
         # 抖动：**只给非首个任务**加 0~0.3s 错开，避免同一毫秒打上游；
         # 首个任务立即开始（否则 N 个任务各抖 0.8s，反而比串行还慢）。
-        if idx:
+        if stagger_offsets:
+            delay = stagger_offsets.get(idx, 0.0)
+            if delay > 0:
+                try:
+                    import qoder_traffic_guard as _tg
+                    time.sleep(delay + _tg.true_random_uniform(0.0, 0.3))
+                except Exception:
+                    time.sleep(delay)
+        elif idx:
             try:
                 time.sleep(random.uniform(0, 0.3))
             except Exception:

@@ -56,7 +56,7 @@ import time
 import uuid
 from urllib.parse import urlparse
 
-from qoder_fingerprint import derive_id, derive_machine_token, derive_machine_type
+from qoder_fingerprint import derive_id, derive_machine_token, derive_machine_type, salted_uid
 
 # ---------------------------------------------------------------------------
 # Qoder 自定义 Base64 变体
@@ -446,6 +446,59 @@ def dpapi_unprotect(data: bytes) -> bytes:
         ctypes.windll.kernel32.LocalFree(out_blob.pbData)
 
 
+DPAPI_SECRET_PREFIX = "dpapi:v1:"
+
+
+def dpapi_protect(data: bytes) -> bytes:
+    """Windows DPAPI CryptProtectData（使用当前 Windows 登录用户密钥加密本地凭证）。"""
+    if os.name != "nt":
+        raise OSError("DPAPI only available on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    crypt32 = ctypes.windll.crypt32
+    fun = crypt32.CryptProtectData
+    fun.argtypes = [ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR,
+                    ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
+                    wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+    fun.restype = wintypes.BOOL
+    raw = bytes(data or b"")
+    buf = (ctypes.c_byte * len(raw)).from_buffer_copy(raw) if raw else None
+    in_blob = DATA_BLOB(len(raw), buf)
+    out_blob = DATA_BLOB()
+    # CRYPTPROTECT_UI_FORBIDDEN = 0x01
+    if not fun(ctypes.byref(in_blob), "qoder2api-hub", None, None, None, 0x01,
+               ctypes.byref(out_blob)):
+        raise OSError("CryptProtectData failed: %d" % ctypes.get_last_error())
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+
+
+def protect_secret_str(value: str) -> str:
+    """用 Windows DPAPI 加密敏感字符串，输出 'dpapi:v1:<base64>'（幂等）。"""
+    text = str(value or "")
+    if not text or text.startswith(DPAPI_SECRET_PREFIX):
+        return text
+    blob = dpapi_protect(text.encode("utf-8"))
+    return DPAPI_SECRET_PREFIX + base64.b64encode(blob).decode("ascii")
+
+
+def unprotect_secret_str(value: str) -> str:
+    """解密 'dpapi:v1:<base64>' 字符串；非加密明文原样返回（向后兼容）。"""
+    if not isinstance(value, str) or not value:
+        return ""
+    if not value.startswith(DPAPI_SECRET_PREFIX):
+        return value
+    raw = base64.b64decode(value[len(DPAPI_SECRET_PREFIX):].encode("ascii"))
+    return dpapi_unprotect(raw).decode("utf-8")
+
+
 def chromium_decrypt_v10(blob: bytes, key: bytes) -> bytes:
     """解 Chromium/Electron os_crypt "v10" 载荷：v10 + nonce12 + AES-256-GCM。
 
@@ -520,9 +573,128 @@ def rsa_pkcs1v15_encrypt(plain: bytes, n: int = None, e: int = None) -> bytes:
 # ---------------------------------------------------------------------------
 # COSY 会话与签名
 # ---------------------------------------------------------------------------
-# COSY 协议版本：对齐官方 qodercli 1.1.75（cosy-version 头与 payload 共用）；
-# 支持 QD_COSY_VERSION 覆盖。
-COSY_VERSION = (os.environ.get("QD_COSY_VERSION") or "1.1.75").strip() or "1.1.75"
+DEFAULT_COSY_VERSION = "1.1.75"
+_SEMVER_RE = None
+
+
+def _parse_semver(text):
+    global _SEMVER_RE
+    if _SEMVER_RE is None:
+        import re as _re
+        _SEMVER_RE = _re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)\s*$")
+    m = _SEMVER_RE.match(str(text or ""))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def detect_local_cli_version(search_roots=None):
+    """快速探测本机已安装的 Qoder CLI 版本（纯文件读取，不启子进程）。
+
+    检查路径：
+      1) ~/.qoder/bin/qodercli/version.txt 与 ~/.qoder-cn/bin/qodercli(cn)/version.txt
+      2) npm 全局安装目录的 @qoder-ai/qodercli/package.json（及国内版）
+      3) PATH 上 qodercli / qoderclicn 所在目录旁的 version.txt / package.json
+
+    仅返回格式合法且不低于 DEFAULT_COSY_VERSION 的最高版本号；未找到返回 None。
+    """
+    import shutil
+    candidates = []
+    if search_roots is not None:
+        roots = [str(r) for r in search_roots if r]
+        for r in roots:
+            candidates.append(("txt", os.path.join(r, "version.txt")))
+            candidates.append(("pkg", os.path.join(r, "package.json")))
+    else:
+        home = os.path.expanduser("~")
+        for sub in (
+            (".qoder", "bin", "qodercli"),
+            (".qoder-cn", "bin", "qodercli"),
+            (".qoder-cn", "bin", "qoderclicn"),
+            (".qoderworkcn", "bin", "qoderclicn"),
+        ):
+            base = os.path.join(home, *sub)
+            candidates.append(("txt", os.path.join(base, "version.txt")))
+        appdata = os.environ.get("APPDATA") or ""
+        npm_dirs = []
+        if appdata:
+            npm_dirs.append(os.path.join(appdata, "npm", "node_modules"))
+        npm_dirs.extend([
+            os.path.join(home, ".npm-global", "lib", "node_modules"),
+            "/usr/local/lib/node_modules",
+            "/usr/lib/node_modules",
+        ])
+        for nd in npm_dirs:
+            for pkg in (("@qoder-ai", "qodercli"), ("@qodercn-ai", "qoderclicn")):
+                candidates.append(("pkg", os.path.join(nd, pkg[0], pkg[1], "package.json")))
+        for bin_name in ("qodercli", "qoderclicn"):
+            found = shutil.which(bin_name)
+            if found:
+                bdir = os.path.dirname(os.path.realpath(found))
+                candidates.append(("txt", os.path.join(bdir, "version.txt")))
+                candidates.append(("pkg", os.path.join(bdir, "package.json")))
+                candidates.append(("pkg", os.path.join(os.path.dirname(bdir), "package.json")))
+
+    floor = _parse_semver(DEFAULT_COSY_VERSION) or (0, 0, 0)
+    best_tuple = None
+    best_str = None
+    seen = set()
+    for kind, path in candidates:
+        norm = os.path.normcase(os.path.abspath(path))
+        if norm in seen or not os.path.isfile(path):
+            continue
+        seen.add(norm)
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as fh:
+                raw = fh.read(8192)
+            if kind == "txt":
+                ver_text = raw.splitlines()[0].strip() if raw.strip() else ""
+            else:
+                obj = json.loads(raw)
+                ver_text = str((obj or {}).get("version") or "").strip() if isinstance(obj, dict) else ""
+        except Exception:
+            continue
+        tup = _parse_semver(ver_text)
+        if tup is not None and tup >= floor:
+            if best_tuple is None or tup > best_tuple:
+                best_tuple = tup
+                best_str = "%d.%d.%d" % tup
+    return best_str
+
+
+def resolve_cosy_version(env_val=None, auto_env=None, search_roots=None):
+    """解析生效的 COSY_VERSION 与来源：('x.y.z', 'env'|'local_cli'|'default')。
+
+    - QD_COSY_VERSION=<semver>：显式指定，最高优先级；
+    - QD_COSY_VERSION=auto 或 QD_COSY_VERSION_AUTO=1：自动对齐本机已安装的 Qoder CLI；
+    - 未设置：保持默认 DEFAULT_COSY_VERSION（测试/容器基线稳定）。
+    """
+    raw = (os.environ.get("QD_COSY_VERSION") if env_val is None else env_val) or ""
+    raw = str(raw).strip()
+    if raw and raw.lower() != "auto":
+        return raw, "env"
+    auto_flag = raw.lower() == "auto"
+    if not auto_flag:
+        a = (os.environ.get("QD_COSY_VERSION_AUTO") if auto_env is None else auto_env) or ""
+        auto_flag = str(a).strip().lower() in ("1", "on", "true", "yes", "enable", "enabled")
+    if auto_flag:
+        detected = detect_local_cli_version(search_roots=search_roots)
+        if detected:
+            return detected, "local_cli"
+    return DEFAULT_COSY_VERSION, "default"
+
+
+def refresh_cosy_version(env_val=None, auto_env=None, search_roots=None):
+    """重新解析并更新模块级 COSY_VERSION / COSY_VERSION_SOURCE。"""
+    global COSY_VERSION, COSY_VERSION_SOURCE
+    COSY_VERSION, COSY_VERSION_SOURCE = resolve_cosy_version(
+        env_val=env_val, auto_env=auto_env, search_roots=search_roots)
+    return COSY_VERSION, COSY_VERSION_SOURCE
+
+
+# COSY 协议版本：默认对齐官方 qodercli 1.1.75（cosy-version 头与 payload 共用）；
+# 支持 QD_COSY_VERSION 显式覆盖，或设 QD_COSY_VERSION=auto 自动对齐本机已装 CLI。
+COSY_VERSION, COSY_VERSION_SOURCE = resolve_cosy_version()
 # 官方 CLI 的推理/模型请求不设 User-Agent：签名 WASM 的头表里没有它，请求经
 # 打包的 undici fetch 发出，由 undici 补默认值 "undici"。
 COSY_USER_AGENT = (os.environ.get("QD_COSY_UA") or "undici").strip() or "undici"
@@ -539,8 +711,8 @@ def _cosy_os_headers():
 
 
 def _machine_hostname(uid):
-    """按账号稳定派生主机名（形如 DESKTOP-1A2B3C4）。"""
-    h = hashlib.md5(("hostname:" + (uid or "anonymous")).encode("utf-8")) \
+    """按账号稳定派生主机名（形如 DESKTOP-1A2B3C4）；混入本机盐（如有）。"""
+    h = hashlib.md5(("hostname:" + salted_uid(uid)).encode("utf-8")) \
         .hexdigest()
     return "DESKTOP-" + h[:7].upper()
 

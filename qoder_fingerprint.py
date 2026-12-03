@@ -24,8 +24,49 @@ v5.8.4 抓包后的修正同口径）。
 """
 import hashlib
 import os
+import threading
 import time
 import uuid
+
+_INSTALL_SALT_LOCK = threading.RLock()
+_INSTALL_SALT = ""
+
+
+def no_machine_salt_env() -> bool:
+    """QD_NO_MACHINE_SALT=1 时关闭本机盐，保持无盐基准派生（老号池平滑兼容）。"""
+    raw = str(os.environ.get("QD_NO_MACHINE_SALT") or "").strip().lower()
+    return raw in ("1", "on", "true", "yes", "enable", "enabled")
+
+
+def set_install_salt(salt: str) -> str:
+    """设置本机安装盐（由 settings.json 的 machine_salt 持久化提供）。
+
+    传空串可清除；QD_NO_MACHINE_SALT=1 时不生效（环境变量权威）。
+    """
+    global _INSTALL_SALT
+    cleaned = str(salt or "").strip()
+    if no_machine_salt_env():
+        return ""
+    with _INSTALL_SALT_LOCK:
+        _INSTALL_SALT = cleaned
+        return _INSTALL_SALT
+
+
+def get_install_salt() -> str:
+    """返回当前生效的本机安装盐（QD_NO_MACHINE_SALT=1 时恒为空串）。"""
+    if no_machine_salt_env():
+        return ""
+    with _INSTALL_SALT_LOCK:
+        return _INSTALL_SALT
+
+
+def salted_uid(uid: str) -> str:
+    """将本机盐混入派生种子；无盐或关闭时原样返回 uid（基准形态不变）。"""
+    base = str(uid or "anonymous")
+    salt = get_install_salt()
+    if not salt:
+        return base
+    return "%s|salt:%s" % (base, salt)
 
 
 def _device_id_legacy() -> bool:
@@ -52,7 +93,7 @@ def derive_id(uid: str, salt: str) -> str:
     对上游而言等于这些账号换了一台设备。新号池无影响；存量号池升级前请评估
     （官方对「换设备」本身不敏感，真正敏感的是同设备关联多号）。
     """
-    seed = f"{salt}:{uid or 'anonymous'}"
+    seed = f"{salt}:{salted_uid(uid)}"
     h = hashlib.md5(seed.encode("utf-8")).hexdigest()
     if _device_id_legacy():
         return h            # 旧形态：32 位无连字符 hex（存量号池平滑用）
@@ -79,7 +120,8 @@ def derive_machine_type(uid: str) -> str:
 
 def derive_machine_token(uid: str) -> str:
     """稳定派生 machine_token（base64url 风格的随机串外观）。"""
-    raw = hashlib.sha512(f"machinetoken:{uid}".encode("utf-8")).digest()
+    seed = f"machinetoken:{salted_uid(uid)}" if get_install_salt() else f"machinetoken:{uid}"
+    raw = hashlib.sha512(seed.encode("utf-8")).digest()
     import base64
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")[:43]
 
