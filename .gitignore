@@ -36,3 +36,8 @@ Thumbs.db
 python/
 .tmp_*
 _acc/
+
+# ---- Windows 桌面托盘控制端编译产物（由 windows/launcher/build.ps1 本地生成）----
+Qoder2APIHub.exe
+windows/launcher/Qoder2APIHub.ico
+windows/launcher/dist/
