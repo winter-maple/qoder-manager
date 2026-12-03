@@ -125,6 +125,15 @@ set "QD_PIDFILE=%PIDFILE%"
 set "QD_LOGFILE=%LOGFILE%"
 set "QD_ERRFILE=%ERRFILE%"
 set "QD_PORT=%PORT%"
+rem Direct mode by default: bypass inherited proxy env vars unless QD_USE_PROXY=1.
+if /i not "%QD_USE_PROXY%"=="1" (
+  set "HTTP_PROXY="
+  set "HTTPS_PROXY="
+  set "ALL_PROXY="
+  set "http_proxy="
+  set "https_proxy="
+  set "all_proxy="
+)
 rem Two Windows/PowerShell 5.1 traps are handled below.
 rem
 rem (1) Duplicate proxy env vars. Tools like Clash/Node often export BOTH

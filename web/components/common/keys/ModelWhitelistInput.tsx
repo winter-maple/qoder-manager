@@ -66,20 +66,37 @@ export function ModelWhitelistInput({
   const [freeOnly, setFreeOnly] = useState(false);
   const [failed, setFailed] = useState(false);
 
-  /** 勾选/取消：按当前顺序重建字符串（去重，保持用户看到的次序） */
+  /** 勾选/取消：按当前顺序重建字符串（大小写不敏感去重，保持用户看到的次序） */
   function emit(next: string[]) {
-    onChange(Array.from(new Set(next)).join(', '));
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of next) {
+      const s = raw.trim().replace(/^(?:global|intl|cn):/i, '').trim();
+      if (!s) continue;
+      const key = s.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(s);
+      }
+    }
+    onChange(out.join(', '));
+  }
+
+  function hasName(target: string): boolean {
+    const low = target.trim().toLowerCase();
+    return names.some((n) => n.toLowerCase() === low);
   }
 
   function add(name: string) {
-    const clean = name.trim().replace(/,+$/, '');
+    const clean = name.trim().replace(/,+$/, '').replace(/^(?:global|intl|cn):/i, '').trim();
     if (!clean) return;
     emit([...names, clean]);
     setDraft('');
   }
 
   function remove(name: string) {
-    emit(names.filter((n) => n !== name));
+    const low = name.trim().toLowerCase();
+    emit(names.filter((n) => n.toLowerCase() !== low));
   }
 
   /** 打开时（只拉一次）取两个版本的模型清单；取不到就如实说，不挡住手输 */
@@ -118,12 +135,9 @@ export function ModelWhitelistInput({
     // 整个数组就不再是声明的那个类型（tsc 报过）。
     groups.sort((a, b) => (a.key === realm ? -1 : b.key === realm ? 1 : 0));
   }
-  // 国际版条目在目录里是裸名（目录按版本取），但调用时必须带 `global:` 前缀
-  // 才能路由到国际版账号池；白名单是按**请求里的实际名字**比对的。存裸名会出现
-  // 「列表里能选、一调用就 400 不在白名单内」（issue #357），所以勾选时存限定名。
-  // 密钥已锁定版本时后端会把两种前缀都归一，带不带前缀都能用。
-  const qualified = (realm: Realm, id: string) =>
-    realm === 'global' && !id.toLowerCase().startsWith('global:') ? `global:${id}` : id;
+  // Qoder 模型白名单一律使用裸模型名（如 DeepSeek-Flash、Qwen3.8-Max），
+  // 版本隔离由密钥的 realm 字段单独控制，绝不加 global: 前缀。
+  const qualified = (_r: Realm, id: string) => id;
   const needle = query.trim().toLowerCase();
   const filtered = groups
     .map((g) => ({
@@ -284,7 +298,7 @@ export function ModelWhitelistInput({
                   <div className="px-2 py-1 text-[11px] text-muted-foreground">{group.label}</div>
                   {group.models.map((m) => {
                     const value = qualified(group.key, m.id);
-                    const picked = names.includes(value);
+                    const picked = hasName(value);
                     return (
                       <button
                         key={m.id}

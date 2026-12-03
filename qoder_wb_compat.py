@@ -1194,6 +1194,59 @@ def _key_usage_map(rows):
     return out
 
 
+def _sanitize_key_models(raw_models):
+    """Strip WorkBuddy-style realm prefixes (global:/intl:/cn:) from Qoder key model patterns."""
+    out = []
+    seen = set()
+    for item in (raw_models or []):
+        s = str(item or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        for pfx in ("global:", "intl:", "cn:"):
+            if low.startswith(pfx):
+                s = s[len(pfx):].strip()
+                low = s.lower()
+                break
+        if s and low not in seen:
+            seen.add(low)
+            out.append(s)
+    return out
+
+
+def _known_key_model_names(px, ui_realm=""):
+    """Collect all accepted model IDs / display names / aliases for key whitelist check."""
+    qr = to_qoder_realm(ui_realm) if ui_realm else ""
+    realms = [qr] if qr else ["cn", "intl"]
+    known = set()
+    for r in realms:
+        try:
+            entries = px.fetch_models(realm=r) or []
+        except Exception:
+            entries = []
+        for raw_mid, raw_meta in entries:
+            if raw_mid:
+                known.add(str(raw_mid).strip().lower())
+            if isinstance(raw_meta, dict):
+                for fk in ("key", "id", "name", "display_name"):
+                    v = raw_meta.get(fk)
+                    if v:
+                        known.add(str(v).strip().lower())
+            try:
+                e = px.model_entry(raw_mid, raw_meta, realm=r)
+                if isinstance(e, dict):
+                    for fk in ("id", "name", "upstream_key"):
+                        v = e.get(fk)
+                        if v:
+                            known.add(str(v).strip().lower())
+                    for al in (e.get("aliases") or []):
+                        if al:
+                            known.add(str(al).strip().lower())
+            except Exception:
+                pass
+    return known
+
+
 def _map_key_entry(entry, usage_map, include_plain=False):
     raw_id = str(entry.get("id") or "")
     raw_key = str(entry.get("key") or "")
@@ -2695,7 +2748,7 @@ def handle_api(px, handler, method, path, query):
                 "realm": qr,
                 "enabled": body.get("enabled", True) is not False,
                 "created_at": time.strftime("%Y/%m/%d %H:%M"),
-                "models": body.get("models") or [],
+                "models": _sanitize_key_models(body.get("models") or []),
                 "note": str(body.get("note") or "").strip()[:120],
             }
             entries.append(new_entry)
@@ -2710,11 +2763,15 @@ def handle_api(px, handler, method, path, query):
 
     if path == "/api/keys/check-models" and method == "POST":
         body = _read_json_body(handler) or {}
-        want = [str(m).strip() for m in (body.get("models") or []) if str(m).strip()]
-        qr = to_qoder_realm(body.get("realm")) or px.CURRENT_REALM or "cn"
-        known = {mid.lower() for mid, _ in (px.fetch_models(realm=qr) or [])}
-        unknown = [m for m in want if ("*" not in m and m.lower() not in known)]
-        handler._json(200, {"available": True, "unknown": unknown, "known_count": len(known)})
+        want = _sanitize_key_models(body.get("models") or [])
+        known = _known_key_model_names(px, str(body.get("realm") or "").strip())
+        unknown = [m for m in want if ("*" not in m and "?" not in m and m.lower() not in known)]
+        handler._json(200, {
+            "checked": bool(known),
+            "available": True,
+            "unknown": unknown,
+            "known_count": len(known),
+        })
         return True
 
     if path == "/api/keys/import-local/status" and method == "GET":
@@ -2739,7 +2796,7 @@ def handle_api(px, handler, method, path, query):
                 r = str(body["realm"] or "").strip().lower()
                 entry["realm"] = "intl" if r in ("intl", "global") else ("cn" if r == "cn" else "")
             if "models" in body and isinstance(body["models"], list):
-                entry["models"] = body["models"]
+                entry["models"] = _sanitize_key_models(body["models"])
             if "note" in body:
                 entry["note"] = str(body["note"] or "").strip()[:120]
             entries[idx] = entry
