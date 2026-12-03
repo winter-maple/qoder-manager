@@ -216,7 +216,7 @@ def normalize_quota_payload(payload, realm=""):
                     for idx, item in enumerate(items):
                         bucket = _bucket_from(item, kind, name)
                         if bucket:
-                            if len(items) > 1:
+                            if len(items) > 1 and bucket["name"] == name:
                                 bucket["name"] = "%s #%d" % (name, idx + 1)
                             sig = (bucket["kind"], bucket.get("size"),
                                    bucket.get("remain"), bucket.get("expires_at"))

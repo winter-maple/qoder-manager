@@ -41,3 +41,8 @@ _acc/
 Qoder2APIHub.exe
 windows/launcher/Qoder2APIHub.ico
 windows/launcher/dist/
+
+# ---- Next.js WebUI 构建依赖与产物 ----
+web/node_modules/
+web/.next/
+web/out/

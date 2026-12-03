@@ -74,6 +74,7 @@ import qoder_traffic_guard
 import qoder_updater
 import qoder_webtools
 import qoder_web_response
+import qoder_wb_compat
 from qoder_sign import qoder_encode, SESSIONS
 from qoder_accounts import (get_realm_config, gateway_candidates,
                             local_vm_status)
@@ -719,6 +720,12 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
     if key_id:
         # 只记 key 的**标识**（panel 分配的 id / legacy / launcher），绝无明文 key。
         row["key_id"] = str(key_id)
+    _cip = getattr(_CLIENT_CTX, "ip", "")
+    if _cip:
+        row["client_ip"] = str(_cip)
+    _cua = getattr(_CLIENT_CTX, "ua", "")
+    if _cua:
+        row["ua"] = str(_cua)[:160]
     if realm_reason is not None:
         # #26：本次是否**自动换区**及原因（持久化，面板不依赖响应头即可读到）。
         #   "model_missing" 当前区官方清单里没有这个模型（独占表 / 清单驱动）
@@ -859,6 +866,12 @@ def record_error(model, status, message, elapsed_ms=None,
             pass
     if key_id:
         row["key_id"] = key_id
+    _cip = getattr(_CLIENT_CTX, "ip", "")
+    if _cip:
+        row["client_ip"] = str(_cip)
+    _cua = getattr(_CLIENT_CTX, "ua", "")
+    if _cua:
+        row["ua"] = str(_cua)[:160]
     with _lock:
         _usage["errors"] += 1
         if elapsed_ms is not None:
@@ -12122,7 +12135,10 @@ class Handler(BaseHTTPRequestHandler):
         Deliberately header-only: a token in the query string leaks through
         browser history, the Referer header and any reverse-proxy access log.
         """
-        return (self.headers.get("X-Panel-Token") or "").strip()
+        tok = (self.headers.get("X-Panel-Token") or "").strip()
+        if tok:
+            return tok
+        return qoder_wb_compat.extract_cookie_token(self.headers)
 
     def _panel_ok(self):
         token = self._panel_token()
@@ -12174,9 +12190,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Headers", "*")
             self.send_header("Access-Control-Allow-Methods",
-                             "GET, POST, OPTIONS")
+                             "GET, POST, PUT, PATCH, DELETE, OPTIONS")
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def _dispatch_api_method(self, method):
+        try:
+            _CLIENT_CTX.ip = self.client_address[0]
+            _CLIENT_CTX.ua = (self.headers.get("User-Agent") or "")[:160]
+        except Exception:
+            pass
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        if path.startswith("/api/"):
+            return qoder_wb_compat.handle_api(sys.modules[__name__], self, method, path, query)
+        return self._unknown_path_error(path)
+
+    def do_PUT(self):
+        return self._dispatch_api_method("PUT")
+
+    def do_PATCH(self):
+        return self._dispatch_api_method("PATCH")
+
+    def do_DELETE(self):
+        return self._dispatch_api_method("DELETE")
 
     def do_GET(self):
         # #26：每个请求入口清空「本次实际出口」标注。self 在 keep-alive 连接上是
@@ -12188,11 +12226,19 @@ class Handler(BaseHTTPRequestHandler):
         # issue #56：记录客户端 IP（团队账号的「是否被共用」统计用）
         try:
             _CLIENT_CTX.ip = self.client_address[0]
+            _CLIENT_CTX.ua = (self.headers.get("User-Agent") or "")[:160]
         except Exception:
             pass
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if path.startswith("/api/"):
+            return qoder_wb_compat.handle_api(sys.modules[__name__], self, "GET", path, query)
+        if path == "/legacy":
+            return self._dashboard()
+        if qoder_wb_compat.should_serve_webui_get(sys.modules[__name__], self, path):
+            if qoder_wb_compat.serve_static(sys.modules[__name__], self, path):
+                return
         if self._is_panel_route(path) and not self._panel_ok():
             return self._error(401, "panel password required",
                                "invalid_request_error")
@@ -15155,6 +15201,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            p = self.path.split("?")[0]
+            if p in ("/v1/chat/completions", "/chat/completions",
+                     "/v1/responses", "/responses", "/v1/messages"):
+                with qoder_wb_compat.track_inflight():
+                    return self._do_POST()
             return self._do_POST()
         finally:
             # Every streaming return/error path must terminate HTTP chunk framing.
@@ -15170,9 +15221,14 @@ class Handler(BaseHTTPRequestHandler):
         # issue #56：记录客户端 IP（团队账号「是否被共用」统计用）
         try:
             _CLIENT_CTX.ip = self.client_address[0]
+            _CLIENT_CTX.ua = (self.headers.get("User-Agent") or "")[:160]
         except Exception:
             pass
-        path = self.path.split("?")[0]
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path.startswith("/api/"):
+            return qoder_wb_compat.handle_api(
+                sys.modules[__name__], self, "POST", path, parse_qs(parsed.query))
         if path.startswith("/admin/"):
             if not self._panel_ok():
                 return self._error(401, "panel password required", "invalid_request_error")
