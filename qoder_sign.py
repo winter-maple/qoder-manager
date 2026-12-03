@@ -695,13 +695,163 @@ def refresh_cosy_version(env_val=None, auto_env=None, search_roots=None):
 # COSY 协议版本：默认对齐官方 qodercli 1.1.75（cosy-version 头与 payload 共用）；
 # 支持 QD_COSY_VERSION 显式覆盖，或设 QD_COSY_VERSION=auto 自动对齐本机已装 CLI。
 COSY_VERSION, COSY_VERSION_SOURCE = resolve_cosy_version()
-# 官方 CLI 的推理/模型请求不设 User-Agent：签名 WASM 的头表里没有它，请求经
-# 打包的 undici fetch 发出，由 undici 补默认值 "undici"。
+# 官方 CLI 的推理/模型请求不设 User-Agent：签名 WASM 的头表里没有它，npm Node 版经
+# undici fetch 补 "undici"，独立打包版（qodercli 1.1.104，Bun 1.3.9）由 Bun fetch
+# 补 "Bun/1.3.9"。默认保持 "undici" 兼容基线；设 QD_COSY_CLI_PROFILE=modern 或
+# QD_COSY_UA=auto 时自动对齐 "Bun/1.3.9"，显式 QD_COSY_UA 始终最高优先。
+DEFAULT_MODERN_USER_AGENT = "Bun/1.3.9"
 COSY_USER_AGENT = (os.environ.get("QD_COSY_UA") or "undici").strip() or "undici"
 # issue #113：上游按「客户端身份」决定模型授权（kmodel_latest 对桌面端是 vsc:
 # 999.999.999 = 未放量，CLI 才放行）。clienttype 与 version 一样允许覆盖，
 # 这样用户能把自己的 CLI 身份原样搬过来验证，而不必改代码。
 COSY_CLIENT_TYPE = (os.environ.get("QD_COSY_CLIENTTYPE") or "5").strip() or "5"
+_ENV_ON = frozenset(("1", "on", "true", "yes", "enable", "enabled"))
+_ENV_OFF = frozenset(("0", "off", "false", "no", "disable", "disabled"))
+_MODERN_PROFILE_VALS = frozenset(("modern", "1.1.104", "cli1104", "bun", "v2", "1", "on", "true"))
+_INTL_REGION_HOSTS = {
+    "api1.qoder.sh": "1",
+    "api2.qoder.sh": "2",
+    "api3.qoder.sh": "2",
+    "api.qoder.sh": "2",
+    "center.qoder.sh": "2",
+    "openapi.qoder.sh": "2",
+}
+_NATIVE_UMID_LOCK = threading.Lock()
+_NATIVE_UMID_CACHE = {}        # realm -> (fetched_ts, dict)
+_NATIVE_UMID_TTL = 300.0
+_NATIVE_UMID_MULTI_WARNED = set()
+
+
+def cosy_cli_profile():
+    """解析 COSY 协议头档位：'modern'（对齐 qodercli 1.1.104）或 'legacy'（默认基线）。"""
+    raw = str(os.environ.get("QD_COSY_CLI_PROFILE") or "").strip().lower()
+    if raw in _MODERN_PROFILE_VALS:
+        return "modern"
+    return "legacy"
+
+
+def resolve_cosy_user_agent():
+    """解析生效的 COSY User-Agent：显式 QD_COSY_UA > modern/auto(Bun/1.3.9) > 默认基线。"""
+    raw = str(os.environ.get("QD_COSY_UA") or "").strip()
+    if raw:
+        if raw.lower() == "auto":
+            return DEFAULT_MODERN_USER_AGENT
+        return raw
+    if cosy_cli_profile() == "modern":
+        return DEFAULT_MODERN_USER_AGENT
+    return COSY_USER_AGENT
+
+
+def region_header_enabled():
+    """是否对国际版 *.qoder.sh 端点附带官方 X-Qoder-Region 头（默认开启，QD_COSY_REGION_HEADER=0 可关）。"""
+    raw = str(os.environ.get("QD_COSY_REGION_HEADER") or "1").strip().lower()
+    return raw not in _ENV_OFF
+
+
+def resolve_qoder_region(raw_url):
+    """按目标主机解析国际版 X-Qoder-Region（对齐 qodercli 1.1.104 区域路由）。
+
+    CN（*.qoder.com.cn）与自定义 VPC 域名一律不发该头；国际版 *.qoder.sh 默认
+    api1='1'、api2/api3/api/center='2'，可用 QD_QODER_REGION 显式覆盖。
+    """
+    if not region_header_enabled():
+        return ""
+    host = (urlparse(str(raw_url or "")).hostname or "").strip().lower()
+    if not host or not host.endswith(".qoder.sh"):
+        return ""
+    override = str(os.environ.get("QD_QODER_REGION") or "").strip()
+    if override:
+        return override
+    return _INTL_REGION_HOSTS.get(host, "2")
+
+
+def native_umid_mode():
+    """推理链路原生 UMID 复用模式：'off'（默认）/ 'auto'（单号自动生效）/ 'force'。"""
+    raw = str(os.environ.get("QD_COSY_NATIVE_UMID") or "").strip().lower()
+    if raw == "force":
+        return "force"
+    if raw in _ENV_ON or raw == "auto":
+        return "auto"
+    return "off"
+
+
+def _clear_native_umid_cache():
+    """清理内存缓存（测试用）。"""
+    with _NATIVE_UMID_LOCK:
+        _NATIVE_UMID_CACHE.clear()
+        _NATIVE_UMID_MULTI_WARNED.clear()
+
+
+def _resolve_native_umid(realm, uid="", pool_account_count=None):
+    """按开关与单号安全护栏解析本机官方 UMID（含 machineToken/Type/Code/Id/hostname）。
+
+    安全边界：
+    - 默认关闭（多号池保持每号独立派生，防止跨账号关联）；
+    - mode='auto' 且同区可用账号 > 1 时自动停用并打印一次性提示；
+    - 优先纯文件读取官方 CLI 的 ~/.qoder/umid-cache.json + installation_id（零子进程开销），
+      缺失时回退 qoder_accounts.native_machine_identity()。
+    """
+    mode = native_umid_mode()
+    if mode == "off":
+        return {}
+    r = realm if realm in ("cn", "intl") else "intl"
+    if mode == "auto" and pool_account_count is not None and int(pool_account_count) > 1:
+        with _NATIVE_UMID_LOCK:
+            if r not in _NATIVE_UMID_MULTI_WARNED:
+                _NATIVE_UMID_MULTI_WARNED.add(r)
+                try:
+                    print("[cosy-umid] INFO: realm=%s has %d accounts; disabling native UMID on "
+                          "inference to preserve per-account fingerprint isolation "
+                          "(set QD_COSY_NATIVE_UMID=force to override)"
+                          % (r, int(pool_account_count)), file=sys.stderr)
+                except Exception:
+                    pass
+        return {}
+    now = time.monotonic()
+    with _NATIVE_UMID_LOCK:
+        hit = _NATIVE_UMID_CACHE.get(r)
+        if hit and (now - hit[0]) < _NATIVE_UMID_TTL:
+            return dict(hit[1])
+    ident = {}
+    hostname = ""
+    try:
+        import qoder_accounts as _qa
+        ident = _qa.read_cli_umid_cache(r) or {}
+        if not ident:
+            native = _qa.native_machine_identity(r, uid) or {}
+            if native.get("machineToken") and native.get("machineType") and native.get("machineCode"):
+                ident = dict(native)
+        hostname = getattr(_qa, "MACHINE_HOSTNAME", "") or ""
+    except Exception:
+        ident = {}
+    if ident.get("machineToken") and ident.get("machineType") and ident.get("machineCode"):
+        out = {
+            "machineToken": str(ident["machineToken"]),
+            "machineType": str(ident["machineType"]),
+            "machineCode": str(ident["machineCode"]),
+            "machineId": str(ident.get("machineId") or ""),
+            "hostname": str(hostname or ""),
+            "source": str(ident.get("source") or "native"),
+        }
+        with _NATIVE_UMID_LOCK:
+            _NATIVE_UMID_CACHE[r] = (now, out)
+        return dict(out)
+    return {}
+
+
+def native_umid_status(realm="intl", pool_account_count=None):
+    """返回当前原生 UMID 复用状态快照（供 /health 观测，不含敏感令牌内容）。"""
+    mode = native_umid_mode()
+    if mode == "off":
+        return {"mode": "off", "active": False, "source": ""}
+    ident = _resolve_native_umid(realm, "", pool_account_count=pool_account_count)
+    return {
+        "mode": mode,
+        "active": bool(ident.get("machineToken")),
+        "source": ident.get("source") or "",
+    }
+
+
 # issue #64（逆向官方客户端）：官方请求层对所有请求注入 Cosy-MachineOS，
 # Cosy-MachineHostname 只在 infer-sse 场景带；QD_COSY_OS_HEADERS=0 可关。
 def _cosy_os_headers():
@@ -765,8 +915,11 @@ class CosySession(object):
     """
 
     def __init__(self, uid, nickname="", access_token="", refresh_token="",
-                 user_type=DEFAULT_USER_TYPE, org_id="", org_name=""):
+                 user_type=DEFAULT_USER_TYPE, org_id="", org_name="",
+                 realm="", pool_account_count=None):
         self.uid = uid or ""
+        self.realm = realm or ""
+        self.pool_account_count = pool_account_count
         # 稳定设备指纹（防多号关联 / 防机器码漂移）
         self.machine_id = derive_id(self.uid, "machine")
         self.machine_token = derive_machine_token(self.uid)
@@ -799,18 +952,24 @@ class CosySession(object):
         ).decode("ascii")
 
     def bearer(self, body: str, raw_url: str):
-        """返回 (payload_b64, date, bearer)。签名覆盖 body 与去 /algo 的 path。"""
+        """返回 (payload_b64, date, bearer)。签名覆盖 body 与去 /algo 的 path。
+
+        payload 字段严格按官方 qoder_auth_wasm 1.1.104 字面顺序序列化：
+        version -> requestId -> info -> cosyVersion -> ideVersion。
+        """
         path = urlparse(raw_url).path or "/"
         if path.startswith("/algo"):
             path = path[len("/algo"):]
-        payload = {
-            "cosyVersion": COSY_VERSION,
-            "ideVersion": "",
-            "info": self.info,
-            "requestId": str(uuid.uuid4()),
-            "version": "v1",
-        }
-        payload_b64 = base64.b64encode(json_sorted_compact(payload)).decode("ascii")
+        payload_bytes = (
+            '{"version":"v1","requestId":'
+            + json.dumps(str(uuid.uuid4()), ensure_ascii=False)
+            + ',"info":'
+            + json.dumps(self.info, ensure_ascii=False)
+            + ',"cosyVersion":'
+            + json.dumps(COSY_VERSION, ensure_ascii=False)
+            + ',"ideVersion":""}'
+        ).encode("utf-8")
+        payload_b64 = base64.b64encode(payload_bytes).decode("ascii")
         date = str(int(time.time()))
         raw = "\n".join([payload_b64, self.cosy_key, date, body, path])
         sig = hashlib.md5(raw.encode("utf-8")).hexdigest()
@@ -818,8 +977,26 @@ class CosySession(object):
 
     def headers(self, body: str, raw_url: str, model_key: str = "",
                 sse: bool = True, accept: str = "text/event-stream") -> dict:
-        """构造一次推理/模型接口的完整 COSY 签名头（对齐 qodercli 1.1.75）。"""
+        """构造一次推理/模型接口的完整 COSY 签名头。
+
+        - 默认（legacy 档位）保持上游基线头集合与测试兼容；
+        - QD_COSY_CLI_PROFILE=modern 对齐官方 qodercli 1.1.104（推理去
+          cosy-clientip/accept-encoding 补 connection: keep-alive，非推理
+          cosy-clientip=machineId，UA 对齐 Bun/1.3.9）；
+        - 国际版 *.qoder.sh 自动携带官方 x-qoder-region；
+        - QD_COSY_NATIVE_UMID=auto|force 在单号场景复写本机真 UMID 三元组
+          （含 cosy-machinecode）与安装 machineId / 主机名。
+        """
         _, date, bearer = self.bearer(body, raw_url)
+        modern = (cosy_cli_profile() == "modern")
+        realm = self.realm or ("intl" if ".qoder.sh" in str(raw_url or "").lower() else "cn")
+        native = _resolve_native_umid(
+            realm, self.uid, pool_account_count=self.pool_account_count)
+        machine_id = native.get("machineId") or self.machine_id
+        machine_token = native.get("machineToken") or self.machine_token
+        machine_type = native.get("machineType") or self.machine_type
+        machine_code = native.get("machineCode") or ""
+        machine_hostname = native.get("hostname") or self.machine_hostname
         h = {
             "cosy-data-policy": "agree",
             "content-type": "application/json",
@@ -832,19 +1009,31 @@ class CosySession(object):
             "cosy-key": self.cosy_key,
             "accept": accept,
             "authorization": bearer,
-            "accept-encoding": "identity",
             "cosy-version": COSY_VERSION,
-            "cosy-machineid": self.machine_id,
-            "cosy-machinetoken": self.machine_token,
-            "cosy-machinetype": self.machine_type,
-            "cosy-clientip": "169.254.198.161",
+            "cosy-machineid": machine_id,
+            "cosy-machinetoken": machine_token,
+            "cosy-machinetype": machine_type,
             "login-version": "v2",
-            "user-agent": COSY_USER_AGENT,
+            "user-agent": resolve_cosy_user_agent(),
         }
+        if machine_code:
+            h["cosy-machinecode"] = machine_code
+        if modern:
+            if sse:
+                h["connection"] = "keep-alive"
+            else:
+                h["accept-encoding"] = "identity"
+                h["cosy-clientip"] = machine_id
+        else:
+            h["accept-encoding"] = "identity"
+            h["cosy-clientip"] = "169.254.198.161"
+        region = resolve_qoder_region(raw_url)
+        if region:
+            h["x-qoder-region"] = region
         if _cosy_os_headers():
             h["cosy-machineos"] = COSY_MACHINE_OS
             if sse:
-                h["cosy-machinehostname"] = self.machine_hostname
+                h["cosy-machinehostname"] = machine_hostname
         if sse:
             h["cache-control"] = "no-cache"
         if model_key:
@@ -860,7 +1049,7 @@ class CosySessionCache(object):
         self._lock = threading.Lock()
         self._entries = {}
 
-    def get(self, account):
+    def get(self, account, pool_account_count=None):
         token = getattr(account, "access_token", "") or ""
         if not token:
             raise ValueError("cosy: empty access token")
@@ -868,6 +1057,8 @@ class CosySessionCache(object):
         with self._lock:
             hit = self._entries.get(key)
             if hit and hit[0] == token:
+                if pool_account_count is not None:
+                    hit[1].pool_account_count = pool_account_count
                 return hit[1]
         sess = CosySession(
             uid=account.uid,
@@ -877,6 +1068,8 @@ class CosySessionCache(object):
             user_type=getattr(account, "user_type", "") or DEFAULT_USER_TYPE,
             org_id=getattr(account, "organization_id", ""),
             org_name=getattr(account, "organization_name", ""),
+            realm=getattr(account, "realm", ""),
+            pool_account_count=pool_account_count,
         )
         with self._lock:
             self._entries[key] = (token, sess)

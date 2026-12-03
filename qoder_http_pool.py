@@ -67,6 +67,68 @@ class PooledHTTPResponse(object):
         self._eof = False
         self._broken = False
         self._closed = False
+        self._done_hint = False
+        self._drained = False
+        self._drain_failed = False
+
+    def mark_done(self):
+        """标记应用层已读到逻辑终止帧（如 SSE `[DONE]`），关闭时允许短暂排空尾部帧以复用连接。"""
+        self._done_hint = True
+
+    def drain_eof(self, max_bytes=8192, timeout=0.35):
+        """有上限排空响应残留尾部（如 SSE `[DONE]` 后的 `event:finish` 与 chunked 0 块）。
+
+        只有上游未声明 `Connection: close` 且流未损坏时才尝试；超时或超出
+        `max_bytes` 立即放弃，不阻塞，由 `close()` 安全丢弃连接。
+        """
+        if self._closed or self._broken or self._drain_failed:
+            return False
+        if self._eof:
+            return True
+        if getattr(self._resp, "isclosed", lambda: True)():
+            self._eof = True
+            return True
+        if getattr(self._resp, "will_close", True):
+            return False
+        self._done_hint = True
+        sock = getattr(self._conn, "sock", None)
+        old_timeout = None
+        timeout_changed = False
+        if sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"):
+            try:
+                old_timeout = sock.gettimeout()
+                sock.settimeout(float(timeout))
+                timeout_changed = True
+            except Exception:
+                timeout_changed = False
+        remaining = max(0, int(max_bytes))
+        try:
+            while remaining > 0:
+                if getattr(self._resp, "isclosed", lambda: False)():
+                    self._eof = True
+                    self._drained = True
+                    return True
+                chunk = self._resp.read(min(1024, remaining))
+                if not chunk:
+                    self._eof = True
+                    self._drained = True
+                    return True
+                remaining -= len(chunk)
+            if getattr(self._resp, "isclosed", lambda: False)():
+                self._eof = True
+                self._drained = True
+                return True
+            self._drain_failed = True
+            return False
+        except Exception:
+            self._drain_failed = True
+            return False
+        finally:
+            if timeout_changed and sock is not None:
+                try:
+                    sock.settimeout(old_timeout)
+                except Exception:
+                    pass
 
     def info(self):
         return self.headers
@@ -125,6 +187,17 @@ class PooledHTTPResponse(object):
     def close(self):
         if self._closed:
             return
+        if (
+            not self._eof
+            and not self._broken
+            and not self._drain_failed
+            and not getattr(self._resp, "will_close", True)
+            and not getattr(self._resp, "isclosed", lambda: True)()
+        ):
+            if self._done_hint:
+                self.drain_eof(max_bytes=8192, timeout=0.35)
+            else:
+                self.drain_eof(max_bytes=2048, timeout=0.05)
         self._closed = True
         reusable = (
             self._eof
@@ -138,6 +211,9 @@ class PooledHTTPResponse(object):
         except Exception:
             reusable = False
         if reusable:
+            if self._drained:
+                with self._pool._lock:
+                    self._pool._stats["drained"] += 1
             self._pool._release(self._key, self._conn)
         else:
             self._pool._discard(self._conn)
@@ -159,6 +235,7 @@ class UpstreamHTTPPool(object):
             "stale_retries": 0,
             "returned": 0,
             "discarded": 0,
+            "drained": 0,
         }
 
     def _checkout(self, key):
@@ -363,6 +440,7 @@ class UpstreamHTTPPool(object):
                 "stale_retries": self._stats["stale_retries"],
                 "returned": self._stats["returned"],
                 "discarded": self._stats["discarded"],
+                "drained": self._stats["drained"],
             }
 
 

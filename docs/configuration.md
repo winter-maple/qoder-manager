@@ -469,11 +469,15 @@ lenient 是**折中**：它把「整轮丢失」换成「这一轮没有工具�
 | 变量 / 命令 | 默认值 | 说明 |
 |---|---|---|
 | `QD_COSY_VERSION=auto` | `1.1.75` | 设为 `auto` 时按纯文件只读方式探测本机 Qoder CLI 版本（`~/.qoder/bin/qodercli/version.txt` 等），取最高合法版本自动对齐 `cosy-version`；显式版本号优先 |
+| `QD_COSY_CLI_PROFILE` | `legacy` | 设为 `modern`（或 `1.1.104`）时对齐官方独立版 `qodercli 1.1.104` 协议头：推理去掉硬编码 `cosy-clientip: 169.254.198.161` 与 `accept-encoding`、补 `connection: keep-alive`；非推理 `cosy-clientip` 对齐 `machineId`、`GET /model/list` 发标准空 body；`User-Agent` 对齐 `Bun/1.3.9`（显式 `QD_COSY_UA` 仍优先） |
+| `QD_COSY_REGION_HEADER` | `1`（开启） | 对国际版 `*.qoder.sh` 端点自动携带官方 `X-Qoder-Region`（`api1=1`，`api2/api3/api/center=2`；可用 `QD_QODER_REGION` 显式覆盖），CN 端点不发送 |
+| `QD_COSY_NATIVE_UMID` | `off` | 单自用号对齐官方 CLI 的原生设备身份复用：`auto` 在同区仅 1 个启用账号时自动复用本机 `~/.qoder/umid-cache.json` + `installation_id`（或 `runtime-info.exe`）下发真实 `Cosy-MachineToken` / `MachineType` / `MachineCode` 与本机主机名；同区超过 1 个账号时自动回退每号隔离派生（`force` 可强制） |
+| `QD_PASSTHROUGH_PARAMS` | `0` | 设为 `1` 时将 `temperature` / `top_p` / `top_k` / `stop` 透传进上游 `parameters`（`tool_choice` 已默认透传进 `parameters.tool_choice`） |
 | `QD_NO_MACHINE_SALT=1` | `0`（自动持久化本机安装盐） | 默认启动时在 `accounts/settings.json` 生成持久化 32 位 `machine_salt` 隔离各安装实例的设备指纹；老号池需逐字节兼容旧指纹时设 `QD_NO_MACHINE_SALT=1` |
 | `QD_ADAPTIVE_THROTTLE` | 随 `QD_TRAFFIC_GUARD=on` 开启 | 60 桶滑动窗口自适应节流（normal / tight / strict，只紧不松 + 滞回逐级恢复），可通过 `QD_ADAPTIVE_THROTTLE=on\|off` 单独控制 |
 | `QD_TRAFFIC_SOFT_LIMIT_MULT` | `2` | 并发租约等待超时后的有上限软放行倍数（总上限 = 有效并发 × 倍数）；超出硬上限直接返回 HTTP 429 + `Retry-After`；流式输出期间每 30s 心跳续租 |
 | `QD_CHECKIN_STAGGER_SECS` | `300` | 定时多账号批量签到时按账号 UID 稳定哈希错峰的窗口（秒），设为 `0` 关闭 |
-| `QD_HTTP_POOL` | `on` | 上游推理 HTTP/1.1 Keep-Alive 连接池（支持直连及 HTTP 代理 CONNECT 隧道、陈旧连接自动重建）；设为 `off` 回退每次新建连接 |
+| `QD_HTTP_POOL` | `on` | 上游推理 HTTP/1.1 Keep-Alive 连接池（支持直连及 HTTP 代理 CONNECT 隧道、SSE `[DONE]` 尾部自动排空复用、陈旧连接自动重建）；设为 `off` 回退每次新建连接 |
 | `POST /accounts/proxy` | 继承全局代理 | 为单个账号设置独立 `proxyUrl`（支持 `http://...`、`https://...`、`direct` 或留空继承全局）；非法代理 fail-closed 禁止出站，绝不静默直连 |
 | `QD_ENCRYPT_ACCOUNTS=1` | `0` | Windows 下启用 DPAPI (`CryptProtectData`) 加密本地 `accounts/*.json` 敏感令牌字段；提供 CLI 一键迁移 `python qoder_proxy.py --encrypt-accounts` / `--decrypt-accounts` |
-| `start-claude-code-gateway.bat` | — | Windows 单号 + Claude Code 推荐启动脚本，默认开启 `QD_IDENTITY_GUARD=1`、`QD_TRAFFIC_GUARD=on`、`QD_ADAPTIVE_THROTTLE=on`、`QD_COSY_VERSION=auto` 并保留系统代理 |
+| `start-claude-code-gateway.bat` | — | Windows 单号 + Claude Code 推荐启动脚本，默认开启 `QD_IDENTITY_GUARD=1`、`QD_TRAFFIC_GUARD=on`、`QD_ADAPTIVE_THROTTLE=on`、`QD_COSY_VERSION=auto`、`QD_COSY_CLI_PROFILE=modern`、`QD_COSY_NATIVE_UMID=auto`、`QD_INTL_GATEWAY=https://api1.qoder.sh`、`QD_PASSTHROUGH_PARAMS=1` 并保留系统代理 |

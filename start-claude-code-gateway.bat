@@ -29,5 +29,20 @@ rem 4) Auto-align cosy-version with locally installed Qoder CLI if present
 rem    (falls back to built-in default when Qoder CLI is not installed).
 if not defined QD_COSY_VERSION set "QD_COSY_VERSION=auto"
 
+rem 5) Align wire protocol with official qodercli 1.1.104 (Bun/1.3.9 UA,
+rem    no legacy 169.254.198.161 clientip on infer, empty-body GET /model/list,
+rem    and X-Qoder-Region on INTL endpoints).
+if not defined QD_COSY_CLI_PROFILE set "QD_COSY_CLI_PROFILE=modern"
+
+rem 6) Single-account self-use: reuse local native UMID identity (Cosy-MachineToken/
+rem    MachineType/MachineCode + installation_id + hostname) to match official CLI.
+rem    Auto-disables if >1 enabled account exists in the same realm.
+if not defined QD_COSY_NATIVE_UMID set "QD_COSY_NATIVE_UMID=auto"
+
+rem 7) Prefer fastest INTL inference host elected by local qodercli (api1.qoder.sh)
+rem    and pass through temperature / top_p / top_k / stop into upstream parameters.
+if not defined QD_INTL_GATEWAY set "QD_INTL_GATEWAY=https://api1.qoder.sh"
+if not defined QD_PASSTHROUGH_PARAMS set "QD_PASSTHROUGH_PARAMS=1"
+
 call "%~dp0start-qoder-proxy.bat" %*
 exit /b %ERRORLEVEL%

@@ -425,7 +425,7 @@ REALM_CONFIGS = {
         # 拆成两个集群——inference=api3、securityInference=api2；api1 已不在官方
         # 候选首位（本机实测也常年超时）。这里按官方顺序对齐：api3 主、api2/api1 备。
         "gateway": os.environ.get("QD_INTL_GATEWAY") or "https://api3.qoder.sh",
-        "gateway_fallbacks": ("https://api2.qoder.sh", "https://api1.qoder.sh"),
+        "gateway_fallbacks": ("https://api2.qoder.sh", "https://api1.qoder.sh", "https://api3.qoder.sh"),
         # 官方另有 securityInference 用途端点（intl=api2）；网关不主动调用，仅记录。
         "security_inference": "https://api2.qoder.sh",
         "website": "https://qoder.com",
@@ -633,12 +633,91 @@ def desktop_install_dir(realm):
     return ""
 
 
+def _cli_umid_candidates(realm, home_dir=None):
+    """扫描官方 Qoder CLI 自动释放的 UMID 二进制目录（~/.qoder/.bin/umid-*）。
+
+    按修改时间倒序返回匹配目录列表，确保纯 CLI 机器（未装桌面端）同样能定位
+    官方 runtime-info[.exe]。
+    """
+    home = home_dir or os.path.expanduser("~")
+    sub_homes = (".qoder-cn", ".qoder") if realm == "cn" else (".qoder",)
+    dirs = []
+    for sh in sub_homes:
+        bin_dir = os.path.join(home, sh, ".bin")
+        if not os.path.isdir(bin_dir):
+            continue
+        try:
+            entries = os.listdir(bin_dir)
+        except OSError:
+            continue
+        for name in entries:
+            if not name.startswith("umid-"):
+                continue
+            full = os.path.join(bin_dir, name)
+            if os.path.isdir(full):
+                try:
+                    mt = os.path.getmtime(full)
+                except OSError:
+                    mt = 0.0
+                dirs.append((mt, full))
+    dirs.sort(key=lambda item: item[0], reverse=True)
+    return [d for _, d in dirs]
+
+
+def read_cli_umid_cache(realm="intl", home_dir=None):
+    """纯文件只读：读取官方 Qoder CLI 本机缓存的 umid-cache.json 与 installation_id。
+
+    不启动任何子进程；字段不全或文件缺失返回 {}。
+    返回字段：machineToken / machineType / machineCode / machineId / environment / source。
+    """
+    home = home_dir or os.path.expanduser("~")
+    sub = ".qoder-cn" if realm == "cn" else ".qoder"
+    base = os.path.join(home, sub)
+    cache_path = os.path.join(base, "umid-cache.json")
+    try:
+        with open(cache_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    info = doc.get("info")
+    if not isinstance(info, dict):
+        return {}
+    token = str(info.get("machineToken") or "").strip()
+    mtype = str(info.get("machineType") or "").strip()
+    code = str(info.get("machineCode") or "").strip()
+    if not (token and mtype and code):
+        return {}
+    machine_id = ""
+    inst_path = os.path.join(base, "installation_id")
+    try:
+        with open(inst_path, encoding="utf-8") as fh:
+            cand_id = fh.read(128).strip()
+        if len(cand_id) == 36 and cand_id.count("-") == 4:
+            machine_id = cand_id
+    except Exception:
+        pass
+    vm_info = info.get("vmInfo") if isinstance(info.get("vmInfo"), dict) else {}
+    return {
+        "machineToken": token,
+        "machineType": mtype,
+        "machineCode": code,
+        "machineId": machine_id,
+        "vm": bool(vm_info.get("isVm")),
+        "vm_info": vm_info,
+        "environment": str(doc.get("environment") if doc.get("environment") is not None else ""),
+        "source": "cli-umid-cache",
+    }
+
+
 def runtime_info_exe(realm):
     """定位 runtime-info 原生风控身份桥；找不到返回空串。
 
-    查找顺序（先桌面客户端，再提取目录）：
+    查找顺序（先桌面客户端，再官方 CLI 释放目录，最后提取目录）：
       1. <桌面客户端安装目录>/{resources,Resources}/umid/runtime-info[.exe]；
-      2. 提取目录 $QD_UMID_DIR、<repo>/umid：
+      2. 官方 CLI 释放目录 ~/.qoder/.bin/umid-*（CN 优先 ~/.qoder-cn/.bin/umid-*）；
+      3. 提取目录 $QD_UMID_DIR、<repo>/umid：
          - Windows：runtime-info.exe（需同目录存在 sgsdk.dll）；
          - POSIX：runtime-info（由 _install_umid.py 提取）。
 
@@ -662,7 +741,7 @@ def runtime_info_exe(realm):
             if found:
                 break
     if not found:
-        extracted = []
+        extracted = list(_cli_umid_candidates(realm))
         umid_dir = (os.environ.get("QD_UMID_DIR") or "").strip()
         if umid_dir:
             extracted.append(umid_dir)

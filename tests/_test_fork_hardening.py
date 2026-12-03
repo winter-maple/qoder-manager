@@ -379,6 +379,259 @@ try:
     else:
         print("  [SKIP] 非 Windows 平台跳过实时 DPAPI 往返测试")
 
+    # ------------------------------------------------------------------
+    # 8. SSE [DONE] 尾部排空与 HTTP/1.1 Keep-Alive 复用（修复 0% 命中率）
+    # ------------------------------------------------------------------
+    print("[8] SSE [DONE] 尾部排空与 Keep-Alive 复用")
+    _sse_conn_ids = set()
+
+    class _ChunkedSSEHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            if ln:
+                self.rfile.read(ln)
+            _sse_conn_ids.add(id(self.connection))
+            if self.path == "/sse-normal":
+                chunks = [
+                    b'data:{"statusCodeValue":200,"body":"{\\"choices\\":[{\\"delta\\":{\\"content\\":\\"hi\\"}}]}"}\n\n',
+                    b'data:{"statusCodeValue":200,"body":"[DONE]"}\n\n',
+                    b'event:finish\ndata:{"firstTokenDuration":15,"totalDuration":22}\n\n',
+                ]
+            else:
+                # 模拟客户端中途断开后残留 >8KB 尾部数据（不应阻塞也不应污染连接）
+                chunks = [
+                    b'data:{"statusCodeValue":200,"body":"[DONE]"}\n\n',
+                    b'event:finish\ndata:' + (b"x" * 12000) + b'\n\n',
+                ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            for ch in chunks:
+                self.wfile.write(("%x\r\n" % len(ch)).encode("ascii") + ch + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+    class _ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    _sse_srv = _ReusableTCPServer(("127.0.0.1", 0), _ChunkedSSEHandler)
+    _sse_port = _sse_srv.server_address[1]
+    _sse_thr = threading.Thread(target=_sse_srv.serve_forever, daemon=True)
+    _sse_thr.start()
+    _sse_pool = HP.UpstreamHTTPPool(max_idle_per_key=2, idle_ttl=30.0)
+    try:
+        for _idx in range(2):
+            _req = urllib.request.Request(
+                "http://127.0.0.1:%d/sse-normal" % _sse_port,
+                data=b"{}", method="POST")
+            with _sse_pool.open_request(_req, timeout=5) as _resp:
+                _frames = list(P.iter_inner_sse(_resp))
+                check("SSE 第 %d 轮正常解包" % (_idx + 1), len(_frames) == 1)
+        _st_sse = _sse_pool.status()
+        check("SSE [DONE] 后自动排空 event:finish 并归还复用（hits>=1, returned==2, discarded==0）",
+              _st_sse["hits"] == 1 and _st_sse["misses"] == 1
+              and _st_sse["returned"] == 2 and _st_sse["discarded"] == 0
+              and _st_sse["drained"] >= 2 and len(_sse_conn_ids) == 1,
+              (_st_sse, len(_sse_conn_ids)))
+
+        _req_big = urllib.request.Request(
+            "http://127.0.0.1:%d/sse-oversized-tail" % _sse_port,
+            data=b"{}", method="POST")
+        with _sse_pool.open_request(_req_big, timeout=5) as _resp_big:
+            list(P.iter_inner_sse(_resp_big))
+        _st_big = _sse_pool.status()
+        check("尾部残留超出排空上限时安全丢弃连接，不投毒连接池",
+              _st_big["discarded"] >= 1 and _st_big["idle_connections"] == 0,
+              _st_big)
+    finally:
+        _sse_pool.clear()
+        _sse_srv.shutdown()
+        _sse_srv.server_close()
+
+    # ------------------------------------------------------------------
+    # 9. qodercli 1.1.104 协议对齐：payload 键序 / X-Qoder-Region / modern 档位
+    # ------------------------------------------------------------------
+    print("[9] qodercli 1.1.104 协议对齐与 X-Qoder-Region")
+    import base64 as _b64
+    import hashlib as _hl
+    import unittest.mock as _mock
+    import types as _types
+
+    _s_order = S.CosySession("uid-order-1", realm="intl")
+    _pb64, _dt, _br = _s_order.bearer("BODY", "https://api1.qoder.sh/algo/api/v2/test")
+    _raw_payload = _b64.b64decode(_pb64).decode("utf-8")
+    check("COSY payload 严格按官方 WASM 字面键序（version -> requestId -> info -> cosyVersion -> ideVersion）",
+          _raw_payload.startswith('{"version":"v1","requestId":"')
+          and _pb64.startswith("eyJ2ZXJzaW9uIjoidjEi")
+          and '","cosyVersion":"' in _raw_payload
+          and _raw_payload.endswith('","ideVersion":""}'),
+          _raw_payload[:120])
+    _expect_sig = _hl.md5(("\n".join([_pb64, _s_order.cosy_key, _dt, "BODY", "/api/v2/test"])).encode("utf-8")).hexdigest()
+    check("COSY MD5 签名与官方算法一致", _br == "Bearer COSY." + _pb64 + "." + _expect_sig)
+
+    _h_api1 = _s_order.headers("{}", "https://api1.qoder.sh/algo/x", sse=True)
+    _h_api2 = _s_order.headers("{}", "https://api2.qoder.sh/algo/x", sse=True)
+    _h_center = _s_order.headers("{}", "https://center.qoder.sh/algo/x", sse=False)
+    _h_cn = S.CosySession("uid-cn-1", realm="cn").headers("{}", "https://gateway.qoder.com.cn/algo/x", sse=True)
+    check("国际版按主机自动带 X-Qoder-Region（api1=1, api2/center=2），CN 不发",
+          _h_api1.get("x-qoder-region") == "1"
+          and _h_api2.get("x-qoder-region") == "2"
+          and _h_center.get("x-qoder-region") == "2"
+          and "x-qoder-region" not in _h_cn,
+          (_h_api1.get("x-qoder-region"), _h_api2.get("x-qoder-region"), _h_cn.get("x-qoder-region")))
+
+    with _mock.patch.dict(os.environ, {"QD_COSY_REGION_HEADER": "0"}):
+        check("QD_COSY_REGION_HEADER=0 可关闭 X-Qoder-Region",
+              "x-qoder-region" not in _s_order.headers("{}", "https://api1.qoder.sh/algo/x"))
+    with _mock.patch.dict(os.environ, {"QD_QODER_REGION": "3"}):
+        check("QD_QODER_REGION 可显式覆盖区域码",
+              _s_order.headers("{}", "https://api1.qoder.sh/algo/x").get("x-qoder-region") == "3")
+
+    with _mock.patch.dict(os.environ, {"QD_COSY_CLI_PROFILE": "modern"}, clear=False):
+        os.environ.pop("QD_COSY_UA", None)
+        _hm_sse = _s_order.headers("{}", "https://api1.qoder.sh/algo/x", sse=True)
+        _hm_get = _s_order.headers("", "https://api1.qoder.sh/algo/api/v2/model/list", sse=False, accept="application/json")
+        check("modern 档位推理头去 cosy-clientip/accept-encoding，补 connection: keep-alive，UA 为 Bun/1.3.9",
+              "cosy-clientip" not in _hm_sse
+              and "accept-encoding" not in _hm_sse
+              and _hm_sse.get("connection") == "keep-alive"
+              and _hm_sse.get("user-agent") == "Bun/1.3.9",
+              _hm_sse)
+        check("modern 档位非推理头 cosy-clientip=machineId，保留 accept-encoding: identity",
+              _hm_get.get("cosy-clientip") == _hm_get.get("cosy-machineid")
+              and _hm_get.get("cosy-clientip") != "169.254.198.161"
+              and _hm_get.get("accept-encoding") == "identity"
+              and _hm_get.get("user-agent") == "Bun/1.3.9",
+              _hm_get)
+
+        # 验证 modern 档位下 read_dynamic_models 发送空 body GET
+        _captured_reqs = []
+        _fake_json = json.dumps({"chat": [{"key": "m1", "display_name": "M1"}]}).encode("utf-8")
+
+        def _fake_urlopen(req, timeout=15):
+            _captured_reqs.append(req)
+            return io.BytesIO(_fake_json)
+
+        _fake_acct = A.Account({"uid": "uid-mod-1", "realm": "intl", "accessToken": "tok-m"})
+        _fake_pool = _types.SimpleNamespace(pick=lambda **kw: _fake_acct, accounts=[_fake_acct])
+        with _mock.patch.object(P, "POOL", _fake_pool), \
+             _mock.patch.object(P, "gateway_candidates", return_value=["https://api1.qoder.sh"]), \
+             _mock.patch.object(P, "validate_public_http_url", side_effect=lambda u: u), \
+             _mock.patch.object(P.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            _mods = P.read_dynamic_models("intl")
+        check("modern 档位 GET /model/list 发送标准空 body（data is None）",
+              len(_mods) == 1 and len(_captured_reqs) == 1 and _captured_reqs[0].data is None,
+              (_mods, _captured_reqs[0].data if _captured_reqs else None))
+
+    # ------------------------------------------------------------------
+    # 10. 单自用号原生 UMID 复用 + 多号池自动防护 + CLI UMID 目录发现
+    # ------------------------------------------------------------------
+    print("[10] 单号原生 UMID 复用与多号防关联护栏")
+    _fake_home = os.path.join(TMP, "fake_home")
+    _fake_qoder = os.path.join(_fake_home, ".qoder")
+    _fake_umid_bin = os.path.join(_fake_qoder, ".bin", "umid-win32-x64-deadbeef")
+    os.makedirs(_fake_umid_bin)
+    io.open(os.path.join(_fake_umid_bin, "runtime-info.exe"), "wb").write(b"MZ")
+    io.open(os.path.join(_fake_umid_bin, "sgsdk.dll"), "wb").write(b"MZ")
+    _fake_inst_id = "11111111-2222-4333-a444-555555555555"
+    io.open(os.path.join(_fake_qoder, "installation_id"), "w", encoding="utf-8").write(_fake_inst_id + "\n")
+    io.open(os.path.join(_fake_qoder, "umid-cache.json"), "w", encoding="utf-8").write(json.dumps({
+        "version": 1, "environment": 4, "platform": "win32", "arch": "x64",
+        "info": {
+            "machineToken": "P1gA" + "X" * 84,
+            "machineType": "5887deadbeef001122",
+            "machineCode": "5aa4cafebabe001122",
+        },
+    }))
+
+    _cands = A._cli_umid_candidates("intl", home_dir=_fake_home)
+    check("_cli_umid_candidates 发现 ~/.qoder/.bin/umid-* 目录",
+          _cands == [_fake_umid_bin], _cands)
+    _cli_umid = A.read_cli_umid_cache("intl", home_dir=_fake_home)
+    check("read_cli_umid_cache 读出真实 88 位 token/type/code 与 installation_id",
+          len(_cli_umid.get("machineToken", "")) == 88
+          and _cli_umid.get("machineCode") == "5aa4cafebabe001122"
+          and _cli_umid.get("machineId") == _fake_inst_id,
+          _cli_umid)
+
+    S._clear_native_umid_cache()
+    with _mock.patch.object(A, "read_cli_umid_cache", return_value=_cli_umid):
+        with _mock.patch.dict(os.environ, {"QD_COSY_NATIVE_UMID": "auto"}):
+            _s_single = S.CosySession("uid-single", realm="intl", pool_account_count=1)
+            _h_single = _s_single.headers("{}", "https://api1.qoder.sh/algo/x", sse=True)
+            check("单号 auto 模式复写原生 UMID（含 cosy-machinecode 与真实 88 位 token）",
+                  _h_single.get("cosy-machinetoken") == _cli_umid["machineToken"]
+                  and _h_single.get("cosy-machinetype") == _cli_umid["machineType"]
+                  and _h_single.get("cosy-machinecode") == _cli_umid["machineCode"]
+                  and _h_single.get("cosy-machineid") == _fake_inst_id,
+                  _h_single)
+            _s_multi = S.CosySession("uid-multi", realm="intl", pool_account_count=2)
+            _h_multi = _s_multi.headers("{}", "https://api1.qoder.sh/algo/x", sse=True)
+            check("多号池 auto 模式自动停用原生 UMID（无 cosy-machinecode，保持号间派生隔离）",
+                  "cosy-machinecode" not in _h_multi
+                  and _h_multi.get("cosy-machinetoken") != _cli_umid["machineToken"]
+                  and _h_multi.get("cosy-machineid") != _fake_inst_id,
+                  _h_multi)
+        with _mock.patch.dict(os.environ, {"QD_COSY_NATIVE_UMID": "force"}):
+            _s_force = S.CosySession("uid-force", realm="intl", pool_account_count=3)
+            _h_force = _s_force.headers("{}", "https://api1.qoder.sh/algo/x", sse=True)
+            check("force 模式可显式覆写原生 UMID",
+                  _h_force.get("cosy-machinecode") == _cli_umid["machineCode"])
+    S._clear_native_umid_cache()
+
+    # ------------------------------------------------------------------
+    # 11. build_qoder_body parameters 透传与启动脚本 / env_report 检查
+    # ------------------------------------------------------------------
+    print("[11] parameters 透传与启动脚本增强校验")
+    _acc_p = A.Account({"uid": "uid-param-1", "realm": "intl", "accessToken": "tok"})
+    _req_p = {
+        "model": "claude-sonnet-4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "Read", "parameters": {"type": "object"}}}],
+        "tool_choice": {"type": "function", "function": {"name": "Read"}},
+        "temperature": 0.25,
+        "top_p": 0.9,
+        "top_k": 40,
+        "stop": ["</end>"],
+    }
+    _req_p_orig = json.dumps(_req_p, sort_keys=True)
+    with _mock.patch.dict(os.environ, {"QD_PASSTHROUGH_PARAMS": "0"}):
+        _b_off = P.build_qoder_body(_req_p, _acc_p, "sonnet", realm="intl")
+        check("默认透传 tool_choice 到 parameters（不改入参 payload），采样参数默认不透传",
+              _b_off["parameters"].get("tool_choice") == "Read"
+              and "temperature" not in _b_off["parameters"]
+              and json.dumps(_req_p, sort_keys=True) == _req_p_orig,
+              _b_off["parameters"])
+    with _mock.patch.dict(os.environ, {"QD_PASSTHROUGH_PARAMS": "1"}):
+        _b_on = P.build_qoder_body(_req_p, _acc_p, "sonnet", realm="intl")
+        check("QD_PASSTHROUGH_PARAMS=1 透传 temperature / top_p / top_k / stop / tool_choice",
+              _b_on["parameters"].get("tool_choice") == "Read"
+              and _b_on["parameters"].get("temperature") == 0.25
+              and _b_on["parameters"].get("top_p") == 0.9
+              and _b_on["parameters"].get("top_k") == 40
+              and _b_on["parameters"].get("stop") == ["</end>"],
+              _b_on["parameters"])
+
+    check("Claude Code 启动脚本包含 A+B 增强配置",
+          "QD_COSY_CLI_PROFILE=modern" in _cc_bat
+          and "QD_COSY_NATIVE_UMID=auto" in _cc_bat
+          and "QD_INTL_GATEWAY=https://api1.qoder.sh" in _cc_bat
+          and "QD_PASSTHROUGH_PARAMS=1" in _cc_bat)
+    _env_now = P.env_report()
+    check("env_report 暴露新协议与 UMID 观测字段",
+          {"cosy_cli_profile", "cosy_user_agent", "cosy_region_header",
+           "cosy_native_umid", "cosy_native_umid_active", "passthrough_params",
+           "intl_gateway"} <= set(_env_now),
+          sorted(_env_now))
+
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

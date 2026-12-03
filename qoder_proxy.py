@@ -3283,11 +3283,37 @@ def fetch_models_merged():
     return out
 
 
+def _realm_enabled_account_count(realm):
+    """统计指定区域当前已启用且带 token 的账号数（供单号原生 UMID 护栏判定）。"""
+    if not POOL or not realm:
+        return None
+    try:
+        accts = getattr(POOL, "accounts", None)
+        if not isinstance(accts, list):
+            return None
+        return sum(1 for a in accts
+                   if getattr(a, "realm", "") == realm
+                   and getattr(a, "enabled", True)
+                   and getattr(a, "access_token", ""))
+    except Exception:
+        return None
+
+
+def _get_cosy_session(account):
+    """获取账号 COSY 会话并同步当前区域账号数（兼容单参 SESSIONS.get 测试桩）。"""
+    sess = SESSIONS.get(account)
+    if isinstance(sess, qoder_sign.CosySession):
+        sess.pool_account_count = _realm_enabled_account_count(
+            getattr(account, "realm", ""))
+    return sess
+
+
 def read_dynamic_models(realm=None):
     """COSY 签名拉取 /algo/api/v2/model/list（chat + app-only 对话模型）。失败返回 []。
 
-    注意：签名的 body 是 qoder_encode("{}")，请求必须**带同款 body**发出
-    （服务端校验签名与 body 一致，裸 GET 会 403）。
+    - legacy 档位：签名与请求体均为 qoder_encode("{}")（兼容既有上游测试与基线）；
+    - modern 档位（QD_COSY_CLI_PROFILE=modern）：对齐 qodercli 1.1.104，发标准空 body GET
+      并以空串 "" 参与签名。
 
     主机按官方的候选顺序尝试（国际版 api1 → api2 → api3）：切换主机不影响
     签名（签名只覆盖 path），单个域名故障不再导致模型清单整体拉取失败。
@@ -3296,17 +3322,18 @@ def read_dynamic_models(realm=None):
     account = POOL.pick(realm=r) if POOL else None
     if account is None:
         return []
-    # 签名以 qoder_encode("{}") 作为 body 参与 MD5；请求同样携带该 body。
-    sign_body = qoder_encode(b"{}")
+    modern = (qoder_sign.cosy_cli_profile() == "modern")
+    sign_body = "" if modern else qoder_encode(b"{}")
+    req_data = None if modern else sign_body.encode("utf-8")
     payload = None
     for host in gateway_candidates(r, qoder_accounts.account_realm_config(account)):
         raw_url = host + MODELS_PATH
         try:
-            sess = SESSIONS.get(account)
+            sess = _get_cosy_session(account)
             headers = sess.headers(sign_body, raw_url, model_key="", sse=False,
                                    accept="application/json")
             url = validate_public_http_url(raw_url)
-            req = urllib.request.Request(url, data=sign_body.encode("utf-8"),
+            req = urllib.request.Request(url, data=req_data,
                                          method="GET", headers=headers)
             opener = (qoder_accounts._opener_for_request().open
                       if qoder_accounts.account_realm_config(account).get("vpc_instance")
@@ -7456,6 +7483,42 @@ def build_qoder_body(payload, account, model_key, realm=None, conversation=None)
                 % (note, model_key or model, supported_efforts(catalog_meta)), tag="chat")
         if norm:
             params["reasoning_effort"] = norm
+    # 对齐 qodercli 1.1.104 dk()：将已归一化的 tool_choice 透传进 parameters.tool_choice
+    # （绝不修改入参 payload；与 normalize_tool_choice 保持同口径）。
+    _tc_raw = payload.get("tool_choice")
+    if _tc_raw is not None:
+        _tc_norm = None
+        if isinstance(_tc_raw, str):
+            _tc_s = _tc_raw.strip()
+            if _tc_s:
+                _tc_norm = _tc_s
+        elif isinstance(_tc_raw, dict):
+            _tc_t = str(_tc_raw.get("type") or "").strip().lower()
+            if _tc_t in ("auto", "none", "required"):
+                _tc_norm = _tc_t
+            elif _tc_t == "function":
+                _tc_fn = ((_tc_raw.get("function") or {}).get("name")
+                          or _tc_raw.get("name") or "").strip()
+                _tc_norm = _tc_fn or "auto"
+        if _tc_norm is not None:
+            params["tool_choice"] = _tc_norm
+    # 可选采样参数透传（QD_PASSTHROUGH_PARAMS=1，默认关以保持上游基线测试口径）：
+    # 对齐 qodercli 1.1.104 dk() 透传 temperature / top_p / top_k / stop。
+    if _passthrough_params_enabled():
+        for _pk in ("temperature", "top_p"):
+            _pv = payload.get(_pk)
+            if isinstance(_pv, (int, float)) and not isinstance(_pv, bool):
+                params[_pk] = float(_pv)
+        _tk = payload.get("top_k")
+        if isinstance(_tk, int) and not isinstance(_tk, bool) and _tk > 0:
+            params["top_k"] = _tk
+        _st = payload.get("stop")
+        if isinstance(_st, str) and _st:
+            params["stop"] = [_st]
+        elif isinstance(_st, list):
+            _stops = [str(s) for s in _st if isinstance(s, str) and s]
+            if _stops:
+                params["stop"] = _stops
     body["parameters"] = params
 
     # tools：客户端给了就用客户端的（custom freeform 已降级），否则置空，
@@ -8195,6 +8258,12 @@ def _measure_clock_skew(timeout=4.0):
         return None
 
 
+def _passthrough_params_enabled():
+    """是否将 temperature/top_p/top_k/stop 透传进上游 parameters（QD_PASSTHROUGH_PARAMS=1 开启）。"""
+    raw = str(os.environ.get("QD_PASSTHROUGH_PARAMS") or "").strip().lower()
+    return raw in ("1", "on", "true", "yes", "enable", "enabled")
+
+
 def env_report():
     """容器/部署环境自检（给启动日志与 /health 用，不含凭证）。"""
     try:
@@ -8202,6 +8271,14 @@ def env_report():
     except Exception:
         writable = False
     ident = os.path.join(ACCOUNTS_DIR, "machine_identity.json")
+    _active_realm = CURRENT_REALM
+    if POOL and getattr(POOL, "accounts", None):
+        _realms = {getattr(a, "realm", "") for a in POOL.accounts
+                   if getattr(a, "enabled", True) and getattr(a, "access_token", "")}
+        if len(_realms) == 1:
+            _active_realm = next(iter(_realms)) or _active_realm
+    _umid_st = qoder_sign.native_umid_status(
+        _active_realm, pool_account_count=_realm_enabled_account_count(_active_realm))
     return {
         "container": _in_container(),
         "proxy": bool(os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
@@ -8214,6 +8291,14 @@ def env_report():
             _traffic_guard_mode()),
         "cosy_version": qoder_sign.COSY_VERSION,
         "cosy_version_source": getattr(qoder_sign, "COSY_VERSION_SOURCE", "default"),
+        "cosy_cli_profile": qoder_sign.cosy_cli_profile(),
+        "cosy_user_agent": qoder_sign.resolve_cosy_user_agent(),
+        "cosy_region_header": qoder_sign.region_header_enabled(),
+        "cosy_native_umid": _umid_st["mode"],
+        "cosy_native_umid_active": _umid_st["active"],
+        "cosy_native_umid_source": _umid_st["source"],
+        "passthrough_params": _passthrough_params_enabled(),
+        "intl_gateway": (qoder_accounts.REALM_CONFIGS.get("intl") or {}).get("gateway", ""),
         "machine_salt_active": bool(qoder_fingerprint.get_install_salt()),
         "accounts_encrypted": qoder_accounts.encrypt_accounts_enabled(),
     }
@@ -9535,7 +9620,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         tries = 0                 # 瞬时故障重试计数（1s/2s 退避）
         while True:
             try:
-                sess = SESSIONS.get(account)
+                sess = _get_cosy_session(account)
                 headers = sess.headers(encoded, raw_url, model_key=model_key,
                                        sse=True)
                 chat_url = validate_public_http_url(raw_url)
@@ -10081,6 +10166,11 @@ def iter_inner_sse(resp, holder=None, *, chat_display=False):
         if not isinstance(body, str):
             continue
         if body == "[DONE]":
+            # 读完 `[DONE]` 后立即对连接池响应做有上限排空（吞掉紧随其后的
+            # `event:finish` 与 chunked 0 块），使底层 HTTP/1.1 Keep-Alive 连接可复用。
+            drain = getattr(resp, "drain_eof", None)
+            if callable(drain):
+                drain()
             break
         try:
             inner = json.loads(body)
