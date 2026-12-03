@@ -575,7 +575,7 @@ def should_serve_webui_get(px, handler, path):
         return False
     if p.startswith("/api/") or p.startswith("/v1/") or p.startswith("/admin/") or p.startswith("/panel/"):
         return False
-    if p.startswith("/_next/") or p.startswith("/favicon/"):
+    if p.startswith("/_next/") or p.startswith("/favicon/") or p == "/favicon.ico":
         return True
     if p in ("/", "/dashboard", "/dashboard/", "/login", "/login/",
              "/keys", "/keys/", "/stats", "/stats/", "/playground", "/playground/"):

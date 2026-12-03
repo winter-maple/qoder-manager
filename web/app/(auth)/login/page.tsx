@@ -3,7 +3,8 @@
 import {useEffect, useState} from 'react';
 import {useRouter} from 'next/navigation';
 import {motion} from 'motion/react';
-import {Bot, Loader2, LogIn} from 'lucide-react';
+import {Loader2, LogIn} from 'lucide-react';
+import {withBasePath} from '@/lib/base-path';
 import {errText} from '@/lib/api';
 import {useAuth} from '@/lib/auth-context';
 import {Button} from '@/components/ui/button';
@@ -91,9 +92,11 @@ export default function LoginPage() {
         className="w-full max-w-sm"
       >
         <div className="mb-6 flex flex-col items-center gap-3 text-center">
-          <div className="grid h-11 w-11 place-items-center rounded-2xl bg-primary text-primary-foreground">
-            <Bot className="h-5 w-5" />
-          </div>
+          <img
+            src={withBasePath('/favicon/apple-touch-icon.png?v=qoder')}
+            alt="Qoder"
+            className="h-11 w-11 rounded-2xl shadow-sm"
+          />
           <div className="space-y-1">
             <h1 className="text-lg font-semibold tracking-[-0.01em]">Qoder2API-Hub</h1>
             <p className="text-xs text-muted-foreground">
