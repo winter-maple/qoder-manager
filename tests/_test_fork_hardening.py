@@ -26,7 +26,6 @@ from _suite_head import *          # noqa: F401,F403
 P, A = bootstrap()
 declare_suite(__file__, [
     "start-qoder-proxy.bat",
-    "start-claude-code-gateway.bat",
     "qoder_sign.py",
     "qoder_fingerprint.py",
     "qoder_settings.py",
@@ -53,16 +52,13 @@ try:
     _bat = io.open(os.path.join(ROOT, "start-qoder-proxy.bat"), encoding="ascii").read()
     check("start-qoder-proxy.bat 保存并恢复大写代理变量",
           "$saved = @{}" in _bat and "SetEnvironmentVariable($k, $saved[$k], 'Process')" in _bat)
-    _cc_bat_path = os.path.join(ROOT, "start-claude-code-gateway.bat")
-    check("start-claude-code-gateway.bat 存在且纯 ASCII", os.path.isfile(_cc_bat_path))
-    _cc_bat = io.open(_cc_bat_path, encoding="ascii").read()
-    check("Claude Code 启动脚本开启四大推荐保护",
-          "QD_IDENTITY_GUARD=1" in _cc_bat
-          and "QD_TRAFFIC_GUARD=on" in _cc_bat
-          and "QD_STRUCTURED_TOOL_HISTORY_REALMS=cn,intl" in _cc_bat
-          and "QD_COSY_VERSION=auto" in _cc_bat)
-    check("Claude Code 启动脚本委托 start-qoder-proxy.bat",
-          'call "%~dp0start-qoder-proxy.bat"' in _cc_bat)
+    check("start-qoder-proxy.bat 开启四大推荐保护",
+          "QD_IDENTITY_GUARD=1" in _bat
+          and "QD_TRAFFIC_GUARD=on" in _bat
+          and "QD_STRUCTURED_TOOL_HISTORY_REALMS=cn,intl" in _bat
+          and "QD_COSY_VERSION=auto" in _bat)
+    check("根目录合并为单一启动脚本（不再有重复 start-claude-code-gateway.bat）",
+          not os.path.exists(os.path.join(ROOT, "start-claude-code-gateway.bat")))
 
     # ------------------------------------------------------------------
     # 2. 本机 CLI 版本自动探测与对齐
@@ -622,13 +618,13 @@ try:
               and _b_on["parameters"].get("stop") == ["</end>"],
               _b_on["parameters"])
 
-    check("Claude Code 启动脚本包含 A+B 增强配置",
-          "QD_COSY_CLI_PROFILE=modern" in _cc_bat
-          and "QD_COSY_NATIVE_UMID=auto" in _cc_bat
-          and "QD_INTL_GATEWAY=https://api1.qoder.sh" in _cc_bat
-          and "QD_PASSTHROUGH_PARAMS=1" in _cc_bat
-          and "QD_SESSION_CACHE=memory" in _cc_bat
-          and "QD_PROXY_DEFAULT_REALM=intl" in _cc_bat)
+    check("start-qoder-proxy.bat 包含 A+B 与第三轮收口增强配置",
+          "QD_COSY_CLI_PROFILE=modern" in _bat
+          and "QD_COSY_NATIVE_UMID=auto" in _bat
+          and "QD_INTL_GATEWAY=https://api1.qoder.sh" in _bat
+          and "QD_PASSTHROUGH_PARAMS=1" in _bat
+          and "QD_SESSION_CACHE=memory" in _bat
+          and "QD_PROXY_DEFAULT_REALM=intl" in _bat)
     _env_now = P.env_report()
     check("env_report 暴露新协议与 UMID 观测字段",
           {"cosy_cli_profile", "cosy_user_agent", "cosy_region_header",
