@@ -331,6 +331,31 @@ def _estimate_row_cost_usd(qoder_pricing, overrides, model, prompt_tokens, cache
     return round(cost, 6)
 
 
+def _model_display_map(px):
+    dmap = {}
+    try:
+        for r in ("cn", "intl"):
+            for k, v in (px.qoder_catalog.display_names(r) or {}).items():
+                if k and v:
+                    dmap[str(k).lower()] = str(v)
+    except Exception:
+        pass
+    try:
+        for k, v in (px.qoder_catalog.live_display_names() or {}).items():
+            if k and v:
+                dmap[str(k).lower()] = str(v)
+    except Exception:
+        pass
+    return dmap
+
+
+def _resolve_model_display(name, dmap):
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    return dmap.get(s.lower(), s)
+
+
 def _load_usage_rows(px):
     path = getattr(px, "USAGE_LOG", "")
     if not path or not os.path.isfile(path):
@@ -348,6 +373,7 @@ def _load_usage_rows(px):
 
     qoder_pricing = px.qoder_pricing
     overrides = qoder_pricing.load_overrides(px.USAGE_DIR)
+    display_map = _model_display_map(px)
     rows = []
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -387,13 +413,31 @@ def _load_usage_rows(px):
                 else:
                     miss_tok = None
 
-                req_model = str(raw.get("requested_model") or raw.get("model") or "")
-                mapped = raw.get("resolved_model") or raw.get("upstream_model_key") or None
+                raw_req = str(raw.get("requested_model") or raw.get("model") or "").strip()
+                raw_res = str(raw.get("resolved_model") or "").strip()
+                raw_up = str(raw.get("upstream_model_key") or "").strip()
+                raw_act = str(raw.get("model") or "").strip()
+
+                req_model = _resolve_model_display(raw_req, display_map)
+                target_raw = ""
+                if raw_up and raw_up.lower() != "auto":
+                    target_raw = raw_up
+                elif raw_res and raw_res.lower() != "auto":
+                    target_raw = raw_res
+                elif raw_act and raw_act.lower() != "auto":
+                    target_raw = raw_act
+                target_disp = _resolve_model_display(target_raw, display_map) if target_raw else ""
+                mapped = (
+                    target_disp
+                    if (target_disp and target_disp.lower() != "auto" and target_disp.lower() != req_model.lower())
+                    else None
+                )
+
                 cost = None
                 if not is_err and (prompt_tok > 0 or comp_tok > 0):
                     cost = _estimate_row_cost_usd(
                         qoder_pricing, overrides,
-                        raw.get("upstream_model_key") or mapped or req_model,
+                        raw_up or mapped or raw_req or req_model,
                         prompt_tok, cached_tok or 0, comp_tok,
                     )
                     if cost is None and req_model:
@@ -948,18 +992,41 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
     reasoning_cnt = 0
     large_cnt = 0
     max_ctx = 0
-    for mid, meta in entries:
-        meta = meta if isinstance(meta, dict) else {}
-        ctx = int(meta.get("context_length") or meta.get("context_window") or meta.get("maxInputTokens") or 0)
-        max_out = int(meta.get("max_output_tokens") or meta.get("maxOutputTokens") or 0)
+    for raw_mid, raw_meta in entries:
+        raw_meta = raw_meta if isinstance(raw_meta, dict) else {}
         try:
-            efforts = list(px.supported_efforts(meta) or [])
+            entry = px.model_entry(raw_mid, raw_meta, realm=qr)
+            if not isinstance(entry, dict):
+                entry = {}
         except Exception:
-            efforts = []
+            entry = {}
+
+        mid = str(entry.get("id") or raw_meta.get("display_name") or raw_meta.get("name") or raw_mid).strip()
+        disp_name = str(entry.get("name") or raw_meta.get("display_name") or mid).strip()
+        ctx = int(
+            entry.get("context_length")
+            or entry.get("max_input_tokens")
+            or raw_meta.get("context_length")
+            or raw_meta.get("max_input_tokens")
+            or raw_meta.get("maxInputTokens")
+            or 0
+        )
+        max_out = int(
+            entry.get("max_output_tokens")
+            or raw_meta.get("max_output_tokens")
+            or raw_meta.get("maxOutputTokens")
+            or 0
+        )
+        efforts = list(entry.get("reasoning_efforts") or [])
+        if not efforts:
+            try:
+                efforts = list(px.supported_efforts(raw_meta) or [])
+            except Exception:
+                efforts = []
         series = _infer_series(mid)
         if series not in series_set:
             series_set.append(series)
-        if efforts:
+        if efforts or entry.get("supports_reasoning"):
             reasoning_cnt += 1
         if ctx >= 131072:
             large_cnt += 1
@@ -967,44 +1034,60 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
             max_ctx = ctx
 
         tags = []
-        if meta.get("free") or meta.get("is_free"):
+        if entry.get("is_free") or raw_meta.get("free") or raw_meta.get("is_free"):
             tags.append("badge:限时免费")
-        if meta.get("disabled_reason") or meta.get("disabled"):
+        off_peak = entry.get("off_peak") if isinstance(entry.get("off_peak"), dict) else None
+        if off_peak and off_peak.get("active") and off_peak.get("badge"):
+            tags.append("badge:%s" % off_peak["badge"])
+        if raw_meta.get("disabled_reason") or raw_meta.get("disabled"):
             tags.append("disabled")
+
         credits_str = ""
-        if meta.get("credit_multiplier") is not None:
-            credits_str = "x%s" % meta.get("credit_multiplier")
-        elif meta.get("credits") is not None:
-            credits_str = str(meta.get("credits"))
-        elif meta.get("free") or meta.get("is_free"):
+        pf = entry.get("price_factor")
+        if pf is None:
+            pf = raw_meta.get("price_factor")
+        if pf is not None:
+            try:
+                pf_f = float(pf)
+                credits_str = "free" if pf_f == 0 else ("x%g" % pf_f)
+            except (TypeError, ValueError):
+                credits_str = str(pf)
+        elif raw_meta.get("credit_multiplier") is not None:
+            credits_str = "x%s" % raw_meta.get("credit_multiplier")
+        elif entry.get("is_free") or raw_meta.get("free") or raw_meta.get("is_free"):
             credits_str = "free"
 
-        desc = ""
-        try:
-            desc = px.qoder_catalog.official_description(meta.get("key") or mid) or ""
-        except Exception:
-            desc = str(meta.get("description") or "")
+        desc = str(entry.get("description") or "").strip()
+        if not desc:
+            try:
+                desc = px.qoder_catalog.official_description(raw_meta.get("key") or raw_mid) or ""
+            except Exception:
+                desc = str(raw_meta.get("description") or "")
 
-        supports_img = meta.get("supports_images")
-        if supports_img is None and "vision" in meta:
-            supports_img = bool(meta.get("vision"))
+        supports_img = entry.get("supports_images")
+        if supports_img is None:
+            supports_img = entry.get("supports_vision")
+        if supports_img is None:
+            supports_img = raw_meta.get("is_vl")
+        if supports_img is None and "vision" in raw_meta:
+            supports_img = bool(raw_meta.get("vision"))
 
         models.append({
             "id": mid,
-            "name": str(meta.get("display_name") or meta.get("name") or mid),
+            "name": disp_name,
             "context_length": ctx,
             "max_output_tokens": max_out,
             "efforts": efforts,
             "description": desc,
             "credits": credits_str,
-            "vendor": str(meta.get("vendor") or meta.get("owned_by") or "qoder"),
+            "vendor": str(entry.get("owned_by") or raw_meta.get("vendor") or "qoder"),
             "tags": tags,
             "is_default": mid.lower() == "auto",
-            "supports_reasoning": bool(efforts),
-            "supports_tool_call": True,
+            "supports_reasoning": bool(efforts or entry.get("supports_reasoning")),
+            "supports_tool_call": bool(entry.get("supports_tool_calls", True)),
             "only_reasoning": False,
-            "default_effort": str(meta.get("default_effort") or ""),
-            "supports_images": supports_img,
+            "default_effort": str(entry.get("reasoning_default_effort") or raw_meta.get("default_effort") or ""),
+            "supports_images": bool(supports_img) if supports_img is not None else None,
             "native_modality": "multimodal" if supports_img else "text",
             "series": series,
         })
