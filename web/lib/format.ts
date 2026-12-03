@@ -117,15 +117,12 @@ export interface ExpiryVisual {
 }
 
 /**
- * 有效期进度条的兜底窗口（60 天）。
+ * 有效期进度条的兜底窗口（30 天）。
  *
- * 正常会用后端从 JWT 解出的真实总时长（ttlSeconds）；只有在解不出时
- * 才退回这个默认值（腾讯签发约 60 天）。
- *
- * 历史问题：这里曾写死 72 小时（3 天）作为满格，而 token 实际有效期约 60 天，
- * 于是「60 天」和「5 天」的进度条都是一整条，等于没有信息。
+ * 正常优先使用后端返回的真实令牌总时长（ttl_seconds）；
+ * 未知时回退到 Qoder OAuth / 设备令牌的标准有效期（30 天）。
  */
-export const EXPIRY_BAR_FALLBACK_SECONDS = 60 * 86400;
+export const EXPIRY_BAR_FALLBACK_SECONDS = 30 * 86400;
 
 /**
  * 进度条宽度百分比（0–100）。

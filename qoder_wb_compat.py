@@ -849,6 +849,16 @@ def _map_account(px, acc, usage_stats=None, checkin_map=None):
 
     last_err = str(getattr(acc, "last_error", "") or "")
     added_at = _parse_epoch(getattr(acc, "added_at", None))
+    # Qoder device tokens default to a 30-day TTL (PAT tokens to 24h).
+    ttl_sec = None
+    if exp > 0:
+        src_kind = str(getattr(acc, "source", "") or "").lower()
+        if src_kind == "pat" and remain_sec <= 48 * 3600:
+            ttl_sec = max(24 * 3600, remain_sec)
+        elif added_at and 3600 <= (exp - added_at) <= 90 * 86400:
+            ttl_sec = int(exp - added_at)
+        else:
+            ttl_sec = max(30 * 86400, remain_sec)
     domain = str(getattr(acc, "domain", "") or "")
     if not domain:
         domain = "qoder.com" if getattr(acc, "realm", "") == "intl" else "qoder.com.cn"
@@ -861,6 +871,7 @@ def _map_account(px, acc, usage_stats=None, checkin_map=None):
         "expires_at": int(exp) if exp > 0 else int(now + 365 * 86400 * 10),
         "is_expired": is_expired,
         "remain_seconds": remain_sec,
+        "ttl_seconds": ttl_sec,
         "added_at": added_at,
         "credits": remain_credits,
         "dedicated_credits": dedicated_credits,
