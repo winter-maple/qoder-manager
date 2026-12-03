@@ -76,6 +76,20 @@ for model, key, wire, display in [
           obj["model"] == display and obj["resolved_model"] == wire
           and list(P._chat_chunks(obj, model, chat_display=True))[0]["model"] == display
           and list(P._chat_chunks(obj, model))[0]["model"] == wire)
+    check("generic marker only for a pinned catalog request: " + model + "/" + key + "/" + wire,
+          ctx.get("resolved_is_generic") is (display == model and wire != display))
+
+with mock.patch.object(P, "_persist_usage") as persist:
+    P.record_usage("GLM-5.4", usage, session_trace={
+        "requested_model": "GLM-5.4", "upstream_model_key": "gmodel", "resolved_model": "auto",
+        "resolved_is_generic": True})
+    P.record_usage("CUSTOM_MODEL", usage, session_trace={
+        "requested_model": "CUSTOM_MODEL", "upstream_model_key": "auto", "resolved_model": "auto",
+        "resolved_is_generic": False})
+generic_row, custom_row = persist.call_args_list[0].args[0], persist.call_args_list[1].args[0]
+check("usage rows keep the raw label and carry the generic marker",
+      generic_row["resolved_model"] == "auto" and generic_row["resolved_is_generic"] is True)
+check("rows without a generic label carry no marker", "resolved_is_generic" not in custom_row)
 
 with tempfile.TemporaryDirectory() as temp:
     fixtures = [SimpleNamespace(uid=zone + "-fixture", nickname=zone, realm=zone,

@@ -7785,7 +7785,11 @@ function usageModelCell(r){
   const requested = r.requested_model || r.model || '—';
   const known = typeof r.resolved_model === 'string' && r.resolved_model.trim();
   if(!Object.prototype.hasOwnProperty.call(r, 'resolved_model')) return esc(requested);
-  return esc(requested) + (known && r.resolved_model === requested ? '' : ' → ' + (known ? esc(r.resolved_model) : '<span class="hint">?</span>'));
+  if(known && r.resolved_model === requested) return esc(requested);
+  // 行里带 resolved_is_generic 时，上游只回报了通用标签（如 auto）：不是改路由，不画箭头
+  if(r.resolved_is_generic === true && known)
+    return esc(requested) + ' <span class="hint" title="上游回报的是通用标签 ' + esc(r.resolved_model) + '，不是模型身份；本次没有可核对的具体模型回报">（上游通用标签）</span>';
+  return esc(requested) + ' → ' + (known ? esc(r.resolved_model) : '<span class="hint">?</span>');
 }
 
 function effortCell(r){

@@ -4,7 +4,7 @@
     "name": "English",
     "dir": "ltr",
     "order": 10,
-    "version": 28
+    "version": 29
   },
   "messages": {
     "国内版服务入口": "China service endpoint",
@@ -436,6 +436,7 @@
     "预算未映射": "Budget not mapped",
     "已请求启用，沿用模型默认": "Enabled requested; model default applies",
     "未识别的思考参数": "Unrecognized thinking setting",
+    "（上游通用标签）": "(generic upstream label)",
     "待领奖": "Ready to claim",
     "进行中": "In progress",
     "未接取": "Not started",
@@ -924,6 +925,7 @@
     "当前进程未持有监听器（可能是测试或子进程）": "this process holds no listener (test or child process)"
   },
   "patterns": {
+    "上游回报的是通用标签 {0}，不是模型身份；本次没有可核对的具体模型回报": "Upstream reported the generic label {0}, not a model identity; no specific model was reported for this request",
     "搜索后端由环境变量固定为 {0}": "Search backend is fixed by the environment to {0}",
     "总开关由环境变量固定为 {0}": "Web tools toggle is fixed by the environment to {0}",
     "正在申请{0}设备授权…": "Requesting device authorization for {0}…",
