@@ -412,14 +412,17 @@ def messages_to_chat(payload, catalog_meta=None, supported=None):
                                                 "arguments": args}})
             elif bt == "tool_result":
                 tool_results.append((str(b.get("tool_use_id") or ""),
-                                     _tool_result_text(b)))
+                                     _tool_result_text(b),
+                                     bool(b.get("is_error"))))
             elif bt == "thinking":
                 continue                # 设计文档 §3.1：入站 thinking 一律丢弃
             # 其它未知 block：忽略（不静默改变语义：它们既不进文本也不进工具）
         # 顺序：tool_result 先落（紧跟其 tool_use 的 assistant）、再 assistant、再 user
-        for cid, txt in tool_results:
-            messages.append({"role": "tool", "tool_call_id": cid,
-                             "content": txt})
+        for cid, txt, is_err in tool_results:
+            t_item = {"role": "tool", "tool_call_id": cid, "content": txt}
+            if is_err:
+                t_item["is_error"] = True
+            messages.append(t_item)
         text = "".join(texts)
         if tool_calls:
             messages.append({"role": "assistant", "content": text,

@@ -44,5 +44,10 @@ rem    and pass through temperature / top_p / top_k / stop into upstream paramet
 if not defined QD_INTL_GATEWAY set "QD_INTL_GATEWAY=https://api1.qoder.sh"
 if not defined QD_PASSTHROUGH_PARAMS set "QD_PASSTHROUGH_PARAMS=1"
 
+rem 8) Enable in-memory prefix session cache for stable upstream session_id
+rem    affinity and default realm to intl for single international account.
+if not defined QD_SESSION_CACHE set "QD_SESSION_CACHE=memory"
+if not defined QD_PROXY_DEFAULT_REALM set "QD_PROXY_DEFAULT_REALM=intl"
+
 call "%~dp0start-qoder-proxy.bat" %*
 exit /b %ERRORLEVEL%

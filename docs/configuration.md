@@ -480,4 +480,4 @@ lenient 是**折中**：它把「整轮丢失」换成「这一轮没有工具�
 | `QD_HTTP_POOL` | `on` | 上游推理 HTTP/1.1 Keep-Alive 连接池（支持直连及 HTTP 代理 CONNECT 隧道、SSE `[DONE]` 尾部自动排空复用、陈旧连接自动重建）；设为 `off` 回退每次新建连接 |
 | `POST /accounts/proxy` | 继承全局代理 | 为单个账号设置独立 `proxyUrl`（支持 `http://...`、`https://...`、`direct` 或留空继承全局）；非法代理 fail-closed 禁止出站，绝不静默直连 |
 | `QD_ENCRYPT_ACCOUNTS=1` | `0` | Windows 下启用 DPAPI (`CryptProtectData`) 加密本地 `accounts/*.json` 敏感令牌字段；提供 CLI 一键迁移 `python qoder_proxy.py --encrypt-accounts` / `--decrypt-accounts` |
-| `start-claude-code-gateway.bat` | — | Windows 单号 + Claude Code 推荐启动脚本，默认开启 `QD_IDENTITY_GUARD=1`、`QD_TRAFFIC_GUARD=on`、`QD_ADAPTIVE_THROTTLE=on`、`QD_COSY_VERSION=auto`、`QD_COSY_CLI_PROFILE=modern`、`QD_COSY_NATIVE_UMID=auto`、`QD_INTL_GATEWAY=https://api1.qoder.sh`、`QD_PASSTHROUGH_PARAMS=1` 并保留系统代理 |
+| `start-claude-code-gateway.bat` | — | Windows 单号 + Claude Code 推荐启动脚本，默认开启 `QD_IDENTITY_GUARD=1`、`QD_TRAFFIC_GUARD=on`、`QD_ADAPTIVE_THROTTLE=on`、`QD_COSY_VERSION=auto`、`QD_COSY_CLI_PROFILE=modern`、`QD_COSY_NATIVE_UMID=auto`、`QD_INTL_GATEWAY=https://api1.qoder.sh`、`QD_PASSTHROUGH_PARAMS=1`、`QD_SESSION_CACHE=memory`、`QD_PROXY_DEFAULT_REALM=intl` 并保留系统代理 |

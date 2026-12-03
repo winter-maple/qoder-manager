@@ -7198,9 +7198,13 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
             if structured:
                 # 结构化直传：保留 tool 角色与配对 id；content 用空字符串而非
                 # null（task-31：null 会让上游丢掉配对的 assistant 消息）。
-                flat.append({"role": "tool",
-                             "tool_call_id": str(m.get("tool_call_id") or ""),
-                             "content": body})
+                # 对齐 qodercli 1.1.104：仅当 is_error 为 True 时透传该字段。
+                tool_msg = {"role": "tool",
+                            "tool_call_id": str(m.get("tool_call_id") or ""),
+                            "content": body}
+                if m.get("is_error") is True:
+                    tool_msg["is_error"] = True
+                flat.append(tool_msg)
                 continue
             flat.append({"role": "user",
                          # 前缀逐字节不变（TOOL_RESULT_MARKER + name + "]\n"）；
@@ -8072,9 +8076,9 @@ def quality_snapshot(limit=500, ttl=30.0):
     return data
 
 
-# issue #64：风控/排队信号计数（只读观测，供 /health 与面板排查）。
+# issue #64：风控/排队/额度预警信号计数（只读观测，供 /health 与面板排查）。
 RISK_STATS = {"queue": 0, "rate": 0, "rejected": 0, "version_gate": 0,
-              "last": None}
+              "quota": 0, "last": None}
 # issue #87：回读命中计数（面板「回读命中率」用）——leak=文本复述、dsml=原生标记
 RECOVERY_STATS = {"leak": 0, "dsml": 0}
 _RISK_LOCK = threading.Lock()
@@ -9783,7 +9787,6 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
             for note, msg in blame:
                 note(msg)
             account.note_success(model=model)
-            _ADAPTIVE_THROTTLE.note_success()
             if qoder_keepalive.enabled() and only_account is None:
                 # 缓存保温：登记这条刚成功的真实对话（默认关闭，见
                 # qoder_keepalive 模块说明）。配套 issue：上游隐式前缀缓存
@@ -10123,6 +10126,48 @@ def note_inner_upstream_error(obj, status=None):
     return kind
 
 
+_SSE_NOTIFICATIONS_PREFIX = "[NOTIFICATIONS]#"
+_SSE_EXCEED_QUOTA_PREFIX = "[EXCEED_QUOTA]"
+_SSE_NOT_EXCEED_QUOTA = "[NOT_EXCEED_QUOTA]"
+
+
+def _handle_sse_control_frame(text, holder=None):
+    """识别并消费 qodercli 1.1.104 协议中的 SSE 控制帧。
+
+    返回 True 表示该帧已作为控制信号处理（不进入下游 OpenAI/Anthropic 文本流）：
+      - `[NOT_EXCEED_QUOTA]`：额度正常心跳过滤；
+      - `[EXCEED_QUOTA]...`：记录 WARN 日志、累加 risk.quota 并在 holder 打标；
+      - `[NOTIFICATIONS]#...`：解析上游通知数量记 INFO 日志并静默过滤。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if s == _SSE_NOT_EXCEED_QUOTA:
+        return True
+    if s.startswith(_SSE_EXCEED_QUOTA_PREFIX):
+        detail = s[len(_SSE_EXCEED_QUOTA_PREFIX):].strip() or "upstream exceed quota signal"
+        note_risk("quota", detail)
+        log("upstream SSE exceed-quota signal: %s" % detail[:160],
+            level="WARN", tag="chat")
+        if isinstance(holder, dict):
+            holder["_exceed_quota"] = detail
+        return True
+    if s.startswith(_SSE_NOTIFICATIONS_PREFIX):
+        raw_n = s[len(_SSE_NOTIFICATIONS_PREFIX):].strip()
+        count = 0
+        try:
+            obj = json.loads(raw_n)
+            if isinstance(obj, dict) and isinstance(obj.get("notifications"), list):
+                count = len(obj["notifications"])
+                if isinstance(holder, dict):
+                    holder["_notifications_count"] = count
+        except Exception:
+            pass
+        log("upstream SSE notification frame received (count=%d)" % count, tag="chat")
+        return True
+    return False
+
+
 def iter_inner_sse(resp, holder=None, *, chat_display=False):
     """把上游 SSE 信封流解包成标准 OpenAI chunk 的 "data: ..." 行。
 
@@ -10134,9 +10179,11 @@ def iter_inner_sse(resp, holder=None, *, chat_display=False):
     规则：
       - statusCodeValue != 200 -> 抛 UpstreamStatus（body 为错误详情）
       - body == "[DONE]"       -> 结束迭代
+      - `[NOT_EXCEED_QUOTA]` / `[EXCEED_QUOTA]` / `[NOTIFICATIONS]#` 控制帧按官方 CLI 语义消费
       - 内层 chunk 里的 usage 记入 holder
     """
     scope = getattr(resp, "_qd_queue_scope", None)
+    _stream_success_noted = False
     for raw in resp:
         if isinstance(raw, bytes):
             try:
@@ -10147,6 +10194,8 @@ def iter_inner_sse(resp, holder=None, *, chat_display=False):
             line = raw
         data = strip_data_prefix(line)
         if not data:
+            continue
+        if _handle_sse_control_frame(data, holder=holder):
             continue
         try:
             outer = json.loads(data)
@@ -10172,6 +10221,8 @@ def iter_inner_sse(resp, holder=None, *, chat_display=False):
             if callable(drain):
                 drain()
             break
+        if _handle_sse_control_frame(body, holder=holder):
+            continue
         try:
             inner = json.loads(body)
         except Exception:
@@ -10196,7 +10247,9 @@ def iter_inner_sse(resp, holder=None, *, chat_display=False):
             if not inner.get("error") and isinstance(choices, list) and any(
                     isinstance(ch, dict) and ch.get("finish_reason") in ("stop", "tool_calls", "function_call", "length")
                     for ch in choices):
-                note_queue_observation(scope, success=True)
+                if not _stream_success_noted:
+                    _stream_success_noted = True
+                    note_queue_observation(scope, success=True)
                 if holder is not None:
                     holder["_upstream_finished"] = True
             inner_usage = inner.get("usage")

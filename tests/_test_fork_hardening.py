@@ -33,8 +33,10 @@ declare_suite(__file__, [
     "qoder_traffic_guard.py",
     "qoder_http_pool.py",
     "qoder_accounts.py",
+    "qoder_anthropic.py",
     "qoder_proxy.py",
 ])
+import qoder_anthropic as AN         # noqa: E402
 import qoder_fingerprint as FP     # noqa: E402
 import qoder_http_pool as HP       # noqa: E402
 import qoder_settings as ST        # noqa: E402
@@ -624,13 +626,87 @@ try:
           "QD_COSY_CLI_PROFILE=modern" in _cc_bat
           and "QD_COSY_NATIVE_UMID=auto" in _cc_bat
           and "QD_INTL_GATEWAY=https://api1.qoder.sh" in _cc_bat
-          and "QD_PASSTHROUGH_PARAMS=1" in _cc_bat)
+          and "QD_PASSTHROUGH_PARAMS=1" in _cc_bat
+          and "QD_SESSION_CACHE=memory" in _cc_bat
+          and "QD_PROXY_DEFAULT_REALM=intl" in _cc_bat)
     _env_now = P.env_report()
     check("env_report 暴露新协议与 UMID 观测字段",
           {"cosy_cli_profile", "cosy_user_agent", "cosy_region_header",
            "cosy_native_umid", "cosy_native_umid_active", "passthrough_params",
            "intl_gateway"} <= set(_env_now),
           sorted(_env_now))
+
+    # ------------------------------------------------------------------
+    # 12. tool_result.is_error 透传、SSE 控制帧与自适应节流成功单计数
+    # ------------------------------------------------------------------
+    print("[12] tool_result.is_error / SSE 控制帧 / 自适应节流去重")
+    _anth_err_req = {
+        "model": "DeepSeek-Flash",
+        "max_tokens": 256,
+        "messages": [
+            {"role": "user", "content": "run ls"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls /nope"}},
+                {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "pwd"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "No such file", "is_error": True},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "/tmp", "is_error": False},
+            ]},
+        ],
+    }
+    _chat_err = AN.messages_to_chat(_anth_err_req)
+    _tool_msgs_chat = [m for m in _chat_err["messages"] if m.get("role") == "tool"]
+    check("messages_to_chat 仅在 is_error=True 时保留 is_error 标记",
+          len(_tool_msgs_chat) == 2
+          and _tool_msgs_chat[0].get("is_error") is True
+          and "is_error" not in _tool_msgs_chat[1],
+          _tool_msgs_chat)
+    _chat_err["_qd_structured"] = True
+    _body_err = P.build_qoder_body(_chat_err, _acc_p, "dfmodel", realm="intl")
+    _tool_msgs_out = [m for m in _body_err["messages"] if m.get("role") == "tool"]
+    check("build_qoder_body 结构化工具历史透传 is_error=True，正常结果不加多余字段",
+          len(_tool_msgs_out) == 2
+          and _tool_msgs_out[0].get("is_error") is True
+          and _tool_msgs_out[0].get("tool_call_id") == "toolu_1"
+          and "is_error" not in _tool_msgs_out[1],
+          _tool_msgs_out)
+
+    # SSE 控制帧：[NOT_EXCEED_QUOTA] / [EXCEED_QUOTA] / [NOTIFICATIONS]# + 成功单计数
+    _before_quota = P.risk_snapshot().get("quota", 0)
+    _holder_ctrl = {}
+
+    class _FakeSSEResp(list):
+        _qd_queue_scope = "test-scope-single-success"
+
+    _ctrl_resp = _FakeSSEResp([
+        b'data:[NOT_EXCEED_QUOTA]\n\n',
+        b'data:{"statusCodeValue":200,"body":"[NOT_EXCEED_QUOTA]"}\n\n',
+        b'data:{"statusCodeValue":200,"body":"[NOTIFICATIONS]#{\\"notifications\\":[{\\"id\\":\\"n1\\"}]}"}\n\n',
+        b'data:{"statusCodeValue":200,"body":"[EXCEED_QUOTA] daily cap reached"}\n\n',
+        b'data:{"statusCodeValue":200,"body":"{\\"choices\\":[{\\"delta\\":{\\"content\\":\\"ok\\"},\\"finish_reason\\":\\"stop\\"}]}"}\n\n',
+        b'data:{"statusCodeValue":200,"body":"{\\"choices\\":[{\\"delta\\":{},\\"finish_reason\\":\\"stop\\"}]}"}\n\n',
+        b'data:{"statusCodeValue":200,"body":"[DONE]"}\n\n',
+    ])
+    _succ_calls = []
+    _orig_nqo = P.note_queue_observation
+
+    def _spy_nqo(scope, detail=None, success=False):
+        if success:
+            _succ_calls.append(scope)
+        return _orig_nqo(scope, detail=detail, success=success)
+
+    with _mock.patch.object(P, "note_queue_observation", side_effect=_spy_nqo):
+        _ctrl_out = list(P.iter_inner_sse(_ctrl_resp, holder=_holder_ctrl))
+    _after_quota = P.risk_snapshot().get("quota", 0)
+    check("SSE 控制帧被正确消费且不污染下游正文 chunk",
+          len(_ctrl_out) == 2
+          and _after_quota == _before_quota + 1
+          and _holder_ctrl.get("_exceed_quota") == "daily cap reached"
+          and _holder_ctrl.get("_notifications_count") == 1,
+          (_ctrl_out, _after_quota, _holder_ctrl))
+    check("单流即使收到多个 finish_reason 也仅记一次 note_success（不双计数）",
+          len(_succ_calls) == 1, _succ_calls)
 
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
