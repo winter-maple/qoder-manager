@@ -126,6 +126,7 @@ namespace QoderManagerDesktop
         public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
         public const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
 
+        public const int SW_SHOWNORMAL = 1;
         public const int SW_RESTORE = 9;
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
@@ -1089,6 +1090,11 @@ namespace QoderManagerDesktop
             {
                 this.Hide();
             }
+            else
+            {
+                NativeMethods.ShowWindow(this.Handle, NativeMethods.SW_SHOWNORMAL);
+                this.Activate();
+            }
 
             BeginStartupSequence();
 
@@ -1606,6 +1612,15 @@ namespace QoderManagerDesktop
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e)
+            {
+                LogFatal(repoDir, e.Exception);
+            };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+            {
+                LogFatal(repoDir, e.ExceptionObject as Exception);
+            };
 
             string prefsPath = Path.Combine(repoDir, "logs", "desktop-prefs.json");
             DesktopPrefs prefs = DesktopPrefs.Load(prefsPath);
@@ -1614,6 +1629,19 @@ namespace QoderManagerDesktop
             MainWindow form = new MainWindow(repoDir, runtimeDir, prefs, prefsPath, startInTray, showEvent);
             Application.Run(form);
             return 0;
+        }
+
+        private static void LogFatal(string repoDir, Exception ex)
+        {
+            if (ex == null) return;
+            try
+            {
+                string logDir = Path.Combine(repoDir, "logs");
+                if (!Directory.Exists(logDir)) Directory.CreateDirectory(logDir);
+                string line = string.Format("[{0}] {1}{2}", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), ex.ToString(), Environment.NewLine);
+                File.AppendAllText(Path.Combine(logDir, "desktop-error.log"), line, Encoding.UTF8);
+            }
+            catch { }
         }
     }
 }
