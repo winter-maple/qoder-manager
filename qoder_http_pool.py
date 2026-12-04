@@ -161,6 +161,16 @@ class PooledHTTPResponse(object):
             line = self._resp.readline(limit) if limit is not None and limit >= 0 else self._resp.readline()
             if line == b"":
                 self._eof = True
+            # Python <= 3.9 的 http.client.HTTPResponse.readline() 在读完
+            # Content-Length 全部字节把 length 减到 0 后不会调用 _close_conn()，
+            # 导致 isclosed() 仍为 False、连接被误判不可复用。通过零字节 read(0)
+            # 触发 readinto() 的 length==0 收尾（不发生网络 I/O）。
+            if (
+                not self._resp.isclosed()
+                and not getattr(self._resp, "chunked", False)
+                and getattr(self._resp, "length", None) == 0
+            ):
+                self._resp.read(0)
             return line
         except Exception:
             self._broken = True
