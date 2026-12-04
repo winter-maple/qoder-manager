@@ -57,7 +57,7 @@ curl -sS -X POST 'http://HOST/diag/queue' \
 | `QD_TEAM_MAX_CONCURRENCY` / `QD_TEAM_MIN_GAP_MS` | 默认每账号并发 1 / 最小间隔 400ms；这是本地整形设置，不是上游承诺 |
 | `QD_TEAM_WAIT_SECS` | 等租约默认 30 秒，超时 **fail-open**，会不持有租约继续；异常路径也可能放行，因此不是严格并发保证 |
 | 守卫未设置 / `off` | 未设置保留原有团队账号判定；`off` 关闭守卫。本文不调整默认值 |
-| `QD_QUEUE_WAIT_MODE` | 默认 `visible`，流式报告排队进度；`fast` 快速返回带 `Retry-After` 的 503；`wait` 是兼容的静默等待模式 |
+| `QD_QUEUE_WAIT_MODE` | 默认 `visible`，流式报告排队进度（流内排队等待期间发送排队提示与心跳）；`fast` 快速返回带 `Retry-After` 的 503，对流已建立后才到达的排队信封同样适用；`wait` 是兼容的静默等待模式 |
 | `QD_QUEUE_*` | 当前默认 `QD_QUEUE_MAX_ROUNDS=3`、`QD_QUEUE_WAIT_MAX_SECS=180`、`QD_QUEUE_WAIT_BUDGET_SECS=600`、`QD_QUEUE_WAIT_JITTER=2`；各等待路径受各自轮次/总预算约束，不保证一定成功 |
 
 可减少无意义请求、限制客户端并发和输出长度、控制请求体积、避免客户端与网关叠加重试，但这些只是本地负载管理，不是风控修复。不要为持续排队增加无限等待、轮换身份/账号/出口或绕过限制。已有默认值保持不变；先收集证据再决定正常业务的有限等待策略。

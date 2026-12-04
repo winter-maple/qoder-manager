@@ -78,6 +78,13 @@ curl -sS -X POST 'http://HOST/diag/queue' \
 
 遇到排队，遵守 `retryAfterSeconds` / HTTP `Retry-After`，并设有限次数和总预算；到限停止，不无限重试。普通推理默认 `QD_QUEUE_WAIT_MODE=visible`；`fast` 快速返回带 `Retry-After` 的 503，不是 429，也不修复排队。流已建立时可能通过流内事件报告排队/超时。
 
+**失败如何报告给客户端（v1.10.5 起）**
+
+- 上游在产出任何内容之前就失败（额度耗尽、模型拒绝、排队快速失败、空流）时，Chat Completions 流式请求返回正常的 HTTP 错误状态码和 JSON `error`，不再先发 200 再往流里写错误块。上游迟迟不吐首帧时，网关仍在约 5 秒后发送心跳并提交流，此后的失败只能走流内错误帧。
+- 三个协议的非流式请求在排队或限速耗尽时统一返回 429 和 `Retry-After`；`fast` 模式对流已建立后才到达的排队信封同样立即返回 503 和 `Retry-After`。
+- 流内失败帧：Chat Completions 为 `data: {"error": …}` 后接 `[DONE]`，Responses 为 `response.failed`，Anthropic 为 `event: error`。上游一条数据行都没有时同样以失败收尾（HTTP 502 或对应的流内失败帧），不会返回“成功但没有内容”。
+- 部分客户端（例如基于 AI SDK 的 ZCode）不展示流内错误块，只会提示模型没有返回内容。这类客户端建议设置 `QD_QUEUE_WAIT_MODE=fast`，让失败以 HTTP 状态码直接返回。
+
 持续现象需要**同账号、同时间窗口、同区域、同明确模型**对照官方客户端与网关，保持输入/出口等变量一致、顺序执行并记录起止时间。共同排队或仅网关排队都不足以单独确认容量或策略原因；将脱敏结构化结果交官方支持确认标签含义、账号/套餐资格和服务状态。不要通过换身份/账号/出口绕过，也没有住宅 IP 必定恢复的保证。完整操作见 [持续排队排查手册](<risk-control-playbook.md>)。
 
 ## 输出上限（max_tokens）
