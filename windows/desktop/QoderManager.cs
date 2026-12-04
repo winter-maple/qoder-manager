@@ -1,0 +1,1619 @@
+// Qoder Manager — Native Windows Desktop App (WinForms + Edge WebView2 + System Tray)
+// Compiles with built-in .NET Framework 4.x csc.exe (C# 5.0 compatible).
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Management;
+using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+[assembly: AssemblyTitle("Qoder Manager")]
+[assembly: AssemblyDescription("Qoder Manager Desktop Application (WebView2 + System Tray)")]
+[assembly: AssemblyProduct("Qoder Manager")]
+[assembly: AssemblyVersion("1.10.4.0")]
+[assembly: AssemblyFileVersion("1.10.4.0")]
+
+namespace QoderManagerDesktop
+{
+    internal static class NativeMethods
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetDllDirectory(string lpPathName);
+
+        [DllImport("dwmapi.dll", PreserveSig = true)]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            ref SECURITY_ATTRIBUTES lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool CreateProcessW(
+            string lpApplicationName,
+            StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string lpCurrentDirectory,
+            ref STARTUPINFO lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SECURITY_ATTRIBUTES
+        {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            public bool bInheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct STARTUPINFO
+        {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+        public const uint FILE_APPEND_DATA = 0x0004;
+        public const uint GENERIC_READ = 0x80000000;
+        public const uint FILE_SHARE_READ = 0x00000001;
+        public const uint FILE_SHARE_WRITE = 0x00000002;
+        public const uint FILE_SHARE_DELETE = 0x00000004;
+        public const uint OPEN_ALWAYS = 4;
+        public const uint OPEN_EXISTING = 3;
+        public const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+        public const int STARTF_USESTDHANDLES = 0x00000100;
+        public const int STARTF_USESHOWWINDOW = 0x00000001;
+        public const short SW_HIDE = 0;
+        public const uint CREATE_NO_WINDOW = 0x08000000;
+        public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+        public const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
+
+        public const int SW_RESTORE = 9;
+        public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        public const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
+
+        public static void ApplyDarkTitleBar(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int enabled = 1;
+                if (DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref enabled, sizeof(int)) != 0)
+                {
+                    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref enabled, sizeof(int));
+                }
+            }
+            catch
+            {
+                // Ignore on older Windows builds
+            }
+        }
+    }
+
+    internal sealed class DesktopPrefs
+    {
+        public int Port = 8790;
+        public string NetworkMode = "direct"; // "direct" or "system"
+        public int WindowWidth = 1320;
+        public int WindowHeight = 840;
+        public int WindowX = -1;
+        public int WindowY = -1;
+        public bool Maximized = false;
+        public bool TrayHintShown = false;
+
+        public static DesktopPrefs Load(string path)
+        {
+            DesktopPrefs prefs = new DesktopPrefs();
+            try
+            {
+                if (!File.Exists(path)) return prefs;
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                Dictionary<string, object> map = ser.Deserialize<Dictionary<string, object>>(raw);
+                if (map == null) return prefs;
+
+                prefs.Port = ReadInt(map, "port", prefs.Port, 1024, 65535);
+                string nm = ReadString(map, "networkMode", prefs.NetworkMode).ToLowerInvariant();
+                prefs.NetworkMode = (nm == "system" || nm == "proxy") ? "system" : "direct";
+                prefs.WindowWidth = ReadInt(map, "windowWidth", prefs.WindowWidth, 800, 4096);
+                prefs.WindowHeight = ReadInt(map, "windowHeight", prefs.WindowHeight, 560, 2160);
+                prefs.WindowX = ReadInt(map, "windowX", prefs.WindowX, -4000, 10000);
+                prefs.WindowY = ReadInt(map, "windowY", prefs.WindowY, -4000, 10000);
+                prefs.Maximized = ReadBool(map, "maximized", prefs.Maximized);
+                prefs.TrayHintShown = ReadBool(map, "trayHintShown", prefs.TrayHintShown);
+            }
+            catch
+            {
+                // Fallback to defaults
+            }
+            return prefs;
+        }
+
+        public void Save(string path)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                Dictionary<string, object> map = new Dictionary<string, object>();
+                map["port"] = Port;
+                map["networkMode"] = NetworkMode;
+                map["windowWidth"] = WindowWidth;
+                map["windowHeight"] = WindowHeight;
+                map["windowX"] = WindowX;
+                map["windowY"] = WindowY;
+                map["maximized"] = Maximized;
+                map["trayHintShown"] = TrayHintShown;
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                File.WriteAllText(path, ser.Serialize(map), Encoding.UTF8);
+            }
+            catch
+            {
+                // Non-fatal
+            }
+        }
+
+        private static int ReadInt(Dictionary<string, object> map, string key, int def, int min, int max)
+        {
+            object val;
+            if (!map.TryGetValue(key, out val) || val == null) return def;
+            try
+            {
+                int n = Convert.ToInt32(val);
+                if (n < min || n > max) return def;
+                return n;
+            }
+            catch { return def; }
+        }
+
+        private static string ReadString(Dictionary<string, object> map, string key, string def)
+        {
+            object val;
+            if (!map.TryGetValue(key, out val) || val == null) return def;
+            return Convert.ToString(val) ?? def;
+        }
+
+        private static bool ReadBool(Dictionary<string, object> map, string key, bool def)
+        {
+            object val;
+            if (!map.TryGetValue(key, out val) || val == null) return def;
+            try { return Convert.ToBoolean(val); }
+            catch { return def; }
+        }
+    }
+
+    internal sealed class HealthSnapshot
+    {
+        public bool Online;
+        public string Version = "";
+        public string Realm = "";
+        public int Accounts;
+        public int Ready;
+        public bool ProxyEnabled;
+        public int Pid;
+        public string Error = "";
+    }
+
+    internal sealed class GatewaySupervisor
+    {
+        private readonly string _repoDir;
+        private readonly string _logsDir;
+        private readonly string _pidFile;
+        private readonly object _sync = new object();
+        private Process _ownedProc;
+        private int _knownPid;
+        private bool _userStopped;
+
+        public string RepoDir { get { return _repoDir; } }
+        public string LogsDir { get { return _logsDir; } }
+        public int Port { get; private set; }
+        public string NetworkMode { get; private set; }
+        public bool UserStopped { get { return _userStopped; } }
+
+        public GatewaySupervisor(string repoDir, int port, string networkMode)
+        {
+            _repoDir = repoDir;
+            _logsDir = Path.Combine(repoDir, "logs");
+            _pidFile = Path.Combine(repoDir, "qoder-proxy.pid");
+            Port = port;
+            NetworkMode = networkMode == "system" ? "system" : "direct";
+        }
+
+        public string BaseUrl
+        {
+            get { return string.Format("http://127.0.0.1:{0}", Port); }
+        }
+
+        public void SetNetworkMode(string mode)
+        {
+            NetworkMode = (mode == "system") ? "system" : "direct";
+        }
+
+        public string FindPythonExecutable()
+        {
+            // 1. Embedded/bundled python in repo
+            string bundled = Path.Combine(_repoDir, "python", "python.exe");
+            if (File.Exists(bundled)) return bundled;
+
+            // 2. PATH lookup
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string rawDir in pathEnv.Split(';'))
+            {
+                string dir = (rawDir ?? "").Trim().Trim('"');
+                if (string.IsNullOrEmpty(dir)) continue;
+                try
+                {
+                    string cand = Path.Combine(dir, "python.exe");
+                    if (File.Exists(cand) && !cand.ToLowerInvariant().Contains("windowsapps"))
+                    {
+                        return cand;
+                    }
+                }
+                catch { }
+            }
+
+            // 3. Standard per-user Python 3.x install folders (newest first)
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string pyRoot = Path.Combine(localApp, "Programs", "Python");
+            if (Directory.Exists(pyRoot))
+            {
+                string[] dirs = Directory.GetDirectories(pyRoot, "Python3*");
+                Array.Sort(dirs);
+                Array.Reverse(dirs);
+                foreach (string d in dirs)
+                {
+                    string cand = Path.Combine(d, "python.exe");
+                    if (File.Exists(cand)) return cand;
+                }
+            }
+
+            // 4. Fallback to python.exe on PATH
+            return "python.exe";
+        }
+
+        public HealthSnapshot ProbeHealth(int timeoutMs)
+        {
+            HealthSnapshot snap = new HealthSnapshot();
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(BaseUrl + "/health");
+                req.Method = "GET";
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.Proxy = null; // Always bypass system proxy for localhost!
+                req.Accept = "application/json";
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream st = resp.GetResponseStream())
+                using (StreamReader sr = new StreamReader(st, Encoding.UTF8))
+                {
+                    string body = sr.ReadToEnd();
+                    JavaScriptSerializer ser = new JavaScriptSerializer();
+                    Dictionary<string, object> map = ser.Deserialize<Dictionary<string, object>>(body);
+                    if (map != null && map.ContainsKey("ok") && Convert.ToBoolean(map["ok"]))
+                    {
+                        snap.Online = true;
+                        snap.Version = map.ContainsKey("version") ? Convert.ToString(map["version"]) : "";
+                        snap.Realm = map.ContainsKey("realm") ? Convert.ToString(map["realm"]) : "";
+                        snap.Accounts = map.ContainsKey("accounts") ? Convert.ToInt32(map["accounts"]) : 0;
+                        snap.Ready = map.ContainsKey("accounts_ready") ? Convert.ToInt32(map["accounts_ready"]) : 0;
+                        if (map.ContainsKey("pid") && map["pid"] != null)
+                        {
+                            snap.Pid = Convert.ToInt32(map["pid"]);
+                        }
+                        if (map.ContainsKey("env") && map["env"] is Dictionary<string, object>)
+                        {
+                            Dictionary<string, object> env = (Dictionary<string, object>)map["env"];
+                            if (env.ContainsKey("proxy") && env["proxy"] != null)
+                            {
+                                snap.ProxyEnabled = Convert.ToBoolean(env["proxy"]);
+                            }
+                        }
+                        if (snap.Pid <= 0)
+                        {
+                            snap.Pid = ReadPidFile();
+                        }
+                        if (snap.Pid > 0)
+                        {
+                            _knownPid = snap.Pid;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                snap.Online = false;
+                snap.Error = ex.Message;
+            }
+            return snap;
+        }
+
+        private int ReadPidFile()
+        {
+            try
+            {
+                if (!File.Exists(_pidFile)) return 0;
+                string txt = File.ReadAllText(_pidFile, Encoding.UTF8).Trim();
+                int pid;
+                if (int.TryParse(txt, out pid) && pid > 0) return pid;
+            }
+            catch { }
+            return 0;
+        }
+
+        private static string ReadSystemProxyUrl()
+        {
+            foreach (string key in new[] { "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy" })
+            {
+                string val = Environment.GetEnvironmentVariable(key);
+                if (!string.IsNullOrWhiteSpace(val)) return val.Trim();
+            }
+            try
+            {
+                using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                {
+                    if (rk == null) return "";
+                    object en = rk.GetValue("ProxyEnable");
+                    if (en == null || Convert.ToInt32(en) == 0) return "";
+                    string server = Convert.ToString(rk.GetValue("ProxyServer") ?? "").Trim();
+                    if (string.IsNullOrEmpty(server)) return "";
+                    // Handle "http=127.0.0.1:7890;https=127.0.0.1:7890" format
+                    if (server.Contains("="))
+                    {
+                        string chosen = "";
+                        foreach (string seg in server.Split(';'))
+                        {
+                            string s = seg.Trim();
+                            if (s.StartsWith("https=", StringComparison.OrdinalIgnoreCase))
+                            {
+                                chosen = s.Substring(6).Trim();
+                                break;
+                            }
+                            if (s.StartsWith("http=", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(chosen))
+                            {
+                                chosen = s.Substring(5).Trim();
+                            }
+                        }
+                        server = chosen;
+                    }
+                    if (string.IsNullOrEmpty(server)) return "";
+                    if (!server.Contains("://")) server = "http://" + server;
+                    return server;
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public bool EnsureRunning(out string errorMsg)
+        {
+            errorMsg = "";
+            _userStopped = false;
+
+            HealthSnapshot existing = ProbeHealth(1200);
+            if (existing.Online)
+            {
+                return true;
+            }
+
+            return StartFresh(out errorMsg);
+        }
+
+        public bool StartFresh(out string errorMsg)
+        {
+            errorMsg = "";
+            _userStopped = false;
+
+            string scriptPath = Path.Combine(_repoDir, "qoder_proxy.py");
+            if (!File.Exists(scriptPath))
+            {
+                errorMsg = "未找到网关核心文件：" + scriptPath;
+                return false;
+            }
+
+            string pythonExe = FindPythonExecutable();
+            if (!Directory.Exists(_logsDir))
+            {
+                Directory.CreateDirectory(_logsDir);
+            }
+
+            string outLog = Path.Combine(_logsDir, "gateway.log");
+            string errLog = Path.Combine(_logsDir, "gateway.err.log");
+            RotateLogIfLarge(outLog, 5 * 1024 * 1024);
+            RotateLogIfLarge(errLog, 5 * 1024 * 1024);
+
+            lock (_sync)
+            {
+                Dictionary<string, string> envMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (System.Collections.DictionaryEntry de in Environment.GetEnvironmentVariables())
+                {
+                    string k = Convert.ToString(de.Key);
+                    string v = Convert.ToString(de.Value);
+                    if (!string.IsNullOrEmpty(k)) envMap[k] = v ?? "";
+                }
+
+                // Hardened defaults aligned with start-qoder-proxy.bat
+                SetEnvDefault(envMap, "PYTHONIOENCODING", "utf-8");
+                SetEnvDefault(envMap, "PYTHONUNBUFFERED", "1");
+                SetEnvDefault(envMap, "QD_IDENTITY_GUARD", "1");
+                SetEnvDefault(envMap, "QD_TRAFFIC_GUARD", "on");
+                SetEnvDefault(envMap, "QD_ADAPTIVE_THROTTLE", "on");
+                SetEnvDefault(envMap, "QD_STRUCTURED_TOOL_HISTORY_REALMS", "cn,intl");
+                SetEnvDefault(envMap, "QD_COSY_VERSION", "auto");
+                SetEnvDefault(envMap, "QD_COSY_CLI_PROFILE", "modern");
+                SetEnvDefault(envMap, "QD_COSY_NATIVE_UMID", "auto");
+                SetEnvDefault(envMap, "QD_INTL_GATEWAY", "https://api1.qoder.sh");
+                SetEnvDefault(envMap, "QD_PASSTHROUGH_PARAMS", "1");
+                SetEnvDefault(envMap, "QD_SESSION_CACHE", "memory");
+                SetEnvDefault(envMap, "QD_PROXY_DEFAULT_REALM", "intl");
+
+                string[] proxyKeys = new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy" };
+                if (NetworkMode == "direct")
+                {
+                    foreach (string k in proxyKeys) envMap.Remove(k);
+                    envMap["QD_USE_PROXY"] = "0";
+                }
+                else
+                {
+                    envMap["QD_USE_PROXY"] = "1";
+                    string sysProxy = ReadSystemProxyUrl();
+                    if (!string.IsNullOrEmpty(sysProxy))
+                    {
+                        envMap["HTTP_PROXY"] = sysProxy;
+                        envMap["HTTPS_PROXY"] = sysProxy;
+                    }
+                }
+
+                // Build sorted Unicode environment block (double-null terminated)
+                List<string> keys = new List<string>(envMap.Keys);
+                keys.Sort(StringComparer.OrdinalIgnoreCase);
+                StringBuilder envSb = new StringBuilder();
+                foreach (string k in keys)
+                {
+                    envSb.Append(k).Append('=').Append(envMap[k]).Append('\0');
+                }
+                envSb.Append('\0');
+
+                IntPtr hNul = NativeMethods.INVALID_HANDLE_VALUE;
+                IntPtr hOut = NativeMethods.INVALID_HANDLE_VALUE;
+                IntPtr hErr = NativeMethods.INVALID_HANDLE_VALUE;
+                IntPtr envPtr = IntPtr.Zero;
+                try
+                {
+                    NativeMethods.SECURITY_ATTRIBUTES sa = new NativeMethods.SECURITY_ATTRIBUTES();
+                    sa.nLength = Marshal.SizeOf(typeof(NativeMethods.SECURITY_ATTRIBUTES));
+                    sa.bInheritHandle = true;
+                    sa.lpSecurityDescriptor = IntPtr.Zero;
+
+                    uint share = NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE;
+                    hNul = NativeMethods.CreateFileW("NUL", NativeMethods.GENERIC_READ, share, ref sa,
+                        NativeMethods.OPEN_EXISTING, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                    hOut = NativeMethods.CreateFileW(outLog, NativeMethods.FILE_APPEND_DATA, share, ref sa,
+                        NativeMethods.OPEN_ALWAYS, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                    hErr = NativeMethods.CreateFileW(errLog, NativeMethods.FILE_APPEND_DATA, share, ref sa,
+                        NativeMethods.OPEN_ALWAYS, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+
+                    if (hOut == NativeMethods.INVALID_HANDLE_VALUE || hErr == NativeMethods.INVALID_HANDLE_VALUE)
+                    {
+                        errorMsg = "无法打开网关日志文件（Win32 错误 " + Marshal.GetLastWin32Error() + "）。";
+                        return false;
+                    }
+
+                    NativeMethods.STARTUPINFO si = new NativeMethods.STARTUPINFO();
+                    si.cb = Marshal.SizeOf(typeof(NativeMethods.STARTUPINFO));
+                    si.dwFlags = NativeMethods.STARTF_USESTDHANDLES | NativeMethods.STARTF_USESHOWWINDOW;
+                    si.wShowWindow = NativeMethods.SW_HIDE;
+                    si.hStdInput = (hNul != NativeMethods.INVALID_HANDLE_VALUE) ? hNul : IntPtr.Zero;
+                    si.hStdOutput = hOut;
+                    si.hStdError = hErr;
+
+                    string cmdLine = string.Format("\"{0}\" \"{1}\" --host 127.0.0.1 --port {2} --pid-file \"{3}\"",
+                        pythonExe, scriptPath, Port, _pidFile);
+                    StringBuilder cmdSb = new StringBuilder(cmdLine);
+
+                    envPtr = Marshal.StringToHGlobalUni(envSb.ToString());
+                    uint flags = NativeMethods.CREATE_NO_WINDOW | NativeMethods.CREATE_UNICODE_ENVIRONMENT | NativeMethods.CREATE_NEW_PROCESS_GROUP;
+                    NativeMethods.PROCESS_INFORMATION pi;
+                    bool started = NativeMethods.CreateProcessW(
+                        null, cmdSb, IntPtr.Zero, IntPtr.Zero, true, flags, envPtr, _repoDir, ref si, out pi);
+                    if (!started)
+                    {
+                        errorMsg = string.Format("启动 Python 网关失败 ({0})，Win32 错误码：{1}", pythonExe, Marshal.GetLastWin32Error());
+                        return false;
+                    }
+
+                    NativeMethods.CloseHandle(pi.hThread);
+                    NativeMethods.CloseHandle(pi.hProcess);
+                    _knownPid = pi.dwProcessId;
+                    try { _ownedProc = Process.GetProcessById(pi.dwProcessId); }
+                    catch { _ownedProc = null; }
+                }
+                catch (Exception ex)
+                {
+                    errorMsg = string.Format("启动 Python 网关失败 ({0})：{1}", pythonExe, ex.Message);
+                    return false;
+                }
+                finally
+                {
+                    if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
+                    if (hNul != NativeMethods.INVALID_HANDLE_VALUE) NativeMethods.CloseHandle(hNul);
+                    if (hOut != NativeMethods.INVALID_HANDLE_VALUE) NativeMethods.CloseHandle(hOut);
+                    if (hErr != NativeMethods.INVALID_HANDLE_VALUE) NativeMethods.CloseHandle(hErr);
+                }
+            }
+
+            // Wait up to 15 seconds for /health to become ready
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 15000)
+            {
+                HealthSnapshot h = ProbeHealth(800);
+                if (h.Online)
+                {
+                    return true;
+                }
+                lock (_sync)
+                {
+                    if (_ownedProc != null && _ownedProc.HasExited)
+                    {
+                        errorMsg = "网关进程启动后提前退出（退出码 " + _ownedProc.ExitCode + "）。请查看 logs\\gateway.err.log。";
+                        return false;
+                    }
+                }
+                Thread.Sleep(250);
+            }
+
+            errorMsg = "等待网关就绪超时（15 秒），请查看 logs\\gateway.log 与 logs\\gateway.err.log。";
+            return false;
+        }
+
+        public void StopGateway()
+        {
+            _userStopped = true;
+            HashSet<int> targets = new HashSet<int>();
+            lock (_sync)
+            {
+                if (_ownedProc != null)
+                {
+                    try
+                    {
+                        if (!_ownedProc.HasExited) targets.Add(_ownedProc.Id);
+                    }
+                    catch { }
+                    _ownedProc = null;
+                }
+            }
+
+            int filePid = ReadPidFile();
+            if (filePid > 0) targets.Add(filePid);
+            if (_knownPid > 0) targets.Add(_knownPid);
+
+            // Also locate any python process running this repo's qoder_proxy.py on this port
+            foreach (int p in FindRepoGatewayPids())
+            {
+                targets.Add(p);
+            }
+
+            foreach (int pid in targets)
+            {
+                if (IsVerifiedGatewayProcess(pid))
+                {
+                    try
+                    {
+                        Process proc = Process.GetProcessById(pid);
+                        proc.Kill();
+                        proc.WaitForExit(3000);
+                    }
+                    catch { }
+                }
+            }
+            _knownPid = 0;
+        }
+
+        public bool RestartGateway(out string errorMsg)
+        {
+            StopGateway();
+            Thread.Sleep(350);
+            return StartFresh(out errorMsg);
+        }
+
+        private List<int> FindRepoGatewayPids()
+        {
+            List<int> list = new List<int>();
+            try
+            {
+                string query = "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name LIKE 'python%'";
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(query))
+                using (ManagementObjectCollection results = searcher.Get())
+                {
+                    foreach (ManagementObject obj in results)
+                    {
+                        string cmd = Convert.ToString(obj["CommandLine"] ?? "");
+                        if (MatchesThisGatewayCommand(cmd))
+                        {
+                            int pid = Convert.ToInt32(obj["ProcessId"]);
+                            if (pid > 0) list.Add(pid);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        private bool IsVerifiedGatewayProcess(int pid)
+        {
+            if (pid <= 0) return false;
+            try
+            {
+                string query = string.Format("SELECT CommandLine FROM Win32_Process WHERE ProcessId = {0}", pid);
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(query))
+                using (ManagementObjectCollection results = searcher.Get())
+                {
+                    foreach (ManagementObject obj in results)
+                    {
+                        string cmd = Convert.ToString(obj["CommandLine"] ?? "");
+                        if (MatchesThisGatewayCommand(cmd)) return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private bool MatchesThisGatewayCommand(string cmd)
+        {
+            if (string.IsNullOrEmpty(cmd)) return false;
+            string low = cmd.ToLowerInvariant();
+            if (!low.Contains("qoder_proxy.py")) return false;
+            // Match either our repo path OR our port argument
+            string repoLow = _repoDir.ToLowerInvariant();
+            string portArg = string.Format("--port {0}", Port);
+            return low.Contains(repoLow) || low.Contains(portArg);
+        }
+
+        private static void SetEnvDefault(Dictionary<string, string> envMap, string key, string value)
+        {
+            if (!envMap.ContainsKey(key) || string.IsNullOrEmpty(envMap[key]))
+            {
+                envMap[key] = value;
+            }
+        }
+
+        private static void RotateLogIfLarge(string path, long maxBytes)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+                FileInfo fi = new FileInfo(path);
+                if (fi.Length > maxBytes)
+                {
+                    string bak = path + ".old";
+                    if (File.Exists(bak)) File.Delete(bak);
+                    File.Move(path, bak);
+                }
+            }
+            catch { }
+        }
+    }
+
+    internal static class AutoStartHelper
+    {
+        private const string RunSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string ValueName = "QoderManager";
+
+        public static bool IsEnabled()
+        {
+            try
+            {
+                using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(RunSubKey, false))
+                {
+                    if (rk == null) return false;
+                    object val = rk.GetValue(ValueName);
+                    return val != null && !string.IsNullOrWhiteSpace(Convert.ToString(val));
+                }
+            }
+            catch { return false; }
+        }
+
+        public static void SetEnabled(bool enable, string exePath)
+        {
+            using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(RunSubKey, true))
+            {
+                if (rk == null) return;
+                if (enable)
+                {
+                    rk.SetValue(ValueName, string.Format("\"{0}\" --tray", exePath));
+                }
+                else
+                {
+                    rk.DeleteValue(ValueName, false);
+                }
+            }
+        }
+    }
+
+    internal sealed class MainWindow : Form
+    {
+        private readonly string _repoDir;
+        private readonly string _runtimeDir;
+        private readonly string _prefsPath;
+        private readonly DesktopPrefs _prefs;
+        private readonly GatewaySupervisor _gateway;
+        private readonly bool _startInTray;
+        private readonly EventWaitHandle _showEvent;
+
+        private NotifyIcon _trayIcon;
+        private ToolStripMenuItem _miStatus;
+        private ToolStripMenuItem _miModeDirect;
+        private ToolStripMenuItem _miModeSystem;
+        private ToolStripMenuItem _miToggleGateway;
+        private ToolStripMenuItem _miAutoStart;
+
+        private Panel _splashPanel;
+        private Label _splashTitle;
+        private Label _splashDetail;
+        private Button _splashRetryBtn;
+        private Button _splashLogsBtn;
+
+        private WebView2 _webView;
+        private bool _webViewReady;
+        private bool _allowExit;
+        private bool _stopGatewayOnExit;
+        private System.Windows.Forms.Timer _healthTimer;
+        private bool _pollingHealth;
+        private volatile bool _disposingApp;
+
+        public MainWindow(string repoDir, string runtimeDir, DesktopPrefs prefs, string prefsPath, bool startInTray, EventWaitHandle showEvent)
+        {
+            _repoDir = repoDir;
+            _runtimeDir = runtimeDir;
+            _prefs = prefs;
+            _prefsPath = prefsPath;
+            _startInTray = startInTray;
+            _showEvent = showEvent;
+            _gateway = new GatewaySupervisor(repoDir, prefs.Port, prefs.NetworkMode);
+
+            Icon appIcon = LoadAppIcon();
+            this.Icon = appIcon;
+            this.Text = "Qoder Manager";
+            this.BackColor = Color.FromArgb(11, 12, 16);
+            this.ForeColor = Color.FromArgb(235, 238, 245);
+            this.MinimumSize = new Size(960, 620);
+            this.StartPosition = FormStartPosition.Manual;
+            ApplySavedWindowBounds();
+
+            BuildSplashOverlay();
+            BuildTrayIcon(appIcon);
+
+            this.HandleCreated += delegate { NativeMethods.ApplyDarkTitleBar(this.Handle); };
+            this.Shown += OnWindowShown;
+            this.FormClosing += OnWindowClosing;
+            this.FormClosed += OnWindowClosed;
+
+            StartShowEventWatcher();
+        }
+
+        private Icon LoadAppIcon()
+        {
+            try
+            {
+                Icon extracted = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (extracted != null) return extracted;
+            }
+            catch { }
+            return SystemIcons.Application;
+        }
+
+        private void ApplySavedWindowBounds()
+        {
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            int w = Math.Min(_prefs.WindowWidth, Math.Max(960, (int)(area.Width * 0.92)));
+            int h = Math.Min(_prefs.WindowHeight, Math.Max(620, (int)(area.Height * 0.92)));
+            this.Size = new Size(w, h);
+
+            if (_prefs.WindowX >= area.Left - 50 && _prefs.WindowY >= area.Top - 50 &&
+                _prefs.WindowX < area.Right - 100 && _prefs.WindowY < area.Bottom - 100)
+            {
+                this.Location = new Point(_prefs.WindowX, _prefs.WindowY);
+            }
+            else
+            {
+                this.Location = new Point(
+                    area.Left + (area.Width - w) / 2,
+                    area.Top + (area.Height - h) / 2
+                );
+            }
+
+            if (_prefs.Maximized)
+            {
+                this.WindowState = FormWindowState.Maximized;
+            }
+        }
+
+        private void SaveWindowBounds()
+        {
+            try
+            {
+                _prefs.Maximized = (this.WindowState == FormWindowState.Maximized);
+                Rectangle bounds = (this.WindowState == FormWindowState.Normal) ? this.Bounds : this.RestoreBounds;
+                if (bounds.Width >= 800 && bounds.Height >= 560)
+                {
+                    _prefs.WindowWidth = bounds.Width;
+                    _prefs.WindowHeight = bounds.Height;
+                    _prefs.WindowX = bounds.X;
+                    _prefs.WindowY = bounds.Y;
+                }
+                _prefs.Save(_prefsPath);
+            }
+            catch { }
+        }
+
+        private void BuildSplashOverlay()
+        {
+            _splashPanel = new Panel();
+            _splashPanel.Dock = DockStyle.Fill;
+            _splashPanel.BackColor = Color.FromArgb(11, 12, 16);
+
+            TableLayoutPanel center = new TableLayoutPanel();
+            center.Dock = DockStyle.Fill;
+            center.ColumnCount = 1;
+            center.RowCount = 4;
+            center.RowStyles.Add(new RowStyle(SizeType.Percent, 42F));
+            center.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            center.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            center.RowStyles.Add(new RowStyle(SizeType.Percent, 58F));
+
+            _splashTitle = new Label();
+            _splashTitle.Text = "Qoder Manager";
+            _splashTitle.Font = new Font("Microsoft YaHei UI", 18F, FontStyle.Bold);
+            _splashTitle.ForeColor = Color.White;
+            _splashTitle.AutoSize = true;
+            _splashTitle.Anchor = AnchorStyles.None;
+            _splashTitle.Margin = new Padding(0, 0, 0, 10);
+
+            _splashDetail = new Label();
+            _splashDetail.Text = "正在连接 / 启动 Qoder2API-Hub 本地网关…";
+            _splashDetail.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Regular);
+            _splashDetail.ForeColor = Color.FromArgb(160, 168, 184);
+            _splashDetail.AutoSize = true;
+            _splashDetail.MaximumSize = new Size(640, 0);
+            _splashDetail.TextAlign = ContentAlignment.MiddleCenter;
+            _splashDetail.Anchor = AnchorStyles.None;
+            _splashDetail.Margin = new Padding(12, 0, 12, 16);
+
+            FlowLayoutPanel btnRow = new FlowLayoutPanel();
+            btnRow.AutoSize = true;
+            btnRow.Anchor = AnchorStyles.Top;
+            btnRow.WrapContents = false;
+
+            _splashRetryBtn = new Button();
+            _splashRetryBtn.Text = "重试启动";
+            _splashRetryBtn.FlatStyle = FlatStyle.Flat;
+            _splashRetryBtn.BackColor = Color.FromArgb(37, 99, 235);
+            _splashRetryBtn.ForeColor = Color.White;
+            _splashRetryBtn.FlatAppearance.BorderSize = 0;
+            _splashRetryBtn.Font = new Font("Microsoft YaHei UI", 9.5F);
+            _splashRetryBtn.Size = new Size(104, 34);
+            _splashRetryBtn.Visible = false;
+            _splashRetryBtn.Click += delegate { BeginStartupSequence(); };
+
+            _splashLogsBtn = new Button();
+            _splashLogsBtn.Text = "打开日志目录";
+            _splashLogsBtn.FlatStyle = FlatStyle.Flat;
+            _splashLogsBtn.BackColor = Color.FromArgb(30, 33, 42);
+            _splashLogsBtn.ForeColor = Color.FromArgb(220, 224, 234);
+            _splashLogsBtn.FlatAppearance.BorderColor = Color.FromArgb(55, 60, 76);
+            _splashLogsBtn.Font = new Font("Microsoft YaHei UI", 9.5F);
+            _splashLogsBtn.Size = new Size(116, 34);
+            _splashLogsBtn.Visible = false;
+            _splashLogsBtn.Click += delegate { OpenFolder(_gateway.LogsDir); };
+
+            btnRow.Controls.Add(_splashRetryBtn);
+            btnRow.Controls.Add(_splashLogsBtn);
+
+            center.Controls.Add(_splashTitle, 0, 1);
+            center.Controls.Add(_splashDetail, 0, 2);
+            center.Controls.Add(btnRow, 0, 3);
+            _splashPanel.Controls.Add(center);
+            this.Controls.Add(_splashPanel);
+        }
+
+        private void BuildTrayIcon(Icon appIcon)
+        {
+            ContextMenuStrip menu = new ContextMenuStrip();
+
+            ToolStripMenuItem miOpen = new ToolStripMenuItem("打开 Qoder Manager");
+            miOpen.Font = new Font(miOpen.Font, FontStyle.Bold);
+            miOpen.Click += delegate { RestoreFromTray(); };
+            menu.Items.Add(miOpen);
+
+            _miStatus = new ToolStripMenuItem("状态：检测中…");
+            _miStatus.Enabled = false;
+            menu.Items.Add(_miStatus);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem miBrowser = new ToolStripMenuItem("在浏览器中打开面板");
+            miBrowser.Click += delegate { OpenUrlInBrowser(_gateway.BaseUrl + "/"); };
+            menu.Items.Add(miBrowser);
+
+            ToolStripMenuItem miLegacy = new ToolStripMenuItem("打开经典看板 (/legacy)");
+            miLegacy.Click += delegate { OpenUrlInBrowser(_gateway.BaseUrl + "/legacy"); };
+            menu.Items.Add(miLegacy);
+
+            ToolStripMenuItem miReload = new ToolStripMenuItem("刷新界面");
+            miReload.Click += delegate
+            {
+                if (_webView != null && _webViewReady) _webView.Reload();
+                else BeginStartupSequence();
+            };
+            menu.Items.Add(miReload);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem miNet = new ToolStripMenuItem("网络模式");
+            _miModeDirect = new ToolStripMenuItem("直连模式（推荐，不走系统代理）");
+            _miModeDirect.Checked = (_prefs.NetworkMode == "direct");
+            _miModeDirect.Click += delegate { SwitchNetworkMode("direct"); };
+
+            _miModeSystem = new ToolStripMenuItem("跟随系统代理（HTTP/HTTPS Proxy）");
+            _miModeSystem.Checked = (_prefs.NetworkMode == "system");
+            _miModeSystem.Click += delegate { SwitchNetworkMode("system"); };
+
+            miNet.DropDownItems.Add(_miModeDirect);
+            miNet.DropDownItems.Add(_miModeSystem);
+            menu.Items.Add(miNet);
+
+            ToolStripMenuItem miRestart = new ToolStripMenuItem("重启网关服务");
+            miRestart.Click += delegate { RestartGatewayAsync("正在重启本地网关…"); };
+            menu.Items.Add(miRestart);
+
+            _miToggleGateway = new ToolStripMenuItem("停止网关服务");
+            _miToggleGateway.Click += delegate { ToggleGatewayRunning(); };
+            menu.Items.Add(_miToggleGateway);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            _miAutoStart = new ToolStripMenuItem("开机自动启动（静默托盘）");
+            _miAutoStart.Checked = AutoStartHelper.IsEnabled();
+            _miAutoStart.Click += delegate
+            {
+                try
+                {
+                    bool next = !_miAutoStart.Checked;
+                    AutoStartHelper.SetEnabled(next, Application.ExecutablePath);
+                    _miAutoStart.Checked = AutoStartHelper.IsEnabled();
+                    ShowTrayBalloon("Qoder Manager", next ? "已开启开机自启（启动后将静默驻留托盘）。" : "已关闭开机自启。");
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("设置开机自启失败：" + ex.Message, "Qoder Manager", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            };
+            menu.Items.Add(_miAutoStart);
+
+            ToolStripMenuItem miOpenLogs = new ToolStripMenuItem("打开日志目录");
+            miOpenLogs.Click += delegate { OpenFolder(_gateway.LogsDir); };
+            menu.Items.Add(miOpenLogs);
+
+            ToolStripMenuItem miOpenRepo = new ToolStripMenuItem("打开项目目录");
+            miOpenRepo.Click += delegate { OpenFolder(_repoDir); };
+            menu.Items.Add(miOpenRepo);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem miExitUiOnly = new ToolStripMenuItem("仅退出桌面端（保留后台网关）");
+            miExitUiOnly.Click += delegate { ExitApp(false); };
+            menu.Items.Add(miExitUiOnly);
+
+            ToolStripMenuItem miExitAll = new ToolStripMenuItem("完全退出（停止网关并退出）");
+            miExitAll.Click += delegate { ExitApp(true); };
+            menu.Items.Add(miExitAll);
+
+            _trayIcon = new NotifyIcon();
+            _trayIcon.Icon = appIcon;
+            _trayIcon.Text = "Qoder Manager";
+            _trayIcon.ContextMenuStrip = menu;
+            _trayIcon.Visible = true;
+            _trayIcon.DoubleClick += delegate { RestoreFromTray(); };
+        }
+
+        private void OnWindowShown(object sender, EventArgs e)
+        {
+            NativeMethods.ApplyDarkTitleBar(this.Handle);
+
+            if (_startInTray)
+            {
+                this.Hide();
+            }
+
+            BeginStartupSequence();
+
+            _healthTimer = new System.Windows.Forms.Timer();
+            _healthTimer.Interval = 5000;
+            _healthTimer.Tick += delegate { PollHealthAsync(); };
+            _healthTimer.Start();
+        }
+
+        private void BeginStartupSequence()
+        {
+            SetSplash("正在连接 / 启动 Qoder2API-Hub 本地网关…", false);
+            Task.Factory.StartNew(delegate
+            {
+                string err;
+                bool ok = _gateway.EnsureRunning(out err);
+                SafeUi(delegate
+                {
+                    if (!ok)
+                    {
+                        SetSplash("网关启动失败：" + err, true);
+                        UpdateHealthUi(new HealthSnapshot { Online = false, Error = err });
+                        return;
+                    }
+                    PollHealthAsync();
+                    InitOrNavigateWebView();
+                });
+            });
+        }
+
+        private void InitOrNavigateWebView()
+        {
+            if (_webView != null && _webViewReady)
+            {
+                _webView.Source = new Uri(_gateway.BaseUrl + "/");
+                HideSplash();
+                return;
+            }
+
+            SetSplash("正在初始化桌面视图…", false);
+
+            try
+            {
+                if (_webView == null)
+                {
+                    _webView = new WebView2();
+                    _webView.Dock = DockStyle.Fill;
+                    _webView.DefaultBackgroundColor = Color.FromArgb(11, 12, 16);
+                    _webView.Visible = false;
+                    this.Controls.Add(_webView);
+                }
+
+                string userDataDir = Path.Combine(_gateway.LogsDir, "desktop-webview2");
+                if (!Directory.Exists(userDataDir)) Directory.CreateDirectory(userDataDir);
+
+                if (Directory.Exists(_runtimeDir))
+                {
+                    try { CoreWebView2Environment.SetLoaderDllFolderPath(_runtimeDir); }
+                    catch { }
+                }
+
+                TaskScheduler uiScheduler = TaskScheduler.FromCurrentSynchronizationContext();
+                CoreWebView2Environment.CreateAsync(null, userDataDir, null)
+                    .ContinueWith(delegate(Task<CoreWebView2Environment> envTask)
+                    {
+                        if (_disposingApp) return;
+                        if (envTask.IsFaulted || envTask.Result == null)
+                        {
+                            string msg = envTask.Exception != null ? envTask.Exception.GetBaseException().Message : "WebView2 Runtime 不可用";
+                            SetSplash("初始化 WebView2 失败：" + msg + "\n可右键托盘选择「在浏览器中打开面板」。", true);
+                            return;
+                        }
+
+                        _webView.EnsureCoreWebView2Async(envTask.Result)
+                            .ContinueWith(delegate(Task initTask)
+                            {
+                                if (_disposingApp) return;
+                                if (initTask.IsFaulted || _webView.CoreWebView2 == null)
+                                {
+                                    string msg = initTask.Exception != null ? initTask.Exception.GetBaseException().Message : "WebView2 初始化失败";
+                                    SetSplash("加载桌面视图失败：" + msg, true);
+                                    return;
+                                }
+
+                                CoreWebView2 core = _webView.CoreWebView2;
+                                core.Settings.IsStatusBarEnabled = false;
+                                core.Settings.AreDefaultContextMenusEnabled = true;
+                                core.Settings.AreDevToolsEnabled = true;
+
+                                core.NewWindowRequested += OnNewWindowRequested;
+                                core.NavigationCompleted += delegate(object s, CoreWebView2NavigationCompletedEventArgs args)
+                                {
+                                    HideSplash();
+                                };
+
+                                _webViewReady = true;
+                                _webView.Visible = true;
+                                _webView.BringToFront();
+                                _webView.Source = new Uri(_gateway.BaseUrl + "/");
+                            }, uiScheduler);
+                    }, uiScheduler);
+            }
+            catch (Exception ex)
+            {
+                SetSplash("WebView2 初始化异常：" + ex.Message, true);
+            }
+        }
+
+        private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            string uri = e.Uri ?? "";
+            if (string.IsNullOrEmpty(uri)) return;
+
+            bool isLocal = uri.StartsWith(_gateway.BaseUrl + "/", StringComparison.OrdinalIgnoreCase)
+                || uri.Equals(_gateway.BaseUrl, StringComparison.OrdinalIgnoreCase)
+                || uri.StartsWith(string.Format("http://localhost:{0}/", _gateway.Port), StringComparison.OrdinalIgnoreCase);
+
+            bool isLegacy = isLocal && uri.IndexOf("/legacy", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            // External links (OAuth authorization, GitHub, docs) and /legacy open in default system browser
+            if (!isLocal || isLegacy)
+            {
+                e.Handled = true;
+                OpenUrlInBrowser(uri);
+            }
+        }
+
+        private void SwitchNetworkMode(string mode)
+        {
+            if (_prefs.NetworkMode == mode) return;
+            _prefs.NetworkMode = mode;
+            _prefs.Save(_prefsPath);
+            _gateway.SetNetworkMode(mode);
+            _miModeDirect.Checked = (mode == "direct");
+            _miModeSystem.Checked = (mode == "system");
+
+            string label = (mode == "direct") ? "直连模式" : "跟随系统代理";
+            RestartGatewayAsync("正在切换至「" + label + "」并重启网关…");
+        }
+
+        private void RestartGatewayAsync(string message)
+        {
+            SetSplash(message, false);
+            ShowTrayBalloon("Qoder Manager", message);
+            Task.Factory.StartNew(delegate
+            {
+                string err;
+                bool ok = _gateway.RestartGateway(out err);
+                SafeUi(delegate
+                {
+                    if (!ok)
+                    {
+                        SetSplash("网关重启失败：" + err, true);
+                        ShowTrayBalloon("Qoder Manager", "网关重启失败：" + err);
+                        return;
+                    }
+                    PollHealthAsync();
+                    if (_webView != null && _webViewReady)
+                    {
+                        _webView.Reload();
+                        HideSplash();
+                    }
+                    else
+                    {
+                        InitOrNavigateWebView();
+                    }
+                    ShowTrayBalloon("Qoder Manager", "本地网关已重新就绪（" + (_prefs.NetworkMode == "direct" ? "直连模式" : "系统代理") + "）。");
+                });
+            });
+        }
+
+        private void ToggleGatewayRunning()
+        {
+            if (_miToggleGateway.Text.StartsWith("停止"))
+            {
+                Task.Factory.StartNew(delegate
+                {
+                    _gateway.StopGateway();
+                    SafeUi(delegate
+                    {
+                        UpdateHealthUi(new HealthSnapshot { Online = false });
+                        ShowTrayBalloon("Qoder Manager", "网关服务已停止。");
+                    });
+                });
+            }
+            else
+            {
+                BeginStartupSequence();
+            }
+        }
+
+        private void PollHealthAsync()
+        {
+            if (_pollingHealth || _disposingApp) return;
+            _pollingHealth = true;
+            Task.Factory.StartNew(delegate
+            {
+                try
+                {
+                    HealthSnapshot snap = _gateway.ProbeHealth(2000);
+                    SafeUi(delegate { UpdateHealthUi(snap); });
+                }
+                finally
+                {
+                    _pollingHealth = false;
+                }
+            });
+        }
+
+        private void UpdateHealthUi(HealthSnapshot snap)
+        {
+            if (_disposingApp || _trayIcon == null) return;
+            string modeLabel = snap.Online
+                ? (snap.ProxyEnabled ? "代理模式" : "直连模式")
+                : (_prefs.NetworkMode == "direct" ? "直连模式" : "代理模式");
+
+            if (snap.Online)
+            {
+                string realmCn = (snap.Realm == "intl") ? "国际版" : "国内版";
+                _miStatus.Text = string.Format("状态：运行中 · PID {0} · 账号 {1}/{2} · {3} · {4}",
+                    snap.Pid > 0 ? snap.Pid.ToString() : "-", snap.Ready, snap.Accounts, realmCn, modeLabel);
+                _miToggleGateway.Text = "停止网关服务";
+                SetTrayTooltip(string.Format("Qoder Manager · 运行中 ({0}/{1} 就绪 · {2})", snap.Ready, snap.Accounts, modeLabel));
+            }
+            else
+            {
+                _miStatus.Text = "状态：未运行";
+                _miToggleGateway.Text = "启动网关服务";
+                SetTrayTooltip("Qoder Manager · 网关未运行");
+            }
+        }
+
+        private void SetTrayTooltip(string text)
+        {
+            if (_trayIcon == null) return;
+            if (text.Length > 63) text = text.Substring(0, 62) + "…";
+            _trayIcon.Text = text;
+        }
+
+        private void SetSplash(string detail, bool showErrorActions)
+        {
+            if (_splashPanel == null) return;
+            _splashDetail.Text = detail;
+            _splashRetryBtn.Visible = showErrorActions;
+            _splashLogsBtn.Visible = showErrorActions;
+            _splashPanel.Visible = true;
+            _splashPanel.BringToFront();
+        }
+
+        private void HideSplash()
+        {
+            if (_splashPanel != null) _splashPanel.Visible = false;
+            if (_webView != null)
+            {
+                _webView.Visible = true;
+                _webView.BringToFront();
+            }
+        }
+
+        private void ShowTrayBalloon(string title, string text)
+        {
+            try
+            {
+                if (_trayIcon != null && _trayIcon.Visible)
+                {
+                    _trayIcon.BalloonTipTitle = title;
+                    _trayIcon.BalloonTipText = text;
+                    _trayIcon.BalloonTipIcon = ToolTipIcon.Info;
+                    _trayIcon.ShowBalloonTip(2500);
+                }
+            }
+            catch { }
+        }
+
+        private void RestoreFromTray()
+        {
+            if (_disposingApp) return;
+            if (!this.Visible)
+            {
+                this.Show();
+            }
+            if (this.WindowState == FormWindowState.Minimized || NativeMethods.IsIconic(this.Handle))
+            {
+                NativeMethods.ShowWindow(this.Handle, NativeMethods.SW_RESTORE);
+                this.WindowState = _prefs.Maximized ? FormWindowState.Maximized : FormWindowState.Normal;
+            }
+            this.Activate();
+            NativeMethods.SetForegroundWindow(this.Handle);
+        }
+
+        private void OnWindowClosing(object sender, FormClosingEventArgs e)
+        {
+            SaveWindowBounds();
+            if (!_allowExit && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                this.Hide();
+                if (!_prefs.TrayHintShown)
+                {
+                    _prefs.TrayHintShown = true;
+                    _prefs.Save(_prefsPath);
+                    ShowTrayBalloon("Qoder Manager", "已最小化到系统托盘，网关继续在后台运行；双击托盘图标可重新打开。");
+                }
+            }
+        }
+
+        private void OnWindowClosed(object sender, FormClosedEventArgs e)
+        {
+            _disposingApp = true;
+            try { if (_healthTimer != null) _healthTimer.Stop(); } catch { }
+            try { if (_webView != null) { _webView.Dispose(); _webView = null; } } catch { }
+            try { if (_trayIcon != null) { _trayIcon.Visible = false; _trayIcon.Dispose(); } } catch { }
+            if (_stopGatewayOnExit)
+            {
+                _gateway.StopGateway();
+            }
+        }
+
+        private void ExitApp(bool stopGateway)
+        {
+            _allowExit = true;
+            _stopGatewayOnExit = stopGateway;
+            SaveWindowBounds();
+            this.Close();
+        }
+
+        private void StartShowEventWatcher()
+        {
+            if (_showEvent == null) return;
+            Thread t = new Thread(delegate()
+            {
+                while (!_disposingApp)
+                {
+                    try
+                    {
+                        if (_showEvent.WaitOne(500))
+                        {
+                            if (!_disposingApp) SafeUi(RestoreFromTray);
+                        }
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void SafeUi(Action action)
+        {
+            if (_disposingApp || this.IsDisposed) return;
+            try
+            {
+                if (this.InvokeRequired)
+                {
+                    this.BeginInvoke(action);
+                }
+                else
+                {
+                    action();
+                }
+            }
+            catch { }
+        }
+
+        private static void OpenUrlInBrowser(string url)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            catch { }
+        }
+
+        private static void OpenFolder(string path)
+        {
+            try
+            {
+                if (!Directory.Exists(path)) Directory.CreateDirectory(path);
+                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = true });
+            }
+            catch { }
+        }
+    }
+
+    internal static class Program
+    {
+        private const string MutexName = "Local\\QoderManagerDesktop_v1_Mutex";
+        private const string ShowEventName = "Local\\QoderManagerDesktop_v1_ShowEvent";
+        private static string _runtimeDir = "";
+
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            string exeDir = Path.GetDirectoryName(Application.ExecutablePath) ?? Environment.CurrentDirectory;
+            _runtimeDir = Path.Combine(exeDir, "desktop-runtime");
+
+            // Configure native & managed WebView2 DLL resolution BEFORE JIT touches WebView2 types
+            if (Directory.Exists(_runtimeDir))
+            {
+                NativeMethods.SetDllDirectory(_runtimeDir);
+            }
+            AppDomain.CurrentDomain.AssemblyResolve += ResolveRuntimeAssembly;
+
+            bool startInTray = false;
+            bool selfTest = false;
+            int portOverride = 0;
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = (args[i] ?? "").Trim().ToLowerInvariant();
+                if (a == "--tray" || a == "--silent") startInTray = true;
+                else if (a == "--self-test") selfTest = true;
+                else if (a == "--port" && i + 1 < args.Length)
+                {
+                    int p;
+                    if (int.TryParse(args[i + 1], out p) && p >= 1024 && p <= 65535) portOverride = p;
+                    i++;
+                }
+            }
+
+            if (selfTest)
+            {
+                return RunSelfTest(exeDir, portOverride);
+            }
+
+            bool createdNew;
+            using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
+            using (EventWaitHandle showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName))
+            {
+                if (!createdNew)
+                {
+                    // Existing instance is running — signal it to restore and focus its window
+                    try { showEvent.Set(); } catch { }
+                    return 0;
+                }
+
+                return RunDesktopUi(exeDir, _runtimeDir, startInTray, portOverride, showEvent);
+            }
+        }
+
+        private static Assembly ResolveRuntimeAssembly(object sender, ResolveEventArgs args)
+        {
+            try
+            {
+                string simpleName = new AssemblyName(args.Name).Name + ".dll";
+                if (!string.IsNullOrEmpty(_runtimeDir))
+                {
+                    string cand = Path.Combine(_runtimeDir, simpleName);
+                    if (File.Exists(cand)) return Assembly.LoadFrom(cand);
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static int RunSelfTest(string repoDir, int portOverride)
+        {
+            string prefsPath = Path.Combine(repoDir, "logs", "desktop-prefs.json");
+            DesktopPrefs prefs = DesktopPrefs.Load(prefsPath);
+            if (portOverride > 0) prefs.Port = portOverride;
+
+            GatewaySupervisor sup = new GatewaySupervisor(repoDir, prefs.Port, prefs.NetworkMode);
+            string py = sup.FindPythonExecutable();
+            string proxyPy = Path.Combine(repoDir, "qoder_proxy.py");
+            string webIndex = Path.Combine(repoDir, "web", "out", "index.html");
+            string wvCore = Path.Combine(_runtimeDir, "Microsoft.Web.WebView2.Core.dll");
+            string wvForms = Path.Combine(_runtimeDir, "Microsoft.Web.WebView2.WinForms.dll");
+            string wvLoader = Path.Combine(_runtimeDir, "WebView2Loader.dll");
+            HealthSnapshot h = sup.ProbeHealth(2000);
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("QoderManager Self-Test:");
+            sb.AppendLine("  RepoDir       : " + repoDir);
+            sb.AppendLine("  PythonExe     : " + py);
+            sb.AppendLine("  qoder_proxy   : " + File.Exists(proxyPy));
+            sb.AppendLine("  web/out/index : " + File.Exists(webIndex));
+            sb.AppendLine("  WebView2 DLLs : core=" + File.Exists(wvCore) + " winforms=" + File.Exists(wvForms) + " loader=" + File.Exists(wvLoader));
+            sb.AppendLine("  NetworkMode   : " + prefs.NetworkMode);
+            sb.AppendLine("  Port          : " + prefs.Port);
+            sb.AppendLine("  LiveHealth    : online=" + h.Online + " version=" + h.Version + " ready=" + h.Ready + "/" + h.Accounts + " proxy=" + h.ProxyEnabled);
+
+            // Verify WebView2 managed assembly actually loads via AssemblyResolve
+            bool wvLoaded = VerifyWebViewAssemblyLoad();
+            sb.AppendLine("  WebView2 Load : " + wvLoaded);
+
+            string reportPath = Path.Combine(repoDir, "logs", "desktop-selftest.txt");
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(reportPath));
+                File.WriteAllText(reportPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+
+            bool ok = File.Exists(proxyPy) && File.Exists(webIndex) && wvLoaded;
+            return ok ? 0 : 1;
+        }
+
+        private static bool VerifyWebViewAssemblyLoad()
+        {
+            try
+            {
+                Type t = typeof(WebView2);
+                return t != null && !string.IsNullOrEmpty(t.FullName);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static int RunDesktopUi(string repoDir, string runtimeDir, bool startInTray, int portOverride, EventWaitHandle showEvent)
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            string prefsPath = Path.Combine(repoDir, "logs", "desktop-prefs.json");
+            DesktopPrefs prefs = DesktopPrefs.Load(prefsPath);
+            if (portOverride > 0) prefs.Port = portOverride;
+
+            MainWindow form = new MainWindow(repoDir, runtimeDir, prefs, prefsPath, startInTray, showEvent);
+            Application.Run(form);
+            return 0;
+        }
+    }
+}

@@ -37,10 +37,13 @@ python/
 .tmp_*
 _acc/
 
-# ---- Windows 桌面托盘控制端编译产物（由 windows/launcher/build.ps1 本地生成）----
+# ---- Windows 桌面客户端编译产物（由 windows/desktop/build.ps1 与 windows/launcher/build.ps1 本地生成）----
 Qoder2APIHub.exe
+QoderManager.exe
+desktop-runtime/
 windows/launcher/Qoder2APIHub.ico
 windows/launcher/dist/
+windows/desktop/QoderManager.ico
 
 # ---- Next.js WebUI 构建依赖与产物 ----
 web/node_modules/
