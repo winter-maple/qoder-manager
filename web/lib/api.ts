@@ -1033,6 +1033,7 @@ export interface QoderDesktopCred {
   realm?: string;
   uid?: string;
   nickname?: string;
+  readable?: boolean;
   valid?: boolean;
   expired?: boolean;
   error?: string;

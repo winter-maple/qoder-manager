@@ -13,7 +13,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import {notify} from '@/lib/toast';
-import {useT} from '@/lib/i18n/provider';
+import {useI18n} from '@/lib/i18n/provider';
 import {accountApi, qoderApi, errText, type QoderDesktopCred} from '@/lib/api';
 import {useRealm, type Realm} from '@/lib/realm-context';
 import {Button} from '@/components/ui/button';
@@ -53,7 +53,7 @@ export function AddAccountDialog({
   upstreamId?: number | null;
   target?: ReloginTarget | null;
 }) {
-  const t = useT();
+  const {t, locale} = useI18n();
   const {realm: uiRealm} = useRealm();
   const [selectedRealm, setSelectedRealm] = useState<Realm>(target?.realm ?? uiRealm);
   const [mode, setMode] = useState<'oauth' | 'pat' | 'desktop'>('oauth');
@@ -174,7 +174,9 @@ export function AddAccountDialog({
     setScanning(true);
     try {
       const res = await qoderApi.scanDesktop();
-      setDetected(res.detected || []);
+      setDetected(
+        (res.detected || []).filter((item) => item.readable !== false && item.valid !== false),
+      );
       setPoolUids(res.pool_uids || []);
     } catch (e) {
       notify.err(errText(e));
@@ -243,7 +245,14 @@ export function AddAccountDialog({
           <DialogTitle>
             {target
               ? `重新授权：${target.nickname || target.uid.slice(0, 8)}`
-              : t('addAccount.title')}
+              : t('addAccount.title', {
+                  realm:
+                    mode === 'desktop'
+                      ? (locale === 'en' ? 'Local scan' : '本机扫描')
+                      : realm === 'global'
+                        ? t('realm.global')
+                        : t('realm.cn'),
+                })}
           </DialogTitle>
           <DialogDescription>
             支持 Qoder OAuth 设备授权、Personal Access Token (PAT) 导入或扫描本机官方客户端凭证。

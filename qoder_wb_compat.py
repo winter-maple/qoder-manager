@@ -2516,9 +2516,13 @@ def handle_api(px, handler, method, path, query):
             handler._json(200, {"ok": True, "imported": [a.public() for a in imported]})
             return True
         try:
-            detected = px.qoder_accounts.scan_desktop_credentials()
+            raw_detected = px.qoder_accounts.scan_desktop_credentials()
         except Exception:
-            detected = []
+            raw_detected = []
+        detected = [
+            item for item in raw_detected
+            if isinstance(item, dict) and item.get("readable") and item.get("valid")
+        ]
         pool_uids = [a.uid for a in (px.POOL.accounts if px.POOL else [])]
         handler._json(200, {"detected": detected, "pool_uids": pool_uids})
         return True
