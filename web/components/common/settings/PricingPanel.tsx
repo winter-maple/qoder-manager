@@ -9,7 +9,7 @@
 import {useCallback, useEffect, useState} from 'react';
 import {ExternalLink, Loader2, RefreshCw, Save, Trash2} from 'lucide-react';
 
-import {settingsApi} from '@/lib/api';
+import {settingsApi, errText} from '@/lib/api';
 import {fmtMoney} from '@/lib/format';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
@@ -93,7 +93,7 @@ export function PricingPanel() {
       setDraft(data.has_override && data.override ? JSON.stringify(data.override, null, 2) : '');
       setError(null);
     } catch (exc) {
-      setError(exc instanceof Error ? exc.message : String(exc));
+      setError(errText(exc));
     } finally {
       setLoading(false);
     }
@@ -121,7 +121,7 @@ export function PricingPanel() {
       setDraft(next.has_override && next.override ? JSON.stringify(next.override, null, 2) : '');
       notify.ok(t('pricing.saved'));
     } catch (exc) {
-      notify.err(exc instanceof Error ? exc.message : String(exc));
+      notify.err(errText(exc));
     } finally {
       setSaving(false);
     }
@@ -135,7 +135,7 @@ export function PricingPanel() {
       setDraft('');
       notify.ok(t('pricing.cleared'));
     } catch (exc) {
-      notify.err(exc instanceof Error ? exc.message : String(exc));
+      notify.err(errText(exc));
     } finally {
       setSaving(false);
     }

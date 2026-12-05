@@ -197,7 +197,7 @@ export default function ModelsPage() {
     const kw = q.trim().toLowerCase();
     const list = models.filter((m) => {
       if (series !== 'all' && m.series !== series) return false;
-      if (cap === 'reasoning' && m.efforts.length === 0) return false;
+      if (cap === 'reasoning' && m.efforts.length === 0 && !m.supports_reasoning) return false;
       if (cap === 'large' && (m.context_length || 0) < 131072) return false;
       if (cap === 'vision' && m.native_modality !== 'multimodal') return false;
       if (!kw) return true;
@@ -208,10 +208,11 @@ export default function ModelsPage() {
       );
     });
     if (sort === 'credits') {
-      // 倍率从低到高（越省越靠前）。**没有倍率的排在最后**——不是 0，
-      // 不能当成「免费」混进最前面。
+      // 倍率从低到高（免费 0x 排最前；没有倍率的排在最后）。
       const num = (v?: string) => {
-        const m = /x?\s*([0-9]+(?:\.[0-9]+)?)/i.exec(v || '');
+        const s = (v || '').trim().toLowerCase();
+        if (s === 'free' || s === '免费') return 0;
+        const m = /x?\s*([0-9]+(?:\.[0-9]+)?)/i.exec(s);
         return m ? Number(m[1]) : null;
       };
       return [...list].sort((a, b) => {
@@ -518,6 +519,37 @@ export default function ModelsPage() {
                               {t('models.default')}
                             </Badge>
                           )}
+                          {(m.tags || []).map((tag) => {
+                            if (tag === 'disabled') {
+                              return (
+                                <Badge
+                                  key={tag}
+                                  variant="secondary"
+                                  className="rounded-md bg-muted text-[10px] text-muted-foreground"
+                                  title={m.disabled_reason || undefined}
+                                >
+                                  已禁用
+                                </Badge>
+                              );
+                            }
+                            const label = tag.startsWith('badge:') ? tag.slice(6) : tag;
+                            if (!label) return null;
+                            const isBan = label === '已封禁';
+                            return (
+                              <Badge
+                                key={tag}
+                                variant="secondary"
+                                className={cn(
+                                  'rounded-md text-[10px]',
+                                  isBan
+                                    ? 'bg-red-500/15 text-red-600 dark:text-red-400'
+                                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400',
+                                )}
+                              >
+                                {label}
+                              </Badge>
+                            );
+                          })}
                           <SeriesBadge series={m.series} />
                         </div>
                       </TableCell>

@@ -235,14 +235,17 @@ export default function StatsPage() {
 
   const spec = chartSpecFor(d);
   const hourly: UsageHourPoint[] = values.hourly ?? EMPTY_HOURS;
+  const rangeEndKey = range?.start && range?.end
+    ? (range.start <= range.end ? range.end : range.start)
+    : todayKeyLocal();
   /**
    * 趋势图的点。**粒度跟着范围走**（粒度/形态的判据在 lib/usage-chart.ts）：
-   *  · 今日 → 24 个小时桶（后端已补零；这里只做标签与「当前小时」标记）；
-   *  · 多日 → 按天并补齐到窗口长度（缺的那天不再是「凭空消失」而是画成 0）。
+   *  · 单日（今日 / 昨日 / 自定义同一天）→ 24 个小时桶；
+   *  · 多日或未填全的自定义范围 → 按天并锚定到所选区间的结束日（而非一律锚定今天）。
    */
-  const chartData: ChartPoint[] = spec.granularity === 'hour'
-    ? hourlySeries(hourly, hourlyTarget?.isToday ? new Date().getHours() : undefined)
-    : dailySeries(daily, d, todayKeyLocal());
+  const chartData: ChartPoint[] = spec.granularity === 'hour' && hourlyTarget
+    ? hourlySeries(hourly, hourlyTarget.isToday ? new Date().getHours() : undefined)
+    : dailySeries(daily, d, rangeEndKey);
 
   /** 今日失败总数（4xx + 5xx）。单独来自请求日志——用量汇总只含成功请求。 */
   const todayFailed =

@@ -390,6 +390,11 @@ export interface CatalogModel {
   tags?: string[];
   /** 是否默认模型 */
   is_default?: boolean;
+  /** 模型是否启用（false 表示官方标注不可用/需升级套餐） */
+  enabled?: boolean;
+  disabled_reason?: string;
+  /** 是否已被本机 banned_models 封禁 */
+  banned?: boolean;
   supports_reasoning?: boolean;
   supports_tool_call?: boolean;
   /** 纯推理模型（不产出正文，只出思维链） */

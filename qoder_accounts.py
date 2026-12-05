@@ -4236,8 +4236,10 @@ class Account(object):
                 self.credits["used"] = _u
                 self.credits["size"] = _s
                 _shared_remain = int((shared or {}).get("remain") or 0) \
-                    if (shared and shared.get("available", True)) else 0
+                    if (shared and shared.get("available", True)
+                        and not shared.get("unlimited")) else 0
                 remain_effective = int(_r) + _shared_remain
+                self.credits["remain_effective"] = remain_effective
         # 面板用：积分变化（正=进账、负=消耗）。只在数值真的变了时更新，
         # 同日多次刷新保留最后一次，避免签到 +100 被后续刷新覆盖成 0。
         try:

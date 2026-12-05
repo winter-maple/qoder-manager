@@ -112,9 +112,10 @@ export function ModelWhitelistInput({
         // （issue #364）。账号列表取不到就退回「两组都显示」，不挡住手输。
         accountApi.list().catch(() => null),
       ]);
-      const realms = accounts
-        ? new Set<Realm>(accounts.accounts.map((a) => (a.realm === 'global' ? 'global' : 'cn')))
-        : null;
+      const realms =
+        accounts && accounts.accounts.length > 0
+          ? new Set<Realm>(accounts.accounts.map((a) => (a.realm === 'global' ? 'global' : 'cn')))
+          : null;
       setCatalog({cn: cn.models, global: global.models, realms});
     } catch {
       setFailed(true);

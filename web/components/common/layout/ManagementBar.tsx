@@ -84,11 +84,6 @@ type StoredDockPosition = DockPosition & {
 
 type DockPositions = Partial<Record<DockViewport, StoredDockPosition>>;
 
-const SystemTheme = {
-  LIGHT: 'light',
-  DARK: 'dark',
-} as const;
-
 export function ManagementBar() {
   const themeUtils = useThemeUtils();
   const {me, isAdmin, logout} = useAuth();
@@ -605,9 +600,9 @@ export function ManagementBar() {
       groupKey: 'governance',
     },
     {
-      title: t('nav.playground'),
+      title: t('nav.agents'),
       icon: <Terminal {...IconOptions} />,
-      href: '/playground',
+      href: '/agents',
       groupKey: 'governance',
     },
     {
@@ -781,7 +776,15 @@ export function ManagementBar() {
                                 <div className="flex items-center gap-2">
                                   {themeUtils.getIcon('size-3.5 text-foreground/60')}
                                   <span className="text-xs font-medium text-foreground">
-                                    {themeUtils.getSystemTheme() === SystemTheme.LIGHT ? t('theme.light') : t('theme.dark')}
+                                    {themeUtils.select({
+                                      light: t('theme.light'),
+                                      dark: t('theme.dark'),
+                                      system: themeUtils.selectSystem({
+                                        light: t('theme.light'),
+                                        dark: t('theme.dark'),
+                                      }),
+                                      default: t('theme.light'),
+                                    })}
                                   </span>
                                 </div>
                               </button>

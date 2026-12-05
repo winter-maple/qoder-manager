@@ -319,7 +319,7 @@ export default function AccountsPage() {
       try {
         // force=false：60 秒内重复打开页面直接命中服务端缓存，
         // 不再每次都全量请求腾讯；命中时界面会明确标注「缓存」
-        const r = await accountApi.refreshCredits(false, groupId);
+        const r = await accountApi.refreshCredits(false, groupId, undefined, realm);
         if (!alive) return;
         setLiveCredits(
           Object.fromEntries(
@@ -337,7 +337,7 @@ export default function AccountsPage() {
     return () => {
       alive = false;
     };
-  }, [groupId]);
+  }, [groupId, realm]);
 
   // 上游状态（冷却 / 成功计数等）会随时间变化，页面停留时定时刷新，
   // 否则会一直显示打开页面那一刻的旧数据。
@@ -357,7 +357,7 @@ export default function AccountsPage() {
   const refreshCredits = useCallback(async () => {
     setCreditsBusy(true);
     try {
-      const r = await accountApi.refreshCredits(true, groupId);
+      const r = await accountApi.refreshCredits(true, groupId, undefined, realm);
       setLiveCredits(
         Object.fromEntries(
           Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
@@ -374,7 +374,7 @@ export default function AccountsPage() {
     } finally {
       setCreditsBusy(false);
     }
-  }, [groupId]);
+  }, [groupId, realm, t]);
 
   /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
   const refreshOneCredits = useCallback(async (file: string) => {
@@ -405,7 +405,7 @@ export default function AccountsPage() {
   const refreshAllTokens = useCallback(async () => {
     setRefreshTokensBusy(true);
     try {
-      const r = await accountApi.refreshAllTokens(groupId);
+      const r = await accountApi.refreshAllTokens(groupId, realm);
       if (r.succeeded === r.total) {
         notify.ok(
           t('accounts.refreshTokensDone'),
@@ -705,6 +705,8 @@ export default function AccountsPage() {
         (a) =>
           a.checkin_supported !== false &&
           a.disabled_by_panel !== true &&
+          !(a.manual_disabled && a.skip_tasks) &&
+          !a.disabled &&
           a.checkin_today == null,
       ).length,
     [visible],
@@ -1243,7 +1245,7 @@ export default function AccountsPage() {
     || (accounts ?? []).some((a) => a.proxy);   // accounts 可能还没取到
 
   function renderProxy(a: Account) {
-    const direct = a.proxy === '__direct__';
+    const direct = a.proxy === '__direct__' || a.proxy === 'direct' || a.proxy === 'none';
     if (!isAdmin) {
       return <span className="text-xs">{direct ? t('accounts.proxyDirectOnly') : (a.proxy || t('accounts.proxyDirect'))}</span>;
     }
@@ -1254,7 +1256,7 @@ export default function AccountsPage() {
                 setBusyFile(a.file);
                 try {
                   const next = value === 'default' ? ''
-                    : value === '__direct__' ? '__direct__' : value.slice(6);
+                    : value === '__direct__' ? 'direct' : value.slice(6);
                   await accountApi.setProxy(a.file, next, groupId);
                   notify.ok(t('accounts.proxySaved'));
                   await reloadAll();
@@ -1267,7 +1269,7 @@ export default function AccountsPage() {
         <SelectContent>
           <SelectItem value="default">{t('accounts.proxyDirect')}</SelectItem>
           <SelectItem value="__direct__">{t('accounts.proxyDirectOnly')}</SelectItem>
-          {a.proxy && !(proxyRoutes ?? []).includes(a.proxy) &&
+          {a.proxy && !direct && !(proxyRoutes ?? []).includes(a.proxy) &&
             <SelectItem value={`route:${a.proxy}`}>{a.proxy} ({t('accounts.proxyMissing')})</SelectItem>}
           {(proxyRoutes ?? []).map((route) => <SelectItem key={route} value={`route:${route}`}>{route}</SelectItem>)}
         </SelectContent>
@@ -1358,7 +1360,7 @@ export default function AccountsPage() {
         >
           <StickyNote className={'h-3.5 w-3.5 ' + (a.note ? 'text-amber-600 dark:text-amber-400' : '')} />
         </Button>
-        {(!off || viaBit) && canCheckin && (
+        {(!off || viaBit) && canCheckin && !(a.manual_disabled && a.skip_tasks) && (
           <Button
             variant="ghost"
             size="icon"
@@ -1752,7 +1754,7 @@ export default function AccountsPage() {
         <LoadError message={t('accounts.refreshFailed')} onRetry={reload} />
       )}
       {upstreamFailed && (
-        <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={reload} />
+        <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={poolStatus.reload} />
       )}
       {groupsFailed && (
         <LoadError message={t('accounts.groupsFailed')} onRetry={groupList.reload} />

@@ -272,9 +272,13 @@ export function AiChatInput({
                               type="button"
                               onClick={() => {
                                 onModelChange(m.id);
-                                // 换模型后若当前档位不被支持，收敛到最接近的
-                                if (effort && m.efforts.length && !m.efforts.includes(effort)) {
-                                  onEffortChange(m.efforts.includes('high') ? 'high' : m.efforts[m.efforts.length - 1]);
+                                // 换模型后若目标模型不支持档位则清空旧档位；若支持但不含当前档位则收敛到合法档位
+                                if (effort) {
+                                  if (m.efforts.length === 0) {
+                                    onEffortChange('');
+                                  } else if (!m.efforts.includes(effort)) {
+                                    onEffortChange(m.efforts.includes('high') ? 'high' : m.efforts[m.efforts.length - 1]);
+                                  }
                                 }
                                 setModelOpen(false);
                               }}

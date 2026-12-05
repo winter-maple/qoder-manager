@@ -127,6 +127,7 @@ export default function AgentsPage() {
         base_url: baseUrl.trim() || 'http://127.0.0.1:8790',
         api_key: apiKey,
         model: selectedModel === 'auto' ? undefined : selectedModel,
+        fetch_models: true,
       });
       notify.ok(`已一键接入 ${client.label}`, '写入前已自动备份原配置，可随时还原');
       await reload();
@@ -154,11 +155,31 @@ export default function AgentsPage() {
     setBusyId(client.id);
     try {
       const res = await qoderApi.agentTemplate(client.id, baseUrl.trim() || 'http://127.0.0.1:8790', selectedModel);
-      const text = typeof res.snippet === 'string'
-        ? res.snippet
-        : typeof res.template === 'string'
-          ? res.template
-          : JSON.stringify(res, null, 2);
+      const files = Array.isArray(res.files)
+        ? (res.files as {role?: string; path?: string; content?: string}[])
+        : [];
+      let text = '';
+      if (files.length > 0) {
+        text = files
+          .map((f) => {
+            const header = f.role || f.path ? `# ${f.role || f.path}\n` : '';
+            return `${header}${f.content || ''}`.trimEnd();
+          })
+          .filter(Boolean)
+          .join('\n\n');
+      }
+      if (!text && typeof res.guide === 'string' && res.guide.trim()) {
+        text = res.guide.trim();
+      } else if (text && typeof res.guide === 'string' && res.guide.trim()) {
+        text = `# 说明: ${res.guide.trim()}\n\n${text}`;
+      }
+      if (!text) {
+        text = typeof res.snippet === 'string'
+          ? res.snippet
+          : typeof res.template === 'string'
+            ? res.template
+            : JSON.stringify(res, null, 2);
+      }
       setTplDialog({label: client.label, content: text});
     } catch (e) {
       notify.err(errText(e));

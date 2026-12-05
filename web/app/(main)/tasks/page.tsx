@@ -73,19 +73,43 @@ export default function TasksPage() {
     setBusy(kind);
     try {
       if (kind === 'checkin') {
-        const res = await qoderApi.runAllTasks();
+        const res = await qoderApi.runAllTasks(realm);
         const fb = classifyCheckinAllResult(res);
         notify[fb.level](fb.title, fb.description);
       } else if (kind === 'travel') {
-        const res = await qoderApi.runTravel();
-        const ok = (res.results || []).filter((r) => r.ok).length;
-        notify.ok('Pro 福利包领取完成', `成功 ${ok} / ${(res.results || []).length}`);
+        const res = await qoderApi.runTravel(realm);
+        const rows = res.results || [];
+        const claimed = Number(res.claimed ?? rows.filter((r) => Number(r.earned_credit || 0) > 0).length);
+        const already = Number(res.already ?? rows.filter((r) => Boolean(r.already)).length);
+        const failed = Number(res.failed ?? rows.filter((r) => !r.ok).length);
+        const added = Number(res.credit_added ?? 0);
+        if (rows.length === 0) {
+          notify.info('暂无可领取福利包的账号', `当前 ${realmName} 没有可用账号`);
+        } else if (claimed > 0) {
+          notify.ok('Pro 福利包领取成功', `${claimed} 个账号共领取 +${added} Credits`);
+        } else if (failed > 0) {
+          notify.err('Pro 福利包领取失败', `${failed} / ${rows.length} 个账号请求失败`);
+        } else if (already > 0) {
+          notify.info('Pro 福利包本轮已领取', `${already} 个账号已领过`);
+        } else {
+          notify.warn('当前暂无可领取的 Pro 福利包', `${rows.length} 个账号均无可用福利包`);
+        }
       } else if (kind === 'trigger') {
-        await qoderApi.triggerScheduler();
-        notify.ok('已触发一次后台巡检与保活');
+        const res = await qoderApi.triggerScheduler();
+        if (res.ok === false) {
+          notify.warn('暂未触发巡检', res.message || '已有巡检在执行或调度器未运行');
+        } else {
+          notify.ok('已触发一次后台巡检与保活', res.message);
+        }
       } else {
-        await qoderApi.toggleScheduler(!schedEnabled);
-        notify.ok(!schedEnabled ? '定时调度器已开启' : '定时调度器已暂停');
+        const want = !schedEnabled;
+        const res = await qoderApi.toggleScheduler(want);
+        const actual = Boolean(res.enabled);
+        if (actual !== want) {
+          notify.warn('定时调度器未运行', '当前后台调度器未初始化');
+        } else {
+          notify.ok(actual ? '定时调度器已开启' : '定时调度器已暂停');
+        }
       }
       await reload();
     } catch (e) {
@@ -253,8 +277,10 @@ export default function TasksPage() {
                           </span>
                         ) : (row.outcome === 'already_claimed' || row.outcome === 'already' || row.outcome === 'blocked') ? (
                           <span className="text-muted-foreground">本轮已领</span>
-                        ) : (row.outcome === 'no_credit') ? (
-                          <span className="text-amber-600 dark:text-amber-400">无新增</span>
+                        ) : (row.outcome === 'no_credit' || row.outcome === 'not_available') ? (
+                          <span className="text-amber-600 dark:text-amber-400">
+                            {row.outcome === 'not_available' ? '不可领' : '无新增'}
+                          </span>
                         ) : (
                           <span className="text-emerald-600 dark:text-emerald-400">成功</span>
                         )}

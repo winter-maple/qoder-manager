@@ -77,13 +77,25 @@ def price_for(name, overrides=None):
     ov = overrides or {}
     if key in ov:
         return ov[key]
-    if key in DEFAULT_PRICES:
-        return DEFAULT_PRICES[key]
     if key in ALIASES:
-        return DEFAULT_PRICES.get(ALIASES[key])
+        target = ALIASES[key]
+        if target in ov:
+            return ov[target]
+        if target in DEFAULT_PRICES:
+            return DEFAULT_PRICES[target]
+    if key in DEFAULT_PRICES:
+        # Check if user overrode any alias pointing to this canonical model key
+        for alias, target in ALIASES.items():
+            if target == key and alias in ov:
+                return ov[alias]
+        return DEFAULT_PRICES[key]
     # 前缀/后缀继承：deepseek-v4-flash-0731 -> deepseek-v4-flash
     for alias, target in ALIASES.items():
         if key.startswith(alias + "-") or key.startswith(alias + "_"):
+            if alias in ov:
+                return ov[alias]
+            if target in ov:
+                return ov[target]
             return DEFAULT_PRICES.get(target)
     return None
 
@@ -109,6 +121,11 @@ def table(usage_dir=None):
         rows[key] = {"in": pin, "cached": pcached, "out": pout,
                      "source": "builtin"}
     for key, (pin, pcached, pout) in ov.items():
-        rows[key] = {"in": pin, "cached": pcached, "out": pout,
-                     "source": "override"}
+        canonical = ALIASES.get(key) if key not in rows else None
+        if canonical and canonical in rows:
+            rows[canonical] = {"in": pin, "cached": pcached, "out": pout,
+                               "source": "override"}
+        else:
+            rows[key] = {"in": pin, "cached": pcached, "out": pout,
+                         "source": "override"}
     return rows

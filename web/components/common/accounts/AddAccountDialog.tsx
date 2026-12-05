@@ -103,19 +103,25 @@ export function AddAccountDialog({
 
   useEffect(() => () => stopPoll(), [stopPoll]);
 
+  const onSuccessRef = useRef(onSuccess);
+  onSuccessRef.current = onSuccess;
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const targetUid = target?.uid;
+
   const notifyAdded = useCallback(() => {
     window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
-    onSuccess?.();
-  }, [onSuccess]);
+    onSuccessRef.current?.();
+  }, []);
 
-  const startOAuth = useCallback(async (r: Realm) => {
+  const startOAuth = useCallback(async (r: Realm, expectedUid?: string) => {
     stopPoll();
     setPhase('loading');
     setAuthUrl('');
     setUserCode('');
     setMessage('正在向 Qoder 申请设备授权链接…');
     try {
-      const data = await accountApi.start(r) as unknown as {
+      const data = await accountApi.start(r, undefined, undefined, undefined, expectedUid) as unknown as {
         state: string;
         authUrl: string;
         user_code?: string;
@@ -139,7 +145,7 @@ export function AddAccountDialog({
             setMessage(`账号 ${name} 已成功接入！`);
             notify.ok('账号添加成功', name);
             notifyAdded();
-            window.setTimeout(() => onOpenChange(false), 1200);
+            window.setTimeout(() => onOpenChangeRef.current(false), 1200);
           } else if (status === 'expired' || status === 'invalid' || status === 'error' || status === 'realm_mismatch' || status === 'account_mismatch') {
             stopPoll();
             setPhase('error');
@@ -160,15 +166,15 @@ export function AddAccountDialog({
       setPhase('error');
       setMessage(errText(e));
     }
-  }, [notifyAdded, onOpenChange, stopPoll]);
+  }, [notifyAdded, stopPoll]);
 
   useEffect(() => {
     if (open && mode === 'oauth') {
-      void startOAuth(realm);
+      void startOAuth(realm, targetUid);
     } else {
       stopPoll();
     }
-  }, [open, mode, realm, startOAuth, stopPoll]);
+  }, [open, mode, realm, targetUid, startOAuth, stopPoll]);
 
   const scanDesktop = useCallback(async () => {
     setScanning(true);

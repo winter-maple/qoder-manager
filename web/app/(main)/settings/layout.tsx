@@ -77,10 +77,15 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   const [omitSysPrompt, setOmitSysPrompt] = useState(false);
   const [identityGuard, setIdentityGuard] = useState(false);
   const [webTools, setWebTools] = useState(false);
-  const [toolEchoMode, setToolEchoMode] = useState('fail');
-  const [anthropicThinking, setAnthropicThinking] = useState('empty');
+  const [toolEchoMode, setToolEchoMode] = useState('__default__');
+  const [anthropicThinking, setAnthropicThinking] = useState('__default__');
   const [bannedModels, setBannedModels] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const identityGuardEnv = String(cfg.identity_guard_env || '').trim();
+  const webToolsEnv = String(cfg.web_tools_enabled_env || '').trim();
+  const toolEchoModeEnv = String(cfg.tool_echo_mode_env || '').trim();
+  const anthropicThinkingEnv = String(cfg.anthropic_thinking_env || '').trim();
 
   // Password change state
   const [curPwd, setCurPwd] = useState('');
@@ -99,8 +104,10 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     setOmitSysPrompt(Boolean(raw.omit_default_system_prompt));
     setIdentityGuard(Boolean(raw.identity_guard));
     setWebTools(Boolean(raw.web_tools));
-    setToolEchoMode(String(raw.tool_echo_mode || 'fail'));
-    setAnthropicThinking(String(raw.anthropic_thinking || 'empty'));
+    const teSetting = String(raw.tool_echo_mode_setting ?? '').trim().toLowerCase();
+    setToolEchoMode(teSetting === 'strict' || teSetting === 'lenient' ? teSetting : '__default__');
+    const atSetting = String(raw.anthropic_thinking_setting ?? '').trim().toLowerCase();
+    setAnthropicThinking(atSetting === 'empty' || atSetting === 'off' ? atSetting : '__default__');
     const bm = raw.banned_models;
     setBannedModels(Array.isArray(bm) ? bm.join('\n') : String(bm || ''));
   }, [values.qoder]);
@@ -108,18 +115,23 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   async function saveGatewaySettings() {
     setSaving(true);
     try {
-      await qoderApi.saveSettings({
+      const payload: Record<string, unknown> = {
         realm,
         omit_default_system_prompt: omitSysPrompt,
-        identity_guard: identityGuard,
-        web_tools: webTools,
-        tool_echo_mode: toolEchoMode,
-        anthropic_thinking: anthropicThinking,
         banned_models: bannedModels
           .split(/[\n,;]+/)
           .map((s) => s.trim())
           .filter(Boolean),
-      });
+      };
+      if (!identityGuardEnv) payload.identity_guard = identityGuard;
+      if (!webToolsEnv) payload.web_tools = webTools;
+      if (!toolEchoModeEnv) {
+        payload.tool_echo_mode = toolEchoMode === '__default__' ? '' : toolEchoMode;
+      }
+      if (!anthropicThinkingEnv) {
+        payload.anthropic_thinking = anthropicThinking === '__default__' ? '' : anthropicThinking;
+      }
+      await qoderApi.saveSettings(payload);
       notify.ok('网关配置已保存并立即生效');
       await reload();
     } catch (e) {
@@ -229,24 +241,39 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label className="text-xs text-muted-foreground">Anthropic Thinking 块策略</Label>
-                  <Select value={anthropicThinking} onValueChange={setAnthropicThinking}>
+                  <Label className="text-xs text-muted-foreground">
+                    Anthropic Thinking 块策略
+                    {anthropicThinkingEnv && (
+                      <span className="ml-1.5 text-[10px] text-amber-500">
+                        (环境变量 QD_ANTHROPIC_THINKING={anthropicThinkingEnv} 锁定)
+                      </span>
+                    )}
+                  </Label>
+                  <Select value={anthropicThinking} onValueChange={setAnthropicThinking} disabled={Boolean(anthropicThinkingEnv)}>
                     <SelectTrigger className="bg-background"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="empty">empty（输出空签名 thinking 块）</SelectItem>
-                      <SelectItem value="off">off（不输出 thinking 块）</SelectItem>
+                      <SelectItem value="__default__">默认（按客户端请求自动决定）</SelectItem>
+                      <SelectItem value="empty">empty（强制输出空签名 thinking 块）</SelectItem>
+                      <SelectItem value="off">off（强制关闭 thinking 块）</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label className="text-xs text-muted-foreground">工具调用残片处理策略</Label>
-                  <Select value={toolEchoMode} onValueChange={setToolEchoMode}>
+                  <Label className="text-xs text-muted-foreground">
+                    工具调用残片处理策略
+                    {toolEchoModeEnv && (
+                      <span className="ml-1.5 text-[10px] text-amber-500">
+                        (环境变量 QD_TOOL_ECHO_MODE={toolEchoModeEnv} 锁定)
+                      </span>
+                    )}
+                  </Label>
+                  <Select value={toolEchoMode} onValueChange={setToolEchoMode} disabled={Boolean(toolEchoModeEnv)}>
                     <SelectTrigger className="bg-background"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="fail">fail（返回 502 让客户端重试，推荐）</SelectItem>
-                      <SelectItem value="strip">strip（剥离残片）</SelectItem>
-                      <SelectItem value="raw">raw（原样透传）</SelectItem>
+                      <SelectItem value="__default__">默认（当前生效：{String(cfg.tool_echo_mode || 'strict')}）</SelectItem>
+                      <SelectItem value="strict">strict（检测到残片直接报错让客户端重试，推荐）</SelectItem>
+                      <SelectItem value="lenient">lenient（尽量剥离残片并保留正文继续输出）</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -254,10 +281,15 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                 <div className="flex flex-col justify-center gap-3 rounded-xl bg-background/60 p-3">
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="text-xs font-medium">出站身份句守卫</div>
+                      <div className="text-xs font-medium">
+                        出站身份句守卫
+                        {identityGuardEnv && (
+                          <span className="ml-1.5 text-[10px] text-amber-500">(环境变量锁定)</span>
+                        )}
+                      </div>
                       <div className="text-[11px] text-muted-foreground">中和第三方 Agent 品牌提示词，降低 10605 拒绝风险</div>
                     </div>
-                    <Switch checked={identityGuard} onCheckedChange={setIdentityGuard} />
+                    <Switch checked={identityGuard} onCheckedChange={setIdentityGuard} disabled={Boolean(identityGuardEnv)} />
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <div>
@@ -268,10 +300,15 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="text-xs font-medium">本地 Web 工具代理 (web_search / web_fetch)</div>
+                      <div className="text-xs font-medium">
+                        本地 Web 工具代理 (web_search / web_fetch)
+                        {webToolsEnv && (
+                          <span className="ml-1.5 text-[10px] text-amber-500">(环境变量锁定)</span>
+                        )}
+                      </div>
                       <div className="text-[11px] text-muted-foreground">允许网关代跑客户端声明的内置联网搜索工具</div>
                     </div>
-                    <Switch checked={webTools} onCheckedChange={setWebTools} />
+                    <Switch checked={webTools} onCheckedChange={setWebTools} disabled={Boolean(webToolsEnv)} />
                   </div>
                 </div>
               </div>
@@ -313,7 +350,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   <h2 className="text-sm font-medium">全局封禁模型名单</h2>
                   <p className="text-xs text-muted-foreground">每行一个模型 ID 或通配符；命中即本地拒绝，不转发上游也不扣额度</p>
                 </div>
-                <Button size="sm" className="rounded-full" disabled={saving} onClick={() => void saveGatewaySettings()}>
+                <Button size="sm" className="rounded-full" disabled={saving || isInitialLoading} onClick={() => void saveGatewaySettings()}>
                   {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
                   保存封禁列表
                 </Button>

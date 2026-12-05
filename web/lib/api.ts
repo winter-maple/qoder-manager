@@ -122,9 +122,21 @@ export const http = axios.create({
  * 偏偏在这条路径上漏出英文，而且对用户没有任何指导意义。
  */
 export function errText(e: unknown): string {
-  const ax = e as AxiosError<{detail?: string; error?: string}>;
+  const ax = e as AxiosError<{detail?: unknown; error?: unknown}>;
   const d = ax?.response?.data;
-  const raw = (typeof d === 'string' ? d : d?.detail || d?.error) || '';
+  let raw = '';
+  if (typeof d === 'string') {
+    raw = d;
+  } else if (d && typeof d === 'object') {
+    if (typeof d.detail === 'string' && d.detail) {
+      raw = d.detail;
+    } else if (typeof d.error === 'string' && d.error) {
+      raw = d.error;
+    } else if (d.error && typeof d.error === 'object') {
+      const msg = (d.error as {message?: unknown}).message;
+      if (typeof msg === 'string' && msg) raw = msg;
+    }
+  }
   if (raw) return tp(raw);
   if (ax?.response?.status === 403) return t('error.forbidden');
   const fallback = ax?.message || '';
@@ -398,17 +410,19 @@ export const accountApi = {
        upstreamId == null ? undefined : {upstream_id: upstreamId}),
   /** 并发刷新所有账号的实时积分 */
   /** 查询全部账号积分；force=false 时 60 秒内命中服务端缓存 */
-  refreshCredits: (force = true, upstreamId?: number | null, file?: string) =>
-    post<{
+  refreshCredits: (force = true, upstreamId?: number | null, file?: string, realm?: Realm) => {
+    const qs = new URLSearchParams({force: force ? 'true' : 'false'});
+    if (upstreamId != null) qs.set('upstream_id', String(upstreamId));
+    if (file) qs.set('file', file);
+    if (realm) qs.set('realm', realm);
+    return post<{
       total: number;
       succeeded: number;
       credits: Record<string, number | null>;
       meta: Record<string, CreditsMeta>;
       failed: string[];
-    }>('/api/accounts/refresh-credits?force=' + (force ? 'true' : 'false')
-       + (upstreamId == null ? '' : `&upstream_id=${encodeURIComponent(String(upstreamId))}`)
-       // 单账号刷新（issue #432）：给了文件名就只刷这一个号
-       + (file ? `&file=${encodeURIComponent(file)}` : '')),
+    }>(`/api/accounts/refresh-credits?${qs.toString()}`);
+  },
   checkinAll: (upstreamId?: number | null, realm?: Realm) => {
     const qs = new URLSearchParams();
     if (upstreamId != null) qs.set('upstream_id', String(upstreamId));
@@ -465,14 +479,19 @@ export const accountApi = {
     post<ProbeModelsResponse>(`/api/accounts/probe-models${groupQs(upstreamId)}`,
                               {accounts: files, models}),
   /** 一键刷新所有账号的 accessToken（真实续期，末尾只重载一次上游） */
-  refreshAllTokens: (upstreamId?: number | null) =>
-    post<{
+  refreshAllTokens: (upstreamId?: number | null, realm?: Realm) => {
+    const qs = new URLSearchParams();
+    if (upstreamId != null) qs.set('upstream_id', String(upstreamId));
+    if (realm) qs.set('realm', realm);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return post<{
       total: number;
       succeeded: number;
       failed: string[];
       results: {file: string; nickname: string; uid: string; ok: boolean; message: string}[];
       reload_triggered: boolean;
-    }>(`/api/accounts/refresh-tokens${groupQs(upstreamId)}`),
+    }>(`/api/accounts/refresh-tokens${suffix}`);
+  },
   /** 令牌刷新计划（计划任务：每 N 天自动全量刷新一次） */
   refreshPlan: () => get<RefreshPlan>('/api/accounts/refresh-plan'),
   saveRefreshPlan: (enabled: boolean, intervalDays: number, hour: number) =>
@@ -1088,7 +1107,7 @@ export const qoderApi = {
   tasksView: (realm?: Realm) =>
     get<{view: Record<string, unknown>; scheduler: Record<string, unknown>; activity: Record<string, unknown>[]}>(
       '/api/tasks/qoder', {realm}),
-  runAllTasks: () =>
+  runAllTasks: (realm?: Realm) =>
     post<{
       ok: boolean;
       total?: number;
@@ -1112,9 +1131,17 @@ export const qoderApi = {
         next_available_at?: number | null;
         next_available_note?: string | null;
       }[];
-    }>('/api/tasks/run-all', {}),
-  runTravel: () =>
-    post<{ok: boolean; results: Record<string, unknown>[]}>('/api/tasks/travel', {}),
+    }>('/api/tasks/run-all', realm ? {realm} : {}),
+  runTravel: (realm?: Realm) =>
+    post<{
+      ok: boolean;
+      claimed?: number;
+      already?: number;
+      not_available?: number;
+      failed?: number;
+      credit_added?: number;
+      results: Record<string, unknown>[];
+    }>('/api/tasks/travel', realm ? {realm} : {}),
   toggleScheduler: (enabled?: boolean) =>
     post<Record<string, unknown>>('/api/scheduler/toggle', enabled === undefined ? {} : {enabled}),
   triggerScheduler: () =>

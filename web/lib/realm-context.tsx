@@ -4,6 +4,7 @@ import {createContext, useCallback, useContext, useEffect, useMemo, useState} fr
 
 import {t as translate} from './i18n';
 import {useI18n} from './i18n/provider';
+import {withBasePath} from './base-path';
 
 /**
  * 版本（realm）切换。
@@ -48,7 +49,7 @@ export function RealmProvider({children}: {children: React.ReactNode}) {
       /* 隐私模式下 localStorage 可能抛错，忽略即可 */
     }
     let alive = true;
-    fetch('/api/upstream/status', {credentials: 'include'})
+    fetch(withBasePath('/api/upstream/status'), {credentials: 'include'})
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!alive || !d?.realm_totals) return;
