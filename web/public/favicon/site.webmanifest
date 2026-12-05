@@ -1,6 +1,6 @@
 {
   "name": "Qoder Manager",
-  "short_name": "Qoder",
+  "short_name": "Qoder Manager",
   "description": "Qoder 双区账号池管理控制台与 OpenAI / Anthropic 兼容反代网关",
   "icons": [
     {
@@ -14,7 +14,7 @@
       "type": "image/png"
     }
   ],
-  "theme_color": "#18181b",
-  "background_color": "#ffffff",
+  "theme_color": "#0F121C",
+  "background_color": "#090B12",
   "display": "standalone"
 }

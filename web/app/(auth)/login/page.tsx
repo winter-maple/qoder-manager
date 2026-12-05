@@ -93,8 +93,8 @@ export default function LoginPage() {
       >
         <div className="mb-6 flex flex-col items-center gap-3 text-center">
           <img
-            src={withBasePath('/favicon/apple-touch-icon.png?v=qoder')}
-            alt="Qoder"
+            src={withBasePath('/favicon/apple-touch-icon.png?v=qm2')}
+            alt="Qoder Manager"
             className="h-11 w-11 rounded-2xl shadow-sm"
           />
           <div className="space-y-1">

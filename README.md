@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="web/public/favicon/android-chrome-192x192.png" width="84" height="84" alt="Qoder Manager" />
+</p>
+
 <h1 align="center">Qoder Manager</h1>
 
 <p align="center">
@@ -138,6 +142,6 @@ curl http://127.0.0.1:8790/v1/chat/completions \
 
 ## 免责声明
 
-本项目为非官方自托管网关与管理控制台，仅供技术研究以及个人在私有环境中使用自己合法授权的账号。本项目不提供任何账号、密钥或额度。请严格遵守 Qoder 官方服务条款，不得用于商业转售、恶意并发等滥用行为。
+本项目为独立的非官方自托管网关与管理控制台，与 Qoder 官方无任何隶属或合作关系，且使用原创图形图标，不包含任何 Qoder 官方商标或图形 Logo。本项目仅供技术研究以及个人在私有环境中使用自己合法授权的账号，不提供任何账号、密钥或额度。请严格遵守 Qoder 官方服务条款，不得用于商业转售、恶意并发等滥用行为。
 
 [MIT License](LICENSE)

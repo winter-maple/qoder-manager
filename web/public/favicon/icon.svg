@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <!-- Deep obsidian squircle fill -->
+    <linearGradient id="bgGrad" x1="48" y1="24" x2="464" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1B2032"/>
+      <stop offset="50%" stop-color="#10131E"/>
+      <stop offset="100%" stop-color="#080A11"/>
+    </linearGradient>
+
+    <!-- Soft ambient dual-realm glow inside background -->
+    <radialGradient id="topGlow" cx="150" cy="120" r="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.20"/>
+      <stop offset="55%" stop-color="#6366F1" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#080A11" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="botGlow" cx="380" cy="390" r="245" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#080A11" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Crisp subtle glass rim -->
+    <linearGradient id="rimGrad" x1="40" y1="20" x2="472" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="32%" stop-color="#7DD3FC" stop-opacity="0.16"/>
+      <stop offset="68%" stop-color="#A78BFA" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+    </linearGradient>
+
+    <!-- Arc 1 (Upper-Left): Ice-Cyan -> Sky -> Royal Blue -->
+    <linearGradient id="arcCyan" x1="112" y1="126" x2="366" y2="310" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAE6FD"/>
+      <stop offset="32%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+
+    <!-- Arc 2 (Lower-Right): Lavender -> Indigo -> Electric Cyan -->
+    <linearGradient id="arcViolet" x1="390" y1="210" x2="180" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C084FC"/>
+      <stop offset="52%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+
+    <!-- Q Tail: Bright White-Cyan -> Sky -> Violet-Indigo -->
+    <linearGradient id="tailGrad" x1="252" y1="252" x2="382" y2="382" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="38%" stop-color="#7DD3FC"/>
+      <stop offset="78%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+
+    <!-- Full-canvas glow filters (userSpaceOnUse prevents any edge clipping!) -->
+    <filter id="ringGlow" filterUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <feGaussianBlur stdDeviation="10" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="nodeGlow" filterUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <clipPath id="squircleClip">
+      <rect x="20" y="20" width="472" height="472" rx="112"/>
+    </clipPath>
+  </defs>
+
+  <!-- Squircle Base & Ambient Lighting -->
+  <g clip-path="url(#squircleClip)">
+    <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#bgGrad)"/>
+    <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#topGlow)"/>
+    <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#botGlow)"/>
+  </g>
+
+  <!-- Inner Glass Edge -->
+  <rect x="22" y="22" width="468" height="468" rx="110" stroke="url(#rimGrad)" stroke-width="3"/>
+
+  <!-- Outer Dual-Realm Orbital Arcs (exact 30-degree balanced gaps) -->
+  <path d="M 147.95 328.28 A 128.0 128.0 0 1 1 352.12 174.42"
+        stroke="url(#arcCyan)" stroke-width="40" stroke-linecap="round" filter="url(#ringGlow)"/>
+
+  <path d="M 373.69 237.07 A 128.0 128.0 0 0 1 202.22 366.28"
+        stroke="url(#arcViolet)" stroke-width="40" stroke-linecap="round" filter="url(#ringGlow)"/>
+
+  <!-- Dark separation Halo behind the Q tail overpass (creates crisp 3D weave depth) -->
+  <path d="M 272 272 L 368 368"
+        stroke="#0C0F18" stroke-width="58" stroke-linecap="round"/>
+
+  <!-- Crisp Q Gateway Routing Tail (45-degree diagonal) -->
+  <path d="M 256 256 L 374 374"
+        stroke="url(#tailGrad)" stroke-width="40" stroke-linecap="round" filter="url(#ringGlow)"/>
+
+  <!-- Dual-Realm Balanced Terminal Nodes in the two 30-deg gaps -->
+  <circle cx="367.03" cy="204.33" r="12" fill="#DDD6FE" filter="url(#nodeGlow)"/>
+  <circle cx="172.58" cy="350.85" r="12" fill="#BAE6FD" filter="url(#nodeGlow)"/>
+
+  <!-- Central Gateway Hub Core -->
+  <circle cx="246.0" cy="246.0" r="27" fill="#F8FAFC" filter="url(#nodeGlow)"/>
+  <circle cx="246.0" cy="246.0" r="12" fill="#0284C7"/>
+</svg>

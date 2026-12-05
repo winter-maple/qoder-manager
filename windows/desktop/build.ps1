@@ -112,10 +112,10 @@ function Resolve-WebView2Dlls {
     Copy-Item $foundLoader $loaderDst -Force
 }
 
-# 3. Generate multi-resolution PNG-in-ICO from official Qoder 512px PNG icon
+# 3. Generate multi-resolution PNG-in-ICO from Qoder Manager 512px PNG icon
 Add-Type -AssemblyName System.Drawing
 
-function Build-OfficialQoderIco {
+function Build-QoderManagerIco {
     param([string]$OutPath)
 
     $pngCandidates = @(
@@ -129,7 +129,7 @@ function Build-OfficialQoderIco {
             Copy-Item $fallbackIco $OutPath -Force
             return
         }
-        throw "Official Qoder icon PNG not found under web\public\favicon\"
+        throw "Qoder Manager icon PNG not found under web\public\favicon\"
     }
 
     $srcImg = [System.Drawing.Image]::FromFile($srcPng)
@@ -192,8 +192,8 @@ function Build-OfficialQoderIco {
 Write-Host "[1/4] Preparing WebView2 runtime DLLs in desktop-runtime\..."
 Resolve-WebView2Dlls -TargetDir $RuntimeDir
 
-Write-Host "[2/4] Generating crisp multi-size official Qoder icon..."
-Build-OfficialQoderIco -OutPath $IconFile
+Write-Host "[2/4] Generating crisp multi-size Qoder Manager icon..."
+Build-QoderManagerIco -OutPath $IconFile
 
 Write-Host "[3/4] Compiling $OutputPath via csc.exe (x64, PerMonitorV2 DPI)..."
 $coreDll = Join-Path $RuntimeDir "Microsoft.Web.WebView2.Core.dll"
