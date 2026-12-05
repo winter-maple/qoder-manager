@@ -3559,7 +3559,7 @@ def model_entry(mid, meta, realm=None):
             if isinstance(eff_map.get(e), dict) and eff_map[e].get("is_default"):
                 item["reasoning_default_effort"] = e
                 break
-    if "disabled" in thinking_cfg:
+    if thinking_can_disable(meta):
         item["reasoning_can_disable"] = True
     # ---- 兼容旧 catalog 形态 ----
     effort_fixed = (meta.get("reasoning") or {}).get("effort")
@@ -3953,20 +3953,50 @@ def default_effort(meta):
     return sup[len(sup) // 2] if sup else ""
 
 
+def thinking_can_disable(meta):
+    """模型是否支持关闭思考（对齐官方 qodercli 1.1.106 oEd 判定）。
+
+    规则：
+      - meta.supports_disabled 为 True；或
+      - thinking_config.disabled 存在、非 None，且非假值（False / 0 / "0" / "false"）。
+    官方 1.1.104 漏判了 disabled 缺失/null，误以为所有带 thinking_config 的模型都
+    支持关闭思考，导致在强制思考模型上发 reasoning_effort="none" 报错；1.1.106 修复。
+    """
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("supports_disabled") is True:
+        return True
+    tc = meta.get("thinking_config")
+    if not isinstance(tc, dict) or "disabled" not in tc:
+        return False
+    val = tc.get("disabled")
+    if val is None or val is False:
+        return False
+    if isinstance(val, int) and not isinstance(val, bool) and val == 0:
+        return False
+    if isinstance(val, str) and val.strip().lower() in ("0", "false"):
+        return False
+    return True
+
+
 def normalize_reasoning_effort(effort, meta):
     """把请求里的思考档位归一化到该模型**官方支持**的档位集合。
 
-    为什么必须做：上游对不支持的档位**不报错、直接忽略**（回落到模型默认档）。
+    为什么必须做：上游对不支持的档位**不报错、直接忽略**（回落到模型默认档），
+    而在不支持关闭思考的模型（thinking_config 无 disabled）上下发 "none" 会触发
+    上游请求报错（对齐官方 qodercli 1.1.106 修复）。
     实测：dfmodel 官方只支持 low/high/max（默认 max），传 medium/xhigh 时输出
     与默认档一致——客户端以为"思考档位没生效"；cn 的 qmodel 只有开/关，传任何
     档位都被忽略（只有 none 能关掉思考）。
 
     规则：
-      - 关闭类取值（none/off/disabled/...）统一映射为 "none"（官方通用关闭值）；
+      - 关闭类取值（none/off/disabled/...）：模型有 thinking_config 时仅在
+        thinking_can_disable(meta) 为真时下发 "none"，否则丢弃（不下发无效关闭值）；
+        无 thinking_config 的路由器/未知模型原样映射为 "none"；
       - 模型有档位表：命中则原样透传；未命中取"最近的合法档位"（同距时偏向
         模型默认档），并给出说明性 note；
-      - 模型有 thinking_config 但无档位表（仅开/关）：除 none 外不下发该参数
-        （避免给上游发它不认识的档位）；
+      - 模型有 thinking_config 但无档位表（仅开/关）：除支持关闭时的 none 外
+        不下发该参数（避免给上游发它不认识的档位）；
       - 模型没有 thinking_config（如路由器 `auto`）：**原样透传**，不做猜测。
 
     返回 (value|None, note)：value=None 表示不下发 reasoning_effort。
@@ -3974,9 +4004,11 @@ def normalize_reasoning_effort(effort, meta):
     e = str(effort or "").strip().lower()
     if not e:
         return None, ""
-    if e in _EFFORT_OFF:
-        return "none", ""
     tc = (meta or {}).get("thinking_config")
+    if e in _EFFORT_OFF:
+        if isinstance(tc, dict) and not thinking_can_disable(meta):
+            return None, "dropped (model does not support disabling thinking)"
+        return "none", ""
     if not isinstance(tc, dict):
         # 目录里没有该模型的思考配置（路由器/未知模型）：不猜测，原样透传
         return e, ""

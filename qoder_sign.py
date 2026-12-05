@@ -593,18 +593,32 @@ def detect_local_cli_version(search_roots=None):
 
     检查路径：
       1) ~/.qoder/bin/qodercli/version.txt 与 ~/.qoder-cn/bin/qodercli(cn)/version.txt
-      2) npm 全局安装目录的 @qoder-ai/qodercli/package.json（及国内版）
-      3) PATH 上 qodercli / qoderclicn 所在目录旁的 version.txt / package.json
+      2) npm 全局安装目录（含 NPM_CONFIG_PREFIX）的 @qoder-ai/qodercli/package.json（及国内版）
+      3) PATH 上 qodercli / qoderclicn 所在目录旁的 version.txt / package.json 与
+         同级/上级 node_modules/@qoder-ai/qodercli/package.json（支持自定义 npm prefix）
 
     仅返回格式合法且不低于 DEFAULT_COSY_VERSION 的最高版本号；未找到返回 None。
     """
     import shutil
+    _npm_pkgs = (("@qoder-ai", "qodercli"), ("@qodercn-ai", "qoderclicn"))
     candidates = []
+
+    def _add_npm_prefix(prefix_dir):
+        if not prefix_dir:
+            return
+        for nm in (
+            os.path.join(prefix_dir, "node_modules"),
+            os.path.join(prefix_dir, "lib", "node_modules"),
+        ):
+            for scope, name in _npm_pkgs:
+                candidates.append(("pkg", os.path.join(nm, scope, name, "package.json")))
+
     if search_roots is not None:
         roots = [str(r) for r in search_roots if r]
         for r in roots:
             candidates.append(("txt", os.path.join(r, "version.txt")))
             candidates.append(("pkg", os.path.join(r, "package.json")))
+            _add_npm_prefix(r)
     else:
         home = os.path.expanduser("~")
         for sub in (
@@ -625,15 +639,26 @@ def detect_local_cli_version(search_roots=None):
             "/usr/lib/node_modules",
         ])
         for nd in npm_dirs:
-            for pkg in (("@qoder-ai", "qodercli"), ("@qodercn-ai", "qoderclicn")):
-                candidates.append(("pkg", os.path.join(nd, pkg[0], pkg[1], "package.json")))
+            for scope, name in _npm_pkgs:
+                candidates.append(("pkg", os.path.join(nd, scope, name, "package.json")))
+        for env_key in ("NPM_CONFIG_PREFIX", "npm_config_prefix"):
+            pref = (os.environ.get(env_key) or "").strip()
+            if pref:
+                _add_npm_prefix(pref)
         for bin_name in ("qodercli", "qoderclicn"):
             found = shutil.which(bin_name)
             if found:
-                bdir = os.path.dirname(os.path.realpath(found))
-                candidates.append(("txt", os.path.join(bdir, "version.txt")))
-                candidates.append(("pkg", os.path.join(bdir, "package.json")))
-                candidates.append(("pkg", os.path.join(os.path.dirname(bdir), "package.json")))
+                bin_dirs = []
+                for p in (os.path.dirname(os.path.abspath(found)),
+                          os.path.dirname(os.path.realpath(found))):
+                    if p and p not in bin_dirs:
+                        bin_dirs.append(p)
+                for bdir in bin_dirs:
+                    candidates.append(("txt", os.path.join(bdir, "version.txt")))
+                    candidates.append(("pkg", os.path.join(bdir, "package.json")))
+                    candidates.append(("pkg", os.path.join(os.path.dirname(bdir), "package.json")))
+                    _add_npm_prefix(bdir)
+                    _add_npm_prefix(os.path.dirname(bdir))
 
     floor = _parse_semver(DEFAULT_COSY_VERSION) or (0, 0, 0)
     best_tuple = None
@@ -651,7 +676,12 @@ def detect_local_cli_version(search_roots=None):
                 ver_text = raw.splitlines()[0].strip() if raw.strip() else ""
             else:
                 obj = json.loads(raw)
-                ver_text = str((obj or {}).get("version") or "").strip() if isinstance(obj, dict) else ""
+                if not isinstance(obj, dict):
+                    continue
+                pkg_name = str(obj.get("name") or "").strip().lower()
+                if pkg_name and "qoder" not in pkg_name:
+                    continue
+                ver_text = str(obj.get("version") or "").strip()
         except Exception:
             continue
         tup = _parse_semver(ver_text)

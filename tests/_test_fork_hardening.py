@@ -704,6 +704,88 @@ try:
     check("单流即使收到多个 finish_reason 也仅记一次 note_success（不双计数）",
           len(_succ_calls) == 1, _succ_calls)
 
+    # ------------------------------------------------------------------
+    # 13. qodercli 1.1.106 对齐：自定义 npm 全局前缀探测 + 禁用思考严格守卫
+    # ------------------------------------------------------------------
+    print("[13] qodercli 1.1.106 自定义 npm 前缀探测与禁用思考守卫")
+    _npm_win = os.path.join(TMP, "node_global_win")
+    _npm_win_pkg = os.path.join(_npm_win, "node_modules", "@qoder-ai", "qodercli")
+    os.makedirs(_npm_win_pkg)
+    io.open(os.path.join(_npm_win_pkg, "package.json"), "w", encoding="utf-8").write(
+        json.dumps({"name": "@qoder-ai/qodercli", "version": "1.1.106"}))
+    # 同级无关 package.json 不得污染版本探测
+    io.open(os.path.join(_npm_win, "package.json"), "w", encoding="utf-8").write(
+        json.dumps({"name": "unrelated-workspace", "version": "9.9.9"}))
+    _shim_win = os.path.join(_npm_win, "qodercli.CMD")
+    io.open(_shim_win, "w", encoding="utf-8").write("@echo off\n")
+
+    _npm_posix = os.path.join(TMP, "node_global_posix")
+    _npm_posix_pkg = os.path.join(_npm_posix, "lib", "node_modules", "@qoder-ai", "qodercli")
+    os.makedirs(_npm_posix_pkg)
+    io.open(os.path.join(_npm_posix_pkg, "package.json"), "w", encoding="utf-8").write(
+        json.dumps({"name": "@qoder-ai/qodercli", "version": "1.1.107"}))
+
+    check("search_roots 识别 Windows 自定义 npm 全局前缀下的 @qoder-ai/qodercli 且忽略无关 package.json",
+          S.detect_local_cli_version([_npm_win]) == "1.1.106",
+          S.detect_local_cli_version([_npm_win]))
+    check("search_roots 识别 POSIX lib/node_modules/@qoder-ai/qodercli",
+          S.detect_local_cli_version([_npm_posix]) == "1.1.107",
+          S.detect_local_cli_version([_npm_posix]))
+    with _mock.patch.dict(os.environ, {"APPDATA": os.path.join(TMP, "empty_appdata"),
+                                       "NPM_CONFIG_PREFIX": "", "npm_config_prefix": ""}):
+        with _mock.patch("os.path.expanduser", return_value=os.path.join(TMP, "empty_home")):
+            with _mock.patch("shutil.which", side_effect=lambda n: _shim_win if n == "qodercli" else None):
+                _det_which = S.detect_local_cli_version()
+    check("shutil.which 命中自定义 npm shim 时自动向下查找 node_modules/@qoder-ai/qodercli",
+          _det_which == "1.1.106", _det_which)
+
+    # 禁用思考严格守卫（对齐 qodercli 1.1.106 oEd）
+    _meta_no_dis = {"thinking_config": {"enabled": {"efforts": {
+        "low": {}, "high": {"is_default": True}, "max": {}}}}}
+    _meta_dis_false = {"thinking_config": {"disabled": False, "enabled": {"efforts": {"high": {}}}}}
+    _meta_dis_null = {"thinking_config": {"disabled": None, "enabled": {"efforts": {"high": {}}}}}
+    _meta_dis_zero = {"thinking_config": {"disabled": "0", "enabled": {"efforts": {"high": {}}}}}
+    _meta_dis_obj = {"thinking_config": {"disabled": {}, "enabled": {"efforts": {"high": {}}}}}
+    _meta_sup_flag = {"supports_disabled": True, "thinking_config": {"enabled": {"efforts": {"high": {}}}}}
+    _meta_no_tc = {"key": "auto", "thinking_config": None}
+
+    check("thinking_can_disable 严格匹配 qodercli 1.1.106 规则",
+          P.thinking_can_disable(_meta_no_dis) is False
+          and P.thinking_can_disable(_meta_dis_false) is False
+          and P.thinking_can_disable(_meta_dis_null) is False
+          and P.thinking_can_disable(_meta_dis_zero) is False
+          and P.thinking_can_disable(_meta_dis_obj) is True
+          and P.thinking_can_disable(_meta_sup_flag) is True)
+    _nd_v, _nd_note = P.normalize_reasoning_effort("none", _meta_no_dis)
+    check("不支持关闭思考的模型收到 none 时丢弃参数并记录说明",
+          _nd_v is None and "disabling" in _nd_note, (_nd_v, _nd_note))
+    check("disabled=False/None/'0' 均阻止下发 none",
+          P.normalize_reasoning_effort("none", _meta_dis_false)[0] is None
+          and P.normalize_reasoning_effort("none", _meta_dis_null)[0] is None
+          and P.normalize_reasoning_effort("none", _meta_dis_zero)[0] is None)
+    check("支持 disabled={} 或 supports_disabled=True 或无 thinking_config 仍下发 none",
+          P.normalize_reasoning_effort("none", _meta_dis_obj) == ("none", "")
+          and P.normalize_reasoning_effort("none", _meta_sup_flag) == ("none", "")
+          and P.normalize_reasoning_effort("none", _meta_no_tc) == ("none", ""))
+    _me_no_dis = P.model_entry("smodel", _meta_no_dis, realm="intl")
+    _me_dis_false = P.model_entry("fake_m", _meta_dis_false, realm="intl")
+    _me_dis_ok = P.model_entry("dfmodel", _meta_dis_obj, realm="intl")
+    check("model_entry reasoning_can_disable 与 thinking_can_disable 一致",
+          "reasoning_can_disable" not in _me_no_dis
+          and "reasoning_can_disable" not in _me_dis_false
+          and _me_dis_ok.get("reasoning_can_disable") is True,
+          (_me_no_dis, _me_dis_false, _me_dis_ok))
+    _body_smodel_off = P.build_qoder_body(
+        {"model": "smodel", "messages": [{"role": "user", "content": "hi"}],
+         "reasoning_effort": "none"}, _acc_p, "smodel", realm="intl")
+    _body_dfmodel_off = P.build_qoder_body(
+        {"model": "dfmodel", "messages": [{"role": "user", "content": "hi"}],
+         "reasoning_effort": "none"}, _acc_p, "dfmodel", realm="intl")
+    check("build_qoder_body 在强制思考模型 smodel 上丢弃 none，在支持关闭的 dfmodel 上保留 none",
+          "reasoning_effort" not in (_body_smodel_off.get("parameters") or {})
+          and (_body_dfmodel_off.get("parameters") or {}).get("reasoning_effort") == "none",
+          (_body_smodel_off.get("parameters"), _body_dfmodel_off.get("parameters")))
+
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
