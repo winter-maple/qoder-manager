@@ -372,11 +372,18 @@ export const accountApi = {
       `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled}),
   checkin: (file: string, upstreamId?: number | null) =>
     post<{
+      ok?: boolean;
       code: number;
+      state?: string;
       message: string;
-      /** 今天已经签过：后端没打上游请求，直接就地返回。提示语要与「刚签上」分开 */
+      /** 当前周期（每日 10:00 UTC+8 刷新）已经签过：提示语与「刚签上」分开 */
       already?: boolean;
+      earned_credit?: number;
+      claimed?: string[];
       credits?: number | null;
+      expiries?: CreditExpiry[];
+      next_available_at?: number | null;
+      next_available_note?: string | null;
     }>(`/api/accounts/${encodeURIComponent(file)}/checkin${groupQs(upstreamId)}`),
   /** 单个账号的实时积分（直接向腾讯查询） */
   credits: (file: string, upstreamId?: number | null) =>
@@ -402,26 +409,40 @@ export const accountApi = {
        + (upstreamId == null ? '' : `&upstream_id=${encodeURIComponent(String(upstreamId))}`)
        // 单账号刷新（issue #432）：给了文件名就只刷这一个号
        + (file ? `&file=${encodeURIComponent(file)}` : '')),
-  checkinAll: (upstreamId?: number | null) =>
-    post<{
+  checkinAll: (upstreamId?: number | null, realm?: Realm) => {
+    const qs = new URLSearchParams();
+    if (upstreamId != null) qs.set('upstream_id', String(upstreamId));
+    if (realm) qs.set('realm', realm);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return post<{
       /**
-       * 只统计**本次真正发起签到**的账号：国际版（不适用）与今天已签到的都不进
-       * 分母，分别见 skipped / already。原先 total 里混着「今天已签过」的账号，
-       * 界面会把「无需重复」说成「刚签成功」。
+       * 只统计**本次真正发起且非已领**的账号：本轮已签到的不进 succeeded 分母，
+       * 分别见 skipped / already / no_credit / failed。
        */
       total: number;
       succeeded: number;
-      /** 今天已签到、本次被跳过的账号数（没打上游请求） */
+      /** 当前周期（每日 10:00 UTC+8 刷新）已签到的账号数 */
       already: number;
-      /** 不适用的账号数（国际版没有签到体系）。它既不算成功也不算失败 */
+      /** 上游未报错但本次未新增积分（无可领活动等）的账号数 */
+      no_credit?: number;
+      /** 签到失败的账号数 */
+      failed?: number;
+      /** 不适用的账号数（停用或缺少凭证） */
       skipped: number;
       /** 已设置「不参与定时任务」而跳过的账号数（issue #437，单列） */
       skip_tasks: number;
+      credit_added?: number;
+      next_available_at?: number | null;
+      next_available_note?: string | null;
       results: {
+        uid?: string;
         nickname: string; ok: boolean; message: string;
+        state?: string; earned_credit?: number; claimed?: string[];
         code?: number; skipped?: boolean; already?: boolean;
+        next_available_at?: number | null; next_available_note?: string | null;
       }[];
-    }>('/api/accounts/checkin-all' + groupQs(upstreamId)),
+    }>('/api/accounts/checkin-all' + suffix);
+  },
   /** 签到记录（分页）。days 用于时间范围筛选 */
   checkinLogs: (limit = 20, offset = 0, uid?: string, days?: number, realm?: Realm) =>
     get<CheckinLogPage>('/api/checkin-logs', {limit, offset, uid, days, realm}),
@@ -1068,7 +1089,30 @@ export const qoderApi = {
     get<{view: Record<string, unknown>; scheduler: Record<string, unknown>; activity: Record<string, unknown>[]}>(
       '/api/tasks/qoder', {realm}),
   runAllTasks: () =>
-    post<{ok: boolean; credit_added: number; results: Record<string, unknown>[]}>('/api/tasks/run-all', {}),
+    post<{
+      ok: boolean;
+      total?: number;
+      succeeded?: number;
+      already?: number;
+      no_credit?: number;
+      failed?: number;
+      skipped?: number;
+      skip_tasks?: number;
+      credit_added: number;
+      next_available_at?: number | null;
+      next_available_note?: string | null;
+      results: {
+        uid?: string;
+        nickname?: string;
+        ok?: boolean;
+        state?: string;
+        already?: boolean;
+        earned_credit?: number;
+        message?: string;
+        next_available_at?: number | null;
+        next_available_note?: string | null;
+      }[];
+    }>('/api/tasks/run-all', {}),
   runTravel: () =>
     post<{ok: boolean; results: Record<string, unknown>[]}>('/api/tasks/travel', {}),
   toggleScheduler: (enabled?: boolean) =>

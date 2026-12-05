@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 
+import qoder_accounts
 import qoder_tasks
 from qoder_tasks import set_logger, run_batch_checkin, run_keepalive
 
@@ -65,8 +66,9 @@ class Scheduler(object):
         self.last_run_time = st.get("last_run_time") or None
         self.next_run_time = None
         self.logs = [str(x) for x in (st.get("logs") or [])][-60:]
-        # 「启动补签」当日标记：进程重启 N 次，同一天最多补签 1 次
+        # 「启动补签」当前签到周期标记：进程重启 N 次，同一 10:00（UTC+8）签到周期最多补签 1 次
         self.startup_claim_date = str(st.get("startup_claim_date") or "")
+        self.startup_claim_cycle = str(st.get("startup_claim_cycle") or "")
         self.last_cycle_date = str(st.get("last_cycle_date") or "")
         self._calc_next_fire()
         # 把任务层失败（死端点、上游结构变化）也打进看板日志。
@@ -302,6 +304,7 @@ class Scheduler(object):
                     "last_run_time": self.last_run_time,
                     "next_run_time": self.next_run_time,
                     "startup_claim_date": self.startup_claim_date,
+                    "startup_claim_cycle": self.startup_claim_cycle,
                     "last_cycle_date": self.last_cycle_date,
                     "logs": self.logs[-60:],
                     # issue #130：fired 只在内存里，重启会把 3 小时内的排程点
@@ -408,19 +411,25 @@ class Scheduler(object):
             self._run_lock.release()
 
     def _allow_complement_checkin(self, cycle_kind):
-        """启动巡检的补签闸门：**同一天最多补签一次**（其余巡回来由不受限）。
+        """启动巡检的补签闸门：**同一签到周期（10:00 UTC+8 换轮）最多补签一次**（其余巡回来由不受限）。
 
         为什么需要：启动巡检会对 can_checkin() 为真的账号发真实领取请求，
-        进程反复重启就会反复领取。这里做 mark-before-act——先把当日标记落盘，
+        进程反复重启就会反复领取。这里做 mark-before-act——先把当前周期标记落盘，
         再去做领取；即使随后进程崩溃/被杀，重启后也不再重放。
+        跨 10:00（UTC+8）换轮后允许重新补签，避免 09:xx 启动巡检封死 10:00 后的新周期。
         can_checkin() 依赖的 per-account lastCheckin（落盘在账号 JSON）是第二道闸。
         """
         if cycle_kind != CYCLE_STARTUP:
             return True
+        cycle_key = qoder_accounts.checkin_cycle_bounds()[2]
         today = time.strftime("%Y-%m-%d")
-        if self.startup_claim_date == today:
+        if self.startup_claim_cycle:
+            if self.startup_claim_cycle == cycle_key:
+                return False
+        elif self.startup_claim_date and self.startup_claim_date == cycle_key:
             return False
         self.startup_claim_date = today
+        self.startup_claim_cycle = cycle_key
         self._save_state()
         return True
 

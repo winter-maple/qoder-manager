@@ -1585,6 +1585,85 @@ def next_checkin_window(now=None):
     return int(boundary.timestamp()), boundary.strftime("%m-%d %H:%M") + "（UTC+8）"
 
 
+DAILY_CAMPAIGN_MAX_SPAN_SECS = 36 * 3600
+
+
+def checkin_cycle_bounds(now=None):
+    """当前「每日 10:00（UTC+8）」签到周期 → (start_epoch:int, end_epoch:int, cycle_date:str)。
+
+    官方「每天领 100 Credits」每轮为 [当日 10:00, 次日 10:00)（UTC+8）：
+      · 00:00–09:59（UTC+8）属于昨日 10:00 开启的周期，cycle_date 为昨日日期；
+      · 10:00–23:59（UTC+8）属于今日 10:00 开启的新周期，cycle_date 为今日日期。
+    """
+    ts = time.time() if now is None else float(now)
+    now8 = datetime.datetime.fromtimestamp(ts, _UTC8)
+    start = now8.replace(hour=CHECKIN_WINDOW_HOUR_UTC8, minute=0,
+                         second=0, microsecond=0)
+    if now8 < start:
+        start -= datetime.timedelta(days=1)
+    end = start + datetime.timedelta(days=1)
+    return int(start.timestamp()), int(end.timestamp()), start.strftime("%Y-%m-%d")
+
+
+def parse_checkin_epoch(value):
+    """把 lastCheckin（"YYYY-MM-DD HH:MM:SS" / ISO / epoch）解析为 epoch 秒。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v / 1000.0 if v > 1e12 else (v if v > 0 else None)
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        v = float(s)
+        return v / 1000.0 if v > 1e12 else (v if v > 0 else None)
+    except ValueError:
+        pass
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return time.mktime(dt.timetuple())
+        return dt.timestamp()
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(s[:19], fmt))
+        except Exception:
+            continue
+    return None
+
+
+def in_current_checkin_cycle(ts_or_str, now=None):
+    """判断给定时间是否落在当前 10:00（UTC+8）签到周期内。"""
+    if ts_or_str is None or ts_or_str == "":
+        return False
+    if isinstance(ts_or_str, str):
+        s = ts_or_str.strip()
+        if len(s) == 10 and s[4:5] == "-" and s[7:8] == "-":
+            return s == checkin_cycle_bounds(now=now)[2]
+    ep = parse_checkin_epoch(ts_or_str)
+    if ep is None:
+        return False
+    start, end, _ = checkin_cycle_bounds(now=now)
+    return start <= ep < end
+
+
+def is_daily_campaign(c):
+    """判断活动是否为每日周期活动（跨度 > 36 小时的多日一次性活动如限时会员福利不算每日签到）。"""
+    if not isinstance(c, dict):
+        return True
+    try:
+        start = float(c.get("start_at") or 0)
+        end = float(c.get("end_at") or 0)
+    except (TypeError, ValueError):
+        return True
+    if start > 0 and end > start and (end - start) > DAILY_CAMPAIGN_MAX_SPAN_SECS:
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # 账号级预算护栏（task-61）：常量 + 当日用量折叠
 # ---------------------------------------------------------------------------
@@ -3567,13 +3646,14 @@ class Account(object):
                 # 过滤会把「已领」事实丢掉，兜底成「当前账号暂无可领取的官方
                 # 活动」（报告者看到的那句日志）。归类判据与 tasks 侧同源：
                 # 有奖励（amount>0）或 action_type 仍是可领类 -> 已领取；
-                # 真·详情类（无奖励）才算 views。
-                if amount > 0 or action_type in ("", "CLAIM_BENEFIT"):
+                # 真·详情类（无奖励）以及跨多日一次性活动（如 5 天限时会员福利）
+                # 不计入每日签到「今日已领取」，避免每日活动暂缺时误盖签到章。
+                if (amount > 0 or action_type in ("", "CLAIM_BENEFIT")) and is_daily_campaign(c):
                     already.append(c)
-                    # #25-e：已领 = 今日签到已完成——循环后统一盖章（见下），
+                    # #25-e：已领 = 当前签到周期已完成——循环后统一盖章（见下），
                     # 不在循环内 save（多活动时不重复写盘）。
                 else:
-                    views.append(c)      # 详情类活动：没有奖励可领，不算"已领取"
+                    views.append(c)      # 详情类或非每日一次性活动：不算每日"已领取"
                 if self.campaign_codes.get(cid):
                     codes.append({"campaign": label, "code": self.campaign_codes[cid]})
                 continue
@@ -3605,9 +3685,13 @@ class Account(object):
                 amount = res.get("amount")
                 if amount is None or res.get("amount_reported") is False:
                     amount = (c.get("benefit") or {}).get("amount") or 0
-                self._stamp_checkin()
+                if is_daily_campaign(c):
+                    self._stamp_checkin()
                 if res.get("replayed"):
-                    already.append(c)
+                    if is_daily_campaign(c):
+                        already.append(c)
+                    else:
+                        views.append(c)
                 else:
                     claimed.append(c)
                     earned += int(amount or 0)
@@ -3692,8 +3776,13 @@ class Account(object):
 
 
     def _checkin_stamped_today(self):
-        """#25-e：本地今天是否已盖章（防重复写盘的短路判据）。"""
-        return str(self.last_checkin or "").startswith(time.strftime("%Y-%m-%d"))
+        """#25-e：本地当前签到周期（每日 10:00 UTC+8 刷新）是否已盖章。
+
+        注意：Qoder 每日 100 Credits 按每日 10:00（UTC+8）换轮，不能按自然日 00:00
+        判定——否则 05:45/09:00（10:00 换轮前）命中上一轮已领取并盖章后，会把
+        10:00 之后真正开启的新一轮锁成「今日已签」。
+        """
+        return in_current_checkin_cycle(self.last_checkin)
 
     def _note_quota_anomaly(self, raw, reason):
         """#25-d：记录一次「不可信的 quota 响应」并**保留旧快照**。

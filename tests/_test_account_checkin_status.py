@@ -14,14 +14,20 @@ declare_suite(__file__, ["qoder_accounts.py", "dashboard.html"])
 print("[acct] 今日签到状态")
 _acc = A.Account({"uid": "u-ck-1", "realm": "cn", "accessToken": "t"})
 check("初始为未签到", _acc._checkin_stamped_today() is False)
-_acc.last_checkin = time.strftime("%Y-%m-%d") + " 09:00:00"
-check("今天签到过 -> True", _acc._checkin_stamped_today() is True)
+_acc.last_checkin = time.strftime("%Y-%m-%d %H:%M:%S")
+check("本周期签到过 -> True", _acc._checkin_stamped_today() is True)
 _pub = _acc.public()
 check("public() 暴露 checkedInToday", _pub.get("checkedInToday") is True, _pub.get("checkedInToday"))
 check("public() 暴露 lastCheckinDate", _pub.get("lastCheckinDate") == time.strftime("%Y-%m-%d"),
       _pub.get("lastCheckinDate"))
 check("public() 暴露 lastCreditsDelta 字段（可为 None）",
       "lastCreditsDelta" in _pub and "lastCreditsDeltaAt" in _pub)
+import datetime as _dt
+_u8 = _dt.timezone(_dt.timedelta(hours=8))
+_t_before = _dt.datetime(2026, 12, 5, 9, 0, 0, tzinfo=_u8).timestamp()
+_t_after = _dt.datetime(2026, 12, 5, 10, 5, 0, tzinfo=_u8).timestamp()
+check("跨 10:00（UTC+8）换轮：09:00 的戳在 10:05 不算本轮已签",
+      A.in_current_checkin_cycle(_t_before, now=_t_after) is False)
 
 print("[acct] 积分变化（+ / -）")
 _q1 = {"userQuota": {"total": 1000, "used": 900, "remaining": 100},

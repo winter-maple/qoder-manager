@@ -344,7 +344,8 @@ def _campaign_task_row(account, camp, summary):
     daily_items = [c for c in items if _is_daily_reward(c)]
     claimable = [c for c in daily_items
                  if c["claim_status"] == "CLAIMABLE" and _is_claimable_now(c)]
-    claimed = [c for c in daily_items if c["claim_status"] == "CLAIMED"]
+    claimed = [c for c in daily_items
+               if c["claim_status"] == "CLAIMED" and qoder_accounts.is_daily_campaign(c)]
     # 成就门控活动（如 CN 新人「奶茶免单卡」需先完成 sites_first_use）：
     # 服务端状态 ACHIEVEMENT_NOT_COMPLETED —— 显示成就要求，不能直接领取
     gated = [c for c in daily_items

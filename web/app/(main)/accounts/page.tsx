@@ -34,6 +34,7 @@ import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
 import {accountApi, upstreamApi, upstreamsApi, errText} from '@/lib/api';
+import {classifyCheckinAllResult, classifySingleCheckinResult} from '@/lib/checkin-feedback';
 import type {
   Account,
   CreditExpiry,
@@ -424,51 +425,20 @@ export default function AccountsPage() {
     }
   }, [reloadAll, groupId]);
 
-  /** 批量签到：逐账号记录结果 */
+  /** 批量签到：按实际到账/已领/无新增/失败分档提示，绝不把 +0 写成成功 */
   const checkinAll = useCallback(async () => {
     setCheckinAllBusy(true);
     try {
-      const r = await accountApi.checkinAll(groupId);
-      const failed = r.total - r.succeeded;
-      // 两类账号都不计入分母，各自补一句说明，否则用户会以为漏签了：
-      //   skipped — 国际版没有签到体系，点多少次都是「已跳过」
-      //   already — 今天已经签过，本次没再打上游（这正是「不重复签到」的效果）
-      const notes = [
-        r.skipped > 0 ? t('accounts.checkinSkippedNote', {skipped: r.skipped}) : '',
-        r.skip_tasks > 0 ? t('accounts.checkinSkipTasksNote', {n: r.skip_tasks}) : '',
-        r.already > 0 ? t('accounts.checkinAlreadyNote', {n: r.already}) : '',
-      ].filter(Boolean).join(' ');
-      const note = notes ? ' ' + notes : '';
-      if (r.total === 0) {
-        // 「今天都已签到」和「没有可签到的账号」是两回事：前者是正常且理想的状态
-        // （说明当天不用再操作），后者说明池子里没有国内版账号。混成一句「没有
-        // 可签到的账号」会让前者看起来像出了问题。
-        if (r.already > 0) {
-          notify.ok(
-            t('accounts.checkinNothingPending'),
-            t('accounts.checkinNothingPendingDetail', {n: r.already}) + note,
-          );
-        } else {
-          notify.info(t('accounts.noCheckinTargets'), notes.trim() || undefined);
-        }
-      } else if (failed === 0) {
-        notify.ok(
-          t('accounts.checkinAllDone'),
-          t('accounts.checkinAllDoneDetail', {ok: r.succeeded, total: r.total}) + note,
-        );
-      } else {
-        notify.warn(
-          t('accounts.checkinPartial', {failed}),
-          t('accounts.checkinPartialDetail', {ok: r.succeeded, total: r.total}) + note,
-        );
-      }
+      const r = await accountApi.checkinAll(groupId, realm);
+      const fb = classifyCheckinAllResult(r);
+      notify[fb.level](fb.title, fb.description);
       await reloadAll();
     } catch (e) {
       notify.err(errText(e));
     } finally {
       setCheckinAllBusy(false);
     }
-  }, [reloadAll, groupId]);
+  }, [reloadAll, groupId, realm]);
 
   /**
    * 将本地 auths 文件与上游账号池状态按 uid 合并。
@@ -772,7 +742,33 @@ export default function AccountsPage() {
       ? t('accounts.disabledQueueHintAdminOff')
       : t('accounts.disabledQueueHint');
 
-  /** 执行单账号操作（签到 / 测活 / 刷新 / 删除），成功后同步底栏计数 */
+  /** 单账号签到：按实际到账/已领/无新增/失败分档提示，并同步实时积分 */
+  async function runCheckinOne(file: string) {
+    setBusyFile(file);
+    try {
+      const res = await accountApi.checkin(file, groupId);
+      const uid = accounts?.find((a) => a.file === file)?.uid;
+      if (typeof res.credits === 'number' && uid) {
+        setLiveCredits((prev) => ({...prev, [uid]: res.credits as number}));
+      }
+      if (uid && res.expiries) {
+        setCreditsMeta((prev) => ({
+          ...prev,
+          [uid]: {...prev[uid], cached: false, cache_age: null, expiries: res.expiries},
+        }));
+      }
+      const fb = classifySingleCheckinResult(res);
+      notify[fb.level](fb.title, fb.description);
+      await reloadAll();
+      window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
+    } catch (e) {
+      notify.err(errText(e));
+    } finally {
+      setBusyFile(null);
+    }
+  }
+
+  /** 执行单账号操作（测活 / 刷新 / 删除），成功后同步底栏计数 */
   async function run(
     file: string,
     fn: () => Promise<unknown>,
@@ -1378,8 +1374,7 @@ export default function AccountsPage() {
                 : t('accounts.checkin')
             }
             disabled={busy || checkinDone}
-            onClick={() => run(a.file, () => accountApi.checkin(a.file, groupId),
-                               t('accounts.opDone'))}
+            onClick={() => void runCheckinOne(a.file)}
           >
             {checkinDone ? <Check className="h-3.5 w-3.5" /> : <Gift className="h-3.5 w-3.5" />}
           </Button>

@@ -15,6 +15,7 @@ import {useAsyncAll} from '@/lib/use-async-data';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useRealm} from '@/lib/realm-context';
 import {accountApi, qoderApi, errText} from '@/lib/api';
+import {classifyCheckinAllResult} from '@/lib/checkin-feedback';
 import {fmtDateTimeMarked, fmtNumber} from '@/lib/format';
 import {notify} from '@/lib/toast';
 import {PageHeader} from '@/components/common/layout/PageHeader';
@@ -73,7 +74,8 @@ export default function TasksPage() {
     try {
       if (kind === 'checkin') {
         const res = await qoderApi.runAllTasks();
-        notify.ok('批量签到与活动领取完成', `新增积分 +${res.credit_added ?? 0}`);
+        const fb = classifyCheckinAllResult(res);
+        notify[fb.level](fb.title, fb.description);
       } else if (kind === 'travel') {
         const res = await qoderApi.runTravel();
         const ok = (res.results || []).filter((r) => r.ok).length;
@@ -243,12 +245,18 @@ export default function TasksPage() {
                         </Badge>
                       </TableCell>
                       <TableCell className="text-xs">
-                        {row.ok ? (
-                          <span className="text-emerald-600 dark:text-emerald-400">
-                            {row.amount ? `+${row.amount}` : '成功'}
-                          </span>
-                        ) : (
+                        {!row.ok ? (
                           <span className="text-red-500">失败</span>
+                        ) : (Number(row.amount || 0) > 0) ? (
+                          <span className="text-emerald-600 dark:text-emerald-400">
+                            +{row.amount}
+                          </span>
+                        ) : (row.outcome === 'already_claimed' || row.outcome === 'already' || row.outcome === 'blocked') ? (
+                          <span className="text-muted-foreground">本轮已领</span>
+                        ) : (row.outcome === 'no_credit') ? (
+                          <span className="text-amber-600 dark:text-amber-400">无新增</span>
+                        ) : (
+                          <span className="text-emerald-600 dark:text-emerald-400">成功</span>
                         )}
                       </TableCell>
                       <TableCell className="max-w-[260px] truncate pr-4 text-xs text-muted-foreground" title={row.detail}>

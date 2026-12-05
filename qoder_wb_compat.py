@@ -796,9 +796,34 @@ def _account_usage_counts(rows):
     return stats
 
 
-def _account_checkin_today_map(px):
-    """Map uid -> latest successful checkin epoch today (local date)."""
-    today = _local_day(time.time())
+def _checkin_accounts_mod(px):
+    mod = getattr(px, "qoder_accounts", None)
+    if mod is not None:
+        return mod
+    import qoder_accounts as _qa
+    return _qa
+
+
+def _lookup_checkin_ts(cmap, acc):
+    """Look up current-cycle checkin timestamp by full uid or 8-char activity uid."""
+    if not cmap:
+        return None
+    uid = str(getattr(acc, "uid", "") or "")
+    if not uid:
+        return None
+    if uid in cmap:
+        return cmap[uid]
+    short = uid[:8]
+    if short and short in cmap:
+        return cmap[short]
+    return None
+
+
+def _account_checkin_today_map(px, now=None):
+    """Map uid (and 8-char prefix) -> latest confirmed checkin epoch in current 10:00 UTC+8 cycle."""
+    qa = _checkin_accounts_mod(px)
+    now_ts = time.time() if now is None else float(now)
+    c_start, c_end, _ = qa.checkin_cycle_bounds(now=now_ts)
     out = {}
     try:
         rows = px.qoder_activity.recent(px.USAGE_DIR, limit=500)
@@ -807,8 +832,16 @@ def _account_checkin_today_map(px):
     for r in rows:
         if r.get("kind") != "checkin" or not r.get("ok"):
             continue
+        outcome = str(r.get("outcome") or "").lower()
+        try:
+            amt = int(r.get("amount") or 0)
+        except (TypeError, ValueError):
+            amt = 0
+        # no_credit / 无可领活动不应标记为「本轮已签」
+        if amt <= 0 and outcome not in ("claimed", "already_claimed", "already", "blocked"):
+            continue
         ts = _parse_epoch(r.get("at") or r.get("ts") or r.get("iso"))
-        if not ts or _local_day(ts) != today:
+        if not ts or not (c_start <= ts < c_end):
             continue
         uid = str(r.get("uid") or "")
         if uid and (uid not in out or ts > out[uid]):
@@ -843,11 +876,12 @@ def _map_account(px, acc, usage_stats=None, checkin_map=None):
         ready = enabled and has_token and not is_expired and not cooling
 
     ust = (usage_stats or {}).get(acc.uid) or {}
-    last_checkin = (checkin_map or {}).get(acc.uid)
+    qa = _checkin_accounts_mod(px)
+    last_checkin = _lookup_checkin_ts(checkin_map, acc)
     if not last_checkin:
-        lc = _parse_epoch(getattr(acc, "last_checkin", None))
-        if lc and _local_day(lc) == _local_day(now):
-            last_checkin = lc
+        lc_raw = getattr(acc, "last_checkin", None)
+        if lc_raw and qa.in_current_checkin_cycle(lc_raw, now=now):
+            last_checkin = qa.parse_checkin_epoch(lc_raw) or _parse_epoch(lc_raw)
 
     last_err = str(getattr(acc, "last_error", "") or "")
     added_at = _parse_epoch(getattr(acc, "added_at", None))
@@ -2573,8 +2607,14 @@ def handle_api(px, handler, method, path, query):
 
     if path == "/api/accounts/checkin-all" and method == "POST":
         import qoder_tasks
+        qa = _checkin_accounts_mod(px)
+        now_ts = time.time()
         all_accs = list(px.POOL.accounts) if px.POOL else []
-        cmap = _account_checkin_today_map(px)
+        realm_q = (query.get("realm") or [""])[0].strip().lower()
+        if realm_q in ("cn", "global", "intl"):
+            want_qr = to_qoder_realm(realm_q)
+            all_accs = [a for a in all_accs if getattr(a, "realm", "cn") == want_qr]
+        cmap = _account_checkin_today_map(px, now=now_ts)
         targets = []
         already_cnt = 0
         skipped_cnt = 0
@@ -2582,34 +2622,62 @@ def handle_api(px, handler, method, path, query):
             if not a.checkin_eligible():
                 skipped_cnt += 1
                 continue
-            if cmap.get(a.uid):
+            already_ts = _lookup_checkin_ts(cmap, a)
+            if not already_ts and getattr(a, "last_checkin", None):
+                if qa.in_current_checkin_cycle(a.last_checkin, now=now_ts):
+                    already_ts = qa.parse_checkin_epoch(a.last_checkin)
+            if already_ts:
                 already_cnt += 1
                 continue
             targets.append(a)
         results = []
+        claimed_cnt = 0
+        no_credit_cnt = 0
+        failed_cnt = 0
+        next_at, next_note = qa.next_checkin_window(now=now_ts)
         for a in targets:
             res = qoder_tasks.run_checkin(a, gap=px.CHECKIN_MIN_GAP, only_daily=True)
-            amt = res.get("earned_credit") or 0
-            outcome = "failed" if not res.get("ok") else (res.get("state") or ("claimed" if amt > 0 else "no_credit"))
+            amt = int(res.get("earned_credit") or 0)
+            ok_flag = bool(res.get("ok"))
+            state = "failed" if not ok_flag else str(res.get("state") or ("claimed" if amt > 0 else "no_credit"))
+            is_claimed = ok_flag and (amt > 0 or state == "claimed")
+            is_already = ok_flag and not is_claimed and state in ("already_claimed", "already", "done", "checked", "blocked")
             detail = res.get("message") or res.get("error") or res.get("msg") or ""
+            r_next_at = res.get("next_available_at") or next_at
+            r_next_note = res.get("next_available_note") or next_note
             px.qoder_activity.record(
-                px.USAGE_DIR, "checkin", bool(res.get("ok")),
+                px.USAGE_DIR, "checkin", ok_flag,
                 uid=a.uid, nickname=a.nickname, realm=getattr(a, "realm", "cn"),
-                detail=detail, amount=amt, outcome=outcome)
+                detail=detail, amount=amt, outcome=state)
+            if not ok_flag:
+                failed_cnt += 1
+            elif is_claimed:
+                claimed_cnt += 1
+            elif is_already:
+                already_cnt += 1
+            else:
+                no_credit_cnt += 1
             results.append({
-                "uid": a.uid, "nickname": a.nickname or a.uid[:8], "ok": bool(res.get("ok")),
-                "earned_credit": amt, "message": detail,
-                "code": 0 if res.get("ok") else 1,
+                "uid": a.uid, "nickname": a.nickname or a.uid[:8],
+                "ok": ok_flag, "state": state, "already": is_already,
+                "earned_credit": amt, "claimed": res.get("claimed") or [],
+                "message": detail, "code": 0 if ok_flag else 1,
+                "next_available_at": r_next_at,
+                "next_available_note": r_next_note,
             })
         qoder_tasks.invalidate_panel_cache()
         handler._json(200, {
-            "total": len(results),
-            "succeeded": sum(1 for r in results if r["ok"]),
+            "total": claimed_cnt + no_credit_cnt + failed_cnt,
+            "succeeded": claimed_cnt,
             "already": already_cnt,
+            "no_credit": no_credit_cnt,
+            "failed": failed_cnt,
             "skipped": skipped_cnt,
             "skip_tasks": 0,
             "results": results,
             "credit_added": sum(r["earned_credit"] for r in results),
+            "next_available_at": next_at,
+            "next_available_note": next_note,
         })
         return True
 
@@ -2805,12 +2873,17 @@ def handle_api(px, handler, method, path, query):
                 return True
             if action == "checkin" and method == "POST":
                 import qoder_tasks
+                qa = _checkin_accounts_mod(px)
                 res = qoder_tasks.run_checkin(acc, gap=px.CHECKIN_MIN_GAP, only_daily=True)
-                amt = res.get("earned_credit") or 0
+                amt = int(res.get("earned_credit") or 0)
                 ok_flag = bool(res.get("ok"))
-                already = str(res.get("state") or "").lower() in ("already", "done", "checked")
-                outcome = "failed" if not ok_flag else (res.get("state") or ("claimed" if amt > 0 else "no_credit"))
+                outcome = "failed" if not ok_flag else str(res.get("state") or ("claimed" if amt > 0 else "no_credit"))
+                already = ok_flag and amt <= 0 and outcome.lower() in ("already_claimed", "already", "done", "checked", "blocked")
                 detail = res.get("message") or res.get("error") or res.get("msg") or ""
+                next_at = res.get("next_available_at")
+                next_note = res.get("next_available_note")
+                if not next_at:
+                    next_at, next_note = qa.next_checkin_window()
                 px.qoder_activity.record(
                     px.USAGE_DIR, "checkin", ok_flag,
                     uid=acc.uid, nickname=acc.nickname, realm=getattr(acc, "realm", "cn"),
@@ -2818,11 +2891,19 @@ def handle_api(px, handler, method, path, query):
                 qoder_tasks.invalidate_panel_cache()
                 cred = getattr(acc, "credits", None)
                 rem, _ = _split_credits(px, cred)
+                default_msg = (
+                    ("签到成功 +%s" % amt) if (ok_flag and amt > 0)
+                    else ("本轮已签到" if already else ("本次未新增积分" if ok_flag else "签到失败"))
+                )
                 handler._json(200, {
                     "ok": ok_flag, "code": 0 if ok_flag else 1,
+                    "state": outcome,
                     "already": already, "earned_credit": amt,
+                    "claimed": res.get("claimed") or [],
                     "credits": rem, "expiries": _extract_expiries(cred),
-                    "message": detail or ("签到成功 +%s" % amt if ok_flag else "签到失败"),
+                    "next_available_at": next_at,
+                    "next_available_note": next_note,
+                    "message": detail or default_msg,
                 })
                 return True
             if action == "test" and method == "POST":
@@ -2864,21 +2945,58 @@ def handle_api(px, handler, method, path, query):
 
     if path == "/api/tasks/run-all" and method == "POST":
         import qoder_tasks
+        qa = _checkin_accounts_mod(px)
         targets = [a for a in (px.POOL.accounts if px.POOL else []) if a.checkin_eligible()]
         results = []
+        claimed_cnt = 0
+        already_cnt = 0
+        no_credit_cnt = 0
+        failed_cnt = 0
+        next_at, next_note = qa.next_checkin_window()
         for a in targets:
             res = qoder_tasks.run_checkin(a, gap=px.CHECKIN_MIN_GAP, only_daily=False)
-            amt = res.get("earned_credit") or 0
+            amt = int(res.get("earned_credit") or 0)
+            ok_flag = bool(res.get("ok"))
+            state = "failed" if not ok_flag else str(res.get("state") or ("claimed" if amt > 0 else "no_credit"))
+            is_claimed = ok_flag and (amt > 0 or state == "claimed")
+            is_already = ok_flag and not is_claimed and state in ("already_claimed", "already", "done", "checked", "blocked")
             detail = res.get("message") or res.get("error") or res.get("msg") or ""
+            r_next_at = res.get("next_available_at") or next_at
+            r_next_note = res.get("next_available_note") or next_note
             px.qoder_activity.record(
-                px.USAGE_DIR, "checkin", bool(res.get("ok")),
+                px.USAGE_DIR, "checkin", ok_flag,
                 uid=a.uid, nickname=a.nickname, realm=getattr(a, "realm", "cn"),
-                detail=detail, amount=amt, outcome=res.get("state") or ("claimed" if amt > 0 else "no_credit"))
-            results.append({"uid": a.uid, "nickname": a.nickname, "ok": bool(res.get("ok")),
-                            "earned_credit": amt, "message": detail})
+                detail=detail, amount=amt, outcome=state)
+            if not ok_flag:
+                failed_cnt += 1
+            elif is_claimed:
+                claimed_cnt += 1
+            elif is_already:
+                already_cnt += 1
+            else:
+                no_credit_cnt += 1
+            results.append({
+                "uid": a.uid, "nickname": a.nickname or a.uid[:8], "ok": ok_flag,
+                "state": state, "already": is_already,
+                "earned_credit": amt, "claimed": res.get("claimed") or [],
+                "message": detail,
+                "next_available_at": r_next_at, "next_available_note": r_next_note,
+            })
         qoder_tasks.invalidate_panel_cache()
-        handler._json(200, {"ok": True, "results": results,
-                            "credit_added": sum(r["earned_credit"] for r in results)})
+        handler._json(200, {
+            "ok": failed_cnt == 0,
+            "total": claimed_cnt + no_credit_cnt + failed_cnt,
+            "succeeded": claimed_cnt,
+            "already": already_cnt,
+            "no_credit": no_credit_cnt,
+            "failed": failed_cnt,
+            "skipped": 0,
+            "skip_tasks": 0,
+            "results": results,
+            "credit_added": sum(r["earned_credit"] for r in results),
+            "next_available_at": next_at,
+            "next_available_note": next_note,
+        })
         return True
 
     if path == "/api/tasks/travel" and method == "POST":
