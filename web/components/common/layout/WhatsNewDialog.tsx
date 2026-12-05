@@ -274,7 +274,7 @@ export function WhatsNewDialog() {
                 <RichText text={t('whatsNew.boundary')} />
               </span>{' '}
               <a
-                href={`${REPO_URL}#使用边界与免责声明`}
+                href={`${REPO_URL}#免责声明`}
                 target="_blank"
                 rel="noreferrer"
                 className="whitespace-nowrap underline underline-offset-2 hover:text-amber-900 dark:hover:text-amber-100"
