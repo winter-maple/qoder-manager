@@ -71,8 +71,31 @@ jobs:
           path: suite-logs
           if-no-files-found: ignore
 
-  # 发版纪律：v* tag 必须等于 qoder_proxy.py 里的 VERSION，
-  # 两处源码版本串必须互相一致。
+  webui:
+    name: webui / unit tests & static export
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+      - name: Run frontend unit tests
+        working-directory: web
+        run: node --experimental-strip-types --test lib/*.test.mjs
+      - name: Verify Next.js static export
+        working-directory: web
+        run: |
+          npm run build:export
+          test -f out/index.html
+
+  # 发版纪律：v* tag 必须等于 qoder_proxy.py 里的 VERSION 以及桌面端 AssemblyVersion，
+  # 多处源码版本串必须互相一致。
   version-assert:
     name: tag matches source version
     if: startsWith(github.ref, 'refs/tags/v')
@@ -83,7 +106,8 @@ jobs:
         run: |
           set -euo pipefail
           SRC=$(grep -oP 'VERSION = "\K[^"]+' qoder_proxy.py | head -n1 || true)
-          echo "source: version=$SRC tag=$GITHUB_REF_NAME"
+          DESK=$(grep -oP 'AssemblyVersion\("\K[^"]+' windows/desktop/QoderManager.cs | head -n1 || true)
+          echo "source: version=$SRC desktop=$DESK tag=$GITHUB_REF_NAME"
           TAG="${GITHUB_REF_NAME#v}"
           if [ -z "$SRC" ]; then
             echo "::error::could not read VERSION from qoder_proxy.py"
@@ -91,6 +115,10 @@ jobs:
           fi
           if [ "$TAG" != "$SRC" ]; then
             echo "::error::tag $GITHUB_REF_NAME != source version $SRC (bump the source first)"
+            exit 1
+          fi
+          if [ -n "$DESK" ] && [ "$DESK" != "${TAG}.0" ]; then
+            echo "::error::QoderManager.cs AssemblyVersion ($DESK) != ${TAG}.0"
             exit 1
           fi
           echo "version assert OK: $TAG"

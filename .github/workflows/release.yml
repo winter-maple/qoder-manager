@@ -1,0 +1,275 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0); leave blank to infer from qoder_proxy.py VERSION"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & publish Windows portable ZIP
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve and validate release tag
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $proxyContent = Get-Content -Raw -Encoding UTF8 "qoder_proxy.py"
+          if ($proxyContent -notmatch 'VERSION\s*=\s*"([^"]+)"') {
+            throw "Could not read VERSION from qoder_proxy.py"
+          }
+          $srcVer = $Matches[1]
+
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}".Trim() -ne "") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $tag = "v$srcVer"
+          }
+
+          $cleanTag = $tag.TrimStart("v")
+          if ($cleanTag -ne $srcVer) {
+            throw "Release tag ($tag) does not match qoder_proxy.py VERSION ($srcVer)"
+          }
+
+          $csContent = Get-Content -Raw -Encoding UTF8 "windows\desktop\QoderManager.cs"
+          if ($csContent -match 'AssemblyVersion\("([^"]+)"\)' -and $Matches[1] -ne "$srcVer.0") {
+            throw "QoderManager.cs AssemblyVersion ($($Matches[1])) does not match $srcVer.0"
+          }
+
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$srcVer" >> $env:GITHUB_OUTPUT
+          Write-Host "Validated release tag: $tag (version=$srcVer)"
+
+      - name: Build Next.js static WebUI
+        working-directory: web
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --experimental-strip-types --test lib/*.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:export
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "out\index.html")) {
+            throw "web/out/index.html was not generated"
+          }
+
+      - name: Install pywebview for WebView2 runtime DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install pywebview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build QoderManager.exe desktop shell
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File windows\desktop\build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "QoderManager.exe")) {
+            throw "QoderManager.exe was not built"
+          }
+
+      - name: Stage clean portable bundle and run self-test
+        id: pkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $bundleName = "QoderManager-$tag-windows-x64"
+          $distDir = Join-Path (Get-Location) "dist"
+          $stageDir = Join-Path $distDir $bundleName
+
+          if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $stageDir "accounts") -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $stageDir "web\out") -Force | Out-Null
+
+          # Python core modules & diagnostic helpers (zero test/temp/personal files)
+          Get-ChildItem -File -Filter "qoder_*.py" | ForEach-Object {
+            Copy-Item $_.FullName -Destination $stageDir -Force
+          }
+          foreach ($helper in @(
+            "_install_umid.py",
+            "_diag_gateway.py",
+            "_diag_campaign.py",
+            "_verify_models.py",
+            "_refresh_catalog.py",
+            "baseprompt.json",
+            "qoder_catalog_cn.json",
+            "qoder_catalog_intl.json",
+            "start-qoder-proxy.bat",
+            "stop-qoder-proxy.bat",
+            "allow-firewall.bat",
+            "QoderManager.exe",
+            "README.md",
+            "WEBUI.md",
+            "CHANGELOG.md",
+            "LICENSE"
+          )) {
+            if (Test-Path $helper) {
+              Copy-Item $helper -Destination $stageDir -Force
+            }
+          }
+
+          Copy-Item "accounts\README.txt" -Destination (Join-Path $stageDir "accounts\README.txt") -Force
+          Copy-Item "desktop-runtime" -Destination (Join-Path $stageDir "desktop-runtime") -Recurse -Force
+          Copy-Item "web\out\*" -Destination (Join-Path $stageDir "web\out") -Recurse -Force
+
+          # Verify portable directory itself passes QoderManager.exe --self-test
+          Push-Location $stageDir
+          try {
+            $proc = Start-Process -FilePath (Join-Path $stageDir "QoderManager.exe") -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+            if (Test-Path "logs\desktop-selftest.txt") {
+              Get-Content "logs\desktop-selftest.txt" -Encoding UTF8 | Write-Host
+            }
+            if ($proc.ExitCode -ne 0) {
+              throw "QoderManager.exe --self-test failed with exit code $($proc.ExitCode)"
+            }
+          } finally {
+            Pop-Location
+          }
+
+          # Remove transient self-test logs before zipping
+          $stageLogs = Join-Path $stageDir "logs"
+          if (Test-Path $stageLogs) { Remove-Item -Recurse -Force $stageLogs }
+
+          $zipName = "$bundleName.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = Join-Path $distDir "SHA256SUMS.txt"
+          Set-Content -Path $shaPath -Value "$hash  $zipName" -Encoding Ascii -NoNewline
+          Add-Content -Path $shaPath -Value "" -Encoding Ascii
+
+          Write-Host "Packaged $zipPath ($('{0:N2}' -f ((Get-Item $zipPath).Length / 1MB)) MB)"
+          Write-Host "SHA256: $hash"
+          echo "zip_path=$zipPath" >> $env:GITHUB_OUTPUT
+          echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          echo "sha_path=$shaPath" >> $env:GITHUB_OUTPUT
+
+      - name: Generate Release Notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:REL_TAG = "${{ steps.ver.outputs.tag }}"
+          $env:REL_VER = "${{ steps.ver.outputs.version }}"
+          $env:REL_ZIP = "${{ steps.pkg.outputs.zip_name }}"
+          @'
+          import os, re, textwrap
+
+          tag = os.environ["REL_TAG"]
+          ver = os.environ["REL_VER"]
+          zip_name = os.environ["REL_ZIP"]
+          repo = os.environ.get("GITHUB_REPOSITORY", "winter-maple/qoder-manager")
+
+          section_lines = []
+          found = False
+          with open("CHANGELOG.md", encoding="utf-8") as fh:
+              for line in fh:
+                  s = line.rstrip("\r\n")
+                  m = re.match(r"^##\s+\[?([^\]\s]+)\]?\s*(?:[-—]\s*(.*))?$", s)
+                  if m:
+                      if found:
+                          break
+                      raw = m.group(1).strip().lstrip("vV")
+                      if raw == ver:
+                          found = True
+                          section_lines.append(s)
+                          continue
+                  if found:
+                      section_lines.append(s)
+
+          body = "\n".join(section_lines).strip()
+          if not body:
+              body = f"## {tag}\n\nQoder Manager {tag} 正式发布。"
+
+          footer = textwrap.dedent(f"""
+          ---
+
+          ### 下载与运行
+
+          - **Windows 便携桌面包**：下载下方 `{zip_name}` 解压后，先在终端执行 `python qoder_proxy.py --set-panel-password`，再双击 `QoderManager.exe` 启动（需本机已安装 Python 3.9+，无需安装 Node.js）。
+          - **Docker 多架构镜像（amd64 / arm64）**：
+            ```bash
+            docker pull ghcr.io/{repo.lower()}:{ver}
+            ```
+          - **文件校验**：请使用 `SHA256SUMS.txt` 核对安装包完整性。
+          """).strip()
+
+          os.makedirs("dist", exist_ok=True)
+          with open(os.path.join("dist", "RELEASE_NOTES.md"), "w", encoding="utf-8", newline="\n") as out:
+              out.write(body + "\n\n" + footer + "\n")
+          print("Generated dist/RELEASE_NOTES.md:")
+          print(open(os.path.join("dist", "RELEASE_NOTES.md"), encoding="utf-8").read())
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable-${{ steps.ver.outputs.tag }}
+          path: |
+            ${{ steps.pkg.outputs.zip_path }}
+            ${{ steps.pkg.outputs.sha_path }}
+            dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $zipPath = "${{ steps.pkg.outputs.zip_path }}"
+          $shaPath = "${{ steps.pkg.outputs.sha_path }}"
+          $notesPath = "dist\RELEASE_NOTES.md"
+
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+            gh release edit $tag --title "Qoder Manager $tag" --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload $tag $zipPath $shaPath --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag $zipPath $shaPath --title "Qoder Manager $tag" --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

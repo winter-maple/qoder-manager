@@ -1,64 +1,93 @@
 <h1 align="center">Qoder Manager</h1>
 
 <p align="center">
-  把 Qoder 国内版（qoder.com.cn）与国际版（qoder.com）封装成 OpenAI / Anthropic 兼容接口的多账号网关与管理控制台
+  将 Qoder 国内版（<code>qoder.com.cn</code>）与国际版（<code>qoder.com</code>）封装为 OpenAI / Anthropic 兼容接口的多账号反代网关、现代化 Web 控制台与 Windows 原生桌面客户端
 </p>
 
 <p align="center">
-  <a href="https://github.com/winter-maple/qoder-manager/releases"><img src="https://img.shields.io/github/v/release/winter-maple/qoder-manager?style=flat-square" alt="Release"></a>
-  <a href="https://github.com/winter-maple/qoder-manager/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/winter-maple/qoder-manager/tests.yml?branch=main&style=flat-square&label=tests" alt="Tests"></a>
-  <img src="https://img.shields.io/badge/Python-3.9+-blue?style=flat-square" alt="Python 3.9+">
-  <img src="https://img.shields.io/badge/dependencies-zero-ff69b4?style=flat-square" alt="Zero dependencies">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT"></a>
+  <a href="https://github.com/winter-maple/qoder-manager/releases"><img src="https://img.shields.io/github/v/release/winter-maple/qoder-manager?style=flat-square&label=Release" alt="Release"></a>
+  <a href="https://github.com/winter-maple/qoder-manager/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/winter-maple/qoder-manager/tests.yml?branch=main&style=flat-square&label=Tests" alt="Tests"></a>
+  <a href="https://github.com/winter-maple/qoder-manager/pkgs/container/qoder-manager"><img src="https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker GHCR"></a>
+  <img src="https://img.shields.io/badge/Python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+">
+  <img src="https://img.shields.io/badge/Next.js-15-000000?style=flat-square&logo=nextdotjs&logoColor=white" alt="Next.js 15">
+  <img src="https://img.shields.io/badge/Python%20Deps-Zero-ff69b4?style=flat-square" alt="Zero Python Dependencies">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License"></a>
 </p>
 
-![网关总览](docs/img/dashboard.png)
+![Qoder Manager 控制台总览](docs/img/dashboard.png)
 
-## 特性
+## 核心特性
 
-- **三种协议**：OpenAI Chat Completions、Responses API（Codex）、Anthropic Messages（Claude Code）
-- **双区多账号**：国内版 / 国际版独立账号池与出口，按模型自动选区；账号轮询、会话亲和、故障冷却换号
-- **免客户端登录**：OAuth 设备授权、PAT 导入，或直接导入本机官方客户端已登录的凭证
-- **模型与官方同源**：动态拉取官方清单，含峰谷价、上下文窗口、思考档位和禁用原因
-- **签到与保活**：自动领取每日 Credits 活动，定时刷新 Token
-- **防风控**：出站身份形态对齐官方客户端，可选的单号并发闸门与请求节奏控制，`/health` 提供排队 / 限流 / 拒绝信号遥测
-- **Web 看板**：账号、用量与性能指标、请求流水、限额护栏、智能体一键配置
-- **零依赖**：只用 Python 标准库（COSY 签名、AES / RSA 都是纯 Python 实现），另提供 amd64 / arm64 Docker 镜像
+- **现代化暗黑控制台（Next.js 15 + React 19）**：提供仪表盘、账号池、API 密钥、模型目录、用量统计、请求流水、实时流式测试台（Playground）、定时任务与智能体配置，支持中英双语切换与 `Ctrl+K` 命令面板；前端静态导出后由 Python 网关直接托管，无需常驻 Node 进程。
+- **Windows 原生桌面客户端（`QoderManager.exe`）**：基于系统 Edge WebView2 + 系统托盘的轻量原生壳，支持单实例防重开、托盘驻留、开机自启与一键切换本机/局域网模式；Release 页直接提供开箱即用的便携 ZIP 包，源码编译也仅依赖系统内置 `.NET Framework 4.x`。
+- **三种主流 API 协议**：原生支持 OpenAI Chat Completions（`/v1/chat/completions`）、Responses API（`/v1/responses`，适配 Codex CLI）、Anthropic Messages（`/v1/messages`，适配 Claude Code），完整覆盖流式思考、多模态图片与工具调用。
+- **双区多账号池与智能路由**：国内版（CN）/ 国际版（INTL）独立账号池、出口代理与官方动态模型目录，按模型自动选区；支持账号轮询、会话亲和、故障冷却换号，以及 OAuth 授权、PAT 导入与本机官方客户端凭证扫描。
+- **精准积分构成与临期提醒**：主余额仅统计通用可用积分（套餐内 + 资源包 + 共享池），限时活动赠送的 SOTA / QBot 专属积分包以 `+N 专属` 徽章和到期倒计时独立呈现，账目一目了然。
+- **严格的 API 密钥与模型闸门**：支持为单个 API Key 绑定区域（国内版 / 国际版 / 不限）与模型白名单（含别名与通配符），`/v1/models` 返回列表与实际推理拦截完全一致，并支持全局模型禁用即时生效。
+- **官方客户端对齐与每日自动签到**：协议签名与设备身份对齐 `qodercli 1.1.106`；内置按每日 `10:00（UTC+8）` 换轮的自动签到与 Token 保活调度器，准确区分实领、本轮已签与暂无活动。
+- **零 Python 第三方依赖与多架构容器**：网关核心仅使用 Python 标准库（COSY 签名、AES / RSA 均为纯 Python 实现）；同时提供预构建的 `linux/amd64` 与 `linux/arm64` Docker 镜像（`ghcr.io/winter-maple/qoder-manager`）。
 
 ## 快速开始
 
-需要 Python 3.9+ 或 Docker。先获取代码：
+### 方式一：Windows 便携桌面包（推荐，免装 Node.js）
+
+1. 确保本机已安装 **Python 3.9+**（已勾选 Add Python to PATH）。
+2. 前往 [GitHub Releases](https://github.com/winter-maple/qoder-manager/releases) 下载最新的 `QoderManager-vX.Y.Z-windows-x64.zip` 并解压到任意目录。
+3. 首次使用前，在解压目录打开终端初始化面板登录密码：
+   ```powershell
+   python qoder_proxy.py --set-panel-password
+   ```
+4. 双击 **`QoderManager.exe`** 即可启动系统托盘桌面应用与内置反代网关。
+
+### 方式二：Docker Compose（推荐用于服务器 / NAS）
 
 ```bash
 git clone https://github.com/winter-maple/qoder-manager.git
 cd qoder-manager
+docker compose up -d
+
+# 首次初始化面板登录密码
+docker compose exec qoder-proxy python qoder_proxy.py --set-panel-password
 ```
 
-首次从源码启动前，构建前端控制台静态产物（Docker 镜像会在构建期自动完成）：
+> 默认拉取 `ghcr.io/winter-maple/qoder-manager:latest` 镜像且仅绑定宿主机 `127.0.0.1:8790`；容器模式强制启用 API Key，首次启动会自动生成随机 Key 并输出到容器日志。局域网共享、自定义端口与出口代理见 [部署指南](docs/deployment.md)。
+
+### 方式三：从源码构建运行（Windows / Linux / macOS）
+
+需要 **Python 3.9+** 与 **Node.js 20+**（仅前端静态构建期需要）：
 
 ```bash
+git clone https://github.com/winter-maple/qoder-manager.git
+cd qoder-manager
+
+# 1. 构建前端控制台静态产物（输出到 web/out/）
 cd web && npm ci && npm run build:export && cd ..
+
+# 2. 首次初始化面板密码
+python qoder_proxy.py --set-panel-password
 ```
 
-然后选一种方式启动：
+Windows 如需自行编译原生桌面端 `QoderManager.exe`（需提前 `pip install pywebview` 提供 WebView2 DLL）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\desktop\build.ps1 -CreateDesktopShortcut
+```
+
+按平台启动网关：
 
 | 平台 | 启动 | 停止 |
 |---|---|---|
-| Windows | 双击 `start-qoder-proxy.bat`（后台运行，日志写入 `qoder-proxy.log`） | `stop-qoder-proxy.bat` |
-| Linux / macOS | `chmod +x *.sh && ./start-qoder-proxy.sh`（前台运行；会写 `qoder-proxy.pid`） | `Ctrl+C`，常驻时用 `./stop-qoder-proxy.sh` |
+| Windows 桌面端 | 双击 `QoderManager.exe`（WebView2 窗口 + 系统托盘） | 托盘右键 → 退出 |
+| Windows 后台脚本 | 双击 `start-qoder-proxy.bat`（日志写入 `qoder-proxy.log`） | `stop-qoder-proxy.bat` |
+| Linux / macOS | `chmod +x *.sh && ./start-qoder-proxy.sh`（写 `qoder-proxy.pid`） | `Ctrl+C` 或 `./stop-qoder-proxy.sh` |
 | Docker | `docker compose up -d` | `docker compose down` |
 
-启动后：
+启动后访问：
 
-- **API**：`http://127.0.0.1:8790/v1`
-- **看板**：`http://127.0.0.1:8790/`；首次运行请先在服务器终端执行 `python qoder_proxy.py --set-panel-password`。Docker 用户运行 `docker compose exec qoder-proxy python qoder_proxy.py --set-panel-password`。
+- **Web 控制台**：`http://127.0.0.1:8790/`
+- **API 入口**：`http://127.0.0.1:8790/v1`
 
-在看板「账号」页点 **+ 添加账号 (OAuth)**，到浏览器里完成授权，账号就加好了。
-
-> Docker Compose 默认只向宿主机回环地址发布端口；容器内强制使用 API Key。若未指定推理 Key，首次启动会生成并保存在服务器配置里；可在登录面板后管理 API Key。
-> 局域网共享、改端口、出口代理见[部署](docs/deployment.md)。
-
-发现安全问题请通过[私下报告渠道](SECURITY.md)联系维护者，不要提交到公开 Issue。
+在控制台「账号」页点击 **+ 添加账号（OAuth / PAT / 本机导入）** 完成授权，即可开始调用。
 
 ## 接入客户端
 
@@ -68,8 +97,8 @@ cd web && npm ci && npm run build:export && cd ..
 | Codex CLI | `http://127.0.0.1:8790/v1` | Responses API |
 | Claude Code | `http://127.0.0.1:8790`（不带 `/v1`） | Anthropic Messages |
 
-- **模型名**：填 `/v1/models` 返回的 `id`，也就是官方模型名，例如 `Qwen3.8-Max`
-- **API Key**：在看板「设置」中生成。本机运行且没有配置任何 Key 时，可以留空
+- **模型名**：使用 `GET /v1/models` 返回的模型 `id`（即官方模型名，例如 `Qwen3.8-Max`、`DeepSeek-Flash`）。
+- **API Key**：在控制台「API 密钥」页创建，支持限定区域与模型白名单；仅本机运行且未创建任何 Key 时可留空。
 
 ```bash
 curl http://127.0.0.1:8790/v1/chat/completions \
@@ -78,29 +107,37 @@ curl http://127.0.0.1:8790/v1/chat/completions \
   -d '{"model": "Qwen3.8-Flash", "messages": [{"role": "user", "content": "你好"}]}'
 ```
 
-看板「智能体配置」覆盖 **31 个热门客户端 / Harness**，其中 **13 类支持自动配置与还原**：Claude Code、Codex CLI、OpenCode、DSH、Crush、Aider、Continue、Pi、Factory Droid、GitHub Copilot CLI、OpenHands CLI、Kilo CLI、Mistral Vibe。其他客户端按实际能力提供安装检测和手动接入指引；API 示例和客户端模板只使用 `YOUR_API_KEY`。详见[客户端接入](docs/clients.md)。
+控制台「智能体配置」覆盖 **31 个热门客户端 / Harness**，其中 **13 类支持自动写入配置与一键还原**：Claude Code、Codex CLI、OpenCode、DSH、Crush、Aider、Continue、Pi、Factory Droid、GitHub Copilot CLI、OpenHands CLI、Kilo CLI、Mistral Vibe。详见 [客户端接入](docs/clients.md)。
 
-## 文档
+## 文档索引
 
-| 文档 | 内容 |
+| 文档 | 说明 |
 |---|---|
-| [部署](docs/deployment.md) | 本机 / 局域网 / Docker 部署、防火墙、出口代理、升级 |
-| [配置参考](docs/configuration.md) | 命令行参数、环境变量、API Key、模型闸门、限额护栏 |
-| [账号与签到](docs/accounts.md) | 添加账号、凭证生命周期、签到与活动规则、定时调度 |
-| [客户端接入](docs/clients.md) | 各协议的接入方式、智能体一键配置 |
-| [模型](docs/models.md) | 模型来源、命名、双区路由、峰谷价、思考档位 |
+| [WebUI 与桌面端说明](WEBUI.md) | Next.js 控制台架构、静态构建、本地联调与安全说明 |
+| [部署指南](docs/deployment.md) | 本机 / 局域网 / Docker 部署、防火墙、出口代理与升级 |
+| [配置参考](docs/configuration.md) | 命令行参数、环境变量、API Key、模型闸门与限额护栏 |
+| [账号与签到](docs/accounts.md) | 添加账号、凭证生命周期、10:00 签到周期与定时调度 |
+| [客户端接入](docs/clients.md) | 三种协议接入示例与智能体一键配置 |
+| [模型目录](docs/models.md) | 模型来源、命名、双区路由、峰谷价与思考档位 |
 | [接口参考](docs/api.md) | HTTP 端点与鉴权方式 |
-| [故障排查](docs/troubleshooting.md) | 常见问题、诊断脚本、已知限制 |
-| [风控与排队](docs/risk-control-and-queueing.md) | 上游的风控维度与处置等级、多账号为什么仍会排队、官方客户端逆向结论 |
-| [风控处置手册](docs/risk-control-playbook.md) | 出口 / 身份 / 调度 / 请求 / 观测各层的处置办法，容器与数据中心的落地方案 |
-| [实现原理](docs/internals.md) | 请求链路、设备指纹、容错重试、工具调用回读 |
-| [开发与测试](docs/development.md) | 模块结构、测试、维护脚本 |
-| [更新日志](CHANGELOG.md) | 各版本变更 |
+| [故障排查](docs/troubleshooting.md) | 常见问题、诊断脚本与已知限制 |
+| [风控与排队](docs/risk-control-and-queueing.md) | 上游风控维度、排队机理与官方客户端逆向结论 |
+| [风控处置手册](docs/risk-control-playbook.md) | 出口 / 身份 / 调度 / 观测各层风控缓解实践 |
+| [实现原理](docs/internals.md) | 请求链路、设备指纹、容错重试与工具调用回读 |
+| [开发与测试](docs/development.md) | 模块结构、回归测试套件与维护脚本 |
+| [更新日志](CHANGELOG.md) | 版本演进记录 |
+
+发现安全漏洞请通过 [安全报告渠道](SECURITY.md) 私下联系维护者，切勿提交到公开 Issue。
+
+## 致谢
+
+- 底层双区反代网关、COSY 协议签名与官方客户端兼容内核演进自 [qoder2api-hub](https://github.com/shuishuipingan/qoder2api-hub)（MIT License），衷心感谢原作者与所有社区贡献者。
+- 新版 Web 控制台的多页面布局与视觉交互受到 WorkBuddy Manager 的设计启发。
 
 ---
 
 ## 免责声明
 
-本项目是非官方的自托管网关与管理控制台，仅供技术研究，以及个人在私有环境中使用自己合法授权的账号。本项目不提供任何账号或额度。请遵守 Qoder 官方服务条款，不得用于商业转售、恶意并发等滥用行为。
+本项目为非官方自托管网关与管理控制台，仅供技术研究以及个人在私有环境中使用自己合法授权的账号。本项目不提供任何账号、密钥或额度。请严格遵守 Qoder 官方服务条款，不得用于商业转售、恶意并发等滥用行为。
 
 [MIT License](LICENSE)
