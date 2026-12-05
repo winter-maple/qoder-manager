@@ -125,6 +125,14 @@ S.set_api_keys(_G, [
     {"id": "gate1", "name": "闸门Key", "key": "gate-key-1234",
      "models": "gpt-4*"},
     {"id": "plain1", "name": "不受限Key", "key": "plain-key-1234"},
+    {"id": "ds1", "name": "仅DeepSeekFlash", "key": "ds-only-key-1234",
+     "realm": "intl", "models": ["deepseek-flash"]},
+    {"id": "dsw1", "name": "DeepSeek通配", "key": "ds-wild-key-1234",
+     "realm": "intl", "models": ["deepseek-*"]},
+    {"id": "dsu1", "name": "上游Key白名单", "key": "ds-up-key-1234",
+     "realm": "intl", "models": ["dfmodel"]},
+    {"id": "dsall1", "name": "未绑区白名单", "key": "ds-unbound-key-1234",
+     "models": ["deepseek-flash"]},
 ])
 P.open_upstream = _fake_open_upstream
 P.urllib = types.SimpleNamespace(
@@ -135,6 +143,19 @@ P.urllib = types.SimpleNamespace(
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), P.Handler)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 _PORT = srv.server_address[1]
+
+
+def _get(path, key="plain-key-1234", header="Authorization"):
+    conn = http.client.HTTPConnection("127.0.0.1", _PORT, timeout=20)
+    headers = {}
+    if key:
+        headers[header] = ("Bearer " + key) if header == "Authorization" else key
+    try:
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        return int(resp.status), resp.read().decode("utf-8", "replace")
+    finally:
+        conn.close()
 
 
 def _post(path, body, key="plain-key-1234"):
@@ -212,6 +233,102 @@ try:
           code == 400 and outbound["open"] == 0 and outbound["net"] == 0,
           (code, text[:140], dict(outbound)))
     S.set_banned_models(_G, [])
+
+    # G9 /v1/models 按 Key 白名单裁剪（Authorization: Bearer）
+    code, text = _get("/v1/models", key="ds-only-key-1234")
+    body = _json.loads(text) if code == 200 else {}
+    ids = [m.get("id") for m in body.get("data", [])]
+    check("G9 /v1/models 受限 Key（仅 deepseek-flash）只返回 DeepSeek-Flash",
+          code == 200 and body.get("realm") == "intl" and ids == ["DeepSeek-Flash"],
+          (code, body.get("realm"), ids))
+
+    # G10 x-api-key（Claude Code / CC Switch）与 /models 同样生效
+    code_x, text_x = _get("/v1/models", key="ds-only-key-1234", header="x-api-key")
+    ids_x = [m.get("id") for m in (_json.loads(text_x) if code_x == 200 else {}).get("data", [])]
+    code_m, text_m = _get("/models", key="ds-only-key-1234")
+    ids_m = [m.get("id") for m in (_json.loads(text_m) if code_m == 200 else {}).get("data", [])]
+    check("G10 x-api-key 与 /models 均只返回白名单模型",
+          code_x == 200 and ids_x == ["DeepSeek-Flash"]
+          and code_m == 200 and ids_m == ["DeepSeek-Flash"],
+          (ids_x, ids_m))
+
+    # G11 通配白名单（deepseek-*）在 /v1/models 正确匹配多个 DeepSeek 模型
+    code, text = _get("/v1/models", key="ds-wild-key-1234")
+    ids = [m.get("id") for m in (_json.loads(text) if code == 200 else {}).get("data", [])]
+    check("G11 /v1/models 通配白名单 deepseek-* 仅返回 DeepSeek 系列",
+          code == 200 and "DeepSeek-Flash" in ids and "DeepSeek-V4-Pro" in ids
+          and all(x.lower().startswith("deepseek-") for x in ids),
+          (code, ids))
+
+    # G12 上游 key 白名单（dfmodel）在 /v1/models 与 /v1/messages 保持一致
+    code, text = _get("/v1/models", key="ds-up-key-1234")
+    ids = [m.get("id") for m in (_json.loads(text) if code == 200 else {}).get("data", [])]
+    c_allow, _t_allow = _anthropic("DeepSeek-Flash", key="ds-up-key-1234")
+    allow_reached = outbound["open"] >= 1
+    c_deny, t_deny = _anthropic("GLM-5.3", key="ds-up-key-1234")
+    check("G12 白名单填上游 key（dfmodel）：/v1/models 广告 DeepSeek-Flash 且调用放行、GLM-5.3 拒",
+          code == 200 and ids == ["DeepSeek-Flash"] and allow_reached
+          and c_deny == 400 and outbound["open"] == 0,
+          (ids, allow_reached, c_allow, c_deny, t_deny[:120]))
+
+    # G13 绑定区 Key 请求 ?merge_realms=1 或 ?realm=cn 不能越区读到其他区模型
+    code_mr, text_mr = _get("/v1/models?merge_realms=1", key="ds-only-key-1234")
+    body_mr = _json.loads(text_mr) if code_mr == 200 else {}
+    ids_mr = [m.get("id") for m in body_mr.get("data", [])]
+    code_cn, text_cn = _get("/v1/models?realm=cn", key="ds-only-key-1234")
+    body_cn = _json.loads(text_cn) if code_cn == 200 else {}
+    ids_cn = [m.get("id") for m in body_cn.get("data", [])]
+    check("G13 绑区 Key + merge_realms=1 / realm=cn 仍锁在 intl 且仅返回白名单模型",
+          code_mr == 200 and body_mr.get("realm") == "intl" and ids_mr == ["DeepSeek-Flash"]
+          and code_cn == 200 and body_cn.get("realm") == "intl" and ids_cn == ["DeepSeek-Flash"],
+          (body_mr.get("realm"), ids_mr, body_cn.get("realm"), ids_cn))
+
+    # G14 未设白名单的 Key 仍能看到完整清单
+    code, text = _get("/v1/models?realm=intl", key="plain-key-1234")
+    ids_full = [m.get("id") for m in (_json.loads(text) if code == 200 else {}).get("data", [])]
+    check("G14 不受限 Key 获取完整 /v1/models 清单",
+          code == 200 and len(ids_full) > 5 and "DeepSeek-Flash" in ids_full
+          and "GLM-5.3" in ids_full, (code, len(ids_full), ids_full[:5]))
+
+    # G15 全局 banned_models 同时隐藏 /v1/models 条目并拦截上游 key 别名绕过
+    S.set_banned_models(_G, ["GLM-5.3"])
+    code, text = _get("/v1/models?realm=intl", key="plain-key-1234")
+    ids_b = [m.get("id") for m in (_json.loads(text) if code == 200 else {}).get("data", [])]
+    c_alias, t_alias = _chat("gmodel", key="plain-key-1234")
+    check("G15 banned_models 隐藏 /v1/models 中的 GLM-5.3 且拦截 gmodel 别名绕过",
+          code == 200 and "GLM-5.3" not in ids_b and "DeepSeek-Flash" in ids_b
+          and c_alias == 400 and "封禁" in t_alias and outbound["open"] == 0,
+          ("GLM-5.3" in ids_b, c_alias, t_alias[:100]))
+    S.set_banned_models(_G, [])
+
+    # G16 未绑区受限 Key + merge_realms=1 仍按白名单过滤
+    code, text = _get("/v1/models?merge_realms=1", key="ds-unbound-key-1234")
+    body = _json.loads(text) if code == 200 else {}
+    ids_u = [m.get("id") for m in body.get("data", [])]
+    check("G16 未绑区受限 Key + merge_realms=1 按白名单过滤",
+          code == 200 and body.get("merged") is True and ids_u == ["DeepSeek-Flash"],
+          (code, body.get("merged"), ids_u))
+
+    # G17 keep-alive 复用连接：先用受限 Key，再走面板会话（无 Key）不残留旧 key_entry
+    _orig_panel_ok = P.Handler._panel_ok
+    conn = http.client.HTTPConnection("127.0.0.1", _PORT, timeout=20)
+    try:
+        P.Handler._panel_ok = lambda self: self.headers.get("X-Fake-Panel") == "1"
+        conn.request("GET", "/v1/models",
+                     headers={"Authorization": "Bearer ds-only-key-1234",
+                              "Connection": "keep-alive"})
+        r1 = conn.getresponse()
+        ids_1 = [m.get("id") for m in _json.loads(r1.read().decode()).get("data", [])]
+        conn.request("GET", "/v1/models?realm=intl",
+                     headers={"X-Fake-Panel": "1", "Connection": "keep-alive"})
+        r2 = conn.getresponse()
+        ids_2 = [m.get("id") for m in _json.loads(r2.read().decode()).get("data", [])]
+        check("G17 keep-alive 复用连接：面板会话不继承上一请求的受限 key_entry",
+              ids_1 == ["DeepSeek-Flash"] and len(ids_2) > 5 and "GLM-5.3" in ids_2,
+              (ids_1, len(ids_2)))
+    finally:
+        P.Handler._panel_ok = _orig_panel_ok
+        conn.close()
 finally:
     try:
         srv.shutdown()

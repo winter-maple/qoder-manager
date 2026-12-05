@@ -87,12 +87,65 @@ VERSION = "1.10.6"
 CURRENT_REALM = os.environ.get("QD_PROXY_DEFAULT_REALM", "cn")
 
 
-def is_model_banned(model):
+def _model_entry_names(item):
+    """Extract canonical names (id / upstream_key / bare aliases) from a model_entry dict."""
+    if not isinstance(item, dict):
+        return []
+    names = []
+    seen = set()
+    raw_list = [item.get("id"), item.get("upstream_key")]
+    for alias in (item.get("aliases") or ()):
+        s_alias = str(alias or "").strip()
+        if s_alias and " (" not in s_alias:
+            raw_list.append(s_alias)
+    for raw in raw_list:
+        s = str(raw or "").strip()
+        low = s.lower()
+        if s and low not in seen:
+            seen.add(low)
+            names.append(s)
+    return names
+
+
+def _model_names_for_gate(model, realm=None):
+    """Expand a requested model string to itself + canonical catalog names (no network I/O)."""
+    raw = str(model or "").strip()
+    if not raw:
+        return []
+    names = [raw]
+    seen = {raw.lower()}
+    try:
+        key = resolve_model_key(raw, realm=realm)
+    except Exception:
+        key = ""
+    if key and (qoder_catalog.is_known_upstream_key(key, realm)
+                or qoder_catalog.is_known_upstream_key(key)):
+        key_low = str(key).strip().lower()
+        if key_low and key_low not in seen:
+            seen.add(key_low)
+            names.append(str(key).strip())
+        try:
+            meta = catalog_meta_for(key, realm=realm)
+        except Exception:
+            meta = {}
+        disp = str((meta or {}).get("name") or (meta or {}).get("display_name") or "").strip()
+        if disp and disp.lower() not in seen:
+            seen.add(disp.lower())
+            names.append(disp)
+        for ak, av in qoder_catalog.MODEL_ALIASES.items():
+            if av == key:
+                ak_s = str(ak or "").strip()
+                if ak_s and ak_s.lower() not in seen:
+                    seen.add(ak_s.lower())
+                    names.append(ak_s)
+    return names
+
+
+def is_model_banned(model, realm=None):
     """P1-4：True = 该模型在本机被全局封禁，不送去上游。
 
     配置源：settings 的 banned_models（fnmatch pattern 列表，默认空 = 不封禁）。
-    读配置失败一律 fail-open（不误封）。与 wb 的差异：配置在 settings 而非代码
-    常量——本仓已有面板/设置机制。
+    读配置失败一律 fail-open（不误封）。同时覆盖显示名 / 上游 key / 别名，避免换别名绕过。
     """
     name = str(model or "").strip().lower()
     if not name:
@@ -101,7 +154,10 @@ def is_model_banned(model):
         patterns = qoder_settings.banned_models(ACCOUNTS_DIR)
     except Exception:
         return False
-    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+    if not patterns:
+        return False
+    cands = _model_names_for_gate(model, realm=realm)
+    return any(fnmatch.fnmatchcase(c.lower(), p) for c in cands for p in patterns)
 
 
 def banned_model_message(model):
@@ -12097,10 +12153,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _key_ok(self):
         """True when the request carries a right key (or no key is needed)."""
-        # 面板会话同时解锁管理 API，浏览器无需在 localStorage 存 API key。
+        # 面板会话同时解锁管理 API，浏览器无需在 localStorage 存 API key；
+        # 若请求显式携带了合法 API Key，则始终绑定其 key_entry 以遵守该 Key 的区域与模型白名单，
+        # 同时防止 keep-alive 复用连接时残留上一个请求的 key_entry。
+        supplied = self._supplied_key()
+        self.key_entry = identify_key(supplied) if supplied else None
         if self._panel_ok():
             return True
-        self.key_entry = identify_key(self._supplied_key())
         if self.key_entry:
             return True
         if not auth_required():
@@ -12133,24 +12192,48 @@ class Handler(BaseHTTPRequestHandler):
                 "请改用对应出口的 Key，或把该 Key 的出口改为「跟随面板切换」。"
                 % (model, served, name, used))
 
-    def _banned_model_error(self, model):
+    def _banned_model_error(self, model, realm=None):
         """P1-4 全局封禁：命中即返回文案（不碰上游、不扣任何点数）。"""
-        if not is_model_banned(model):
+        if not is_model_banned(model, realm=realm):
             return ""
         return banned_model_message(model)
 
-    def _key_model_error(self, model):
+    def _key_model_error(self, model, realm=None):
         """P1-4 每 Key 模型白名单：在请求到达上游之前拒绝。
 
         未设 models 的 Key 不受限（空列表 = 不限制），因此这是 no-op，
-        除非管理员显式配置了限制。
+        除非管理员显式配置了限制。与 /v1/models 过滤共享同一套规范名集合
+        （原名 / 上游 key / 显示名 / 别名），确保广告出的模型必然可调。
         """
         entry = getattr(self, "key_entry", None)
         if not entry:
             return ""
-        if qoder_settings.key_allows_model(entry, model):
+        if not qoder_settings._clean_model_patterns(entry.get("models")):
+            return ""
+        cands = _model_names_for_gate(model, realm=realm)
+        if cands and any(qoder_settings.key_allows_model(entry, cand) for cand in cands):
             return ""
         return key_model_message(entry, model)
+
+    def _filter_models_for_request(self, items):
+        """按全局 banned_models 与当前 Key 的 models 白名单过滤 /v1/models 清单。"""
+        entry = getattr(self, "key_entry", None)
+        has_key_limit = bool(entry and qoder_settings._clean_model_patterns(entry.get("models")))
+        try:
+            banned = qoder_settings.banned_models(ACCOUNTS_DIR)
+        except Exception:
+            banned = []
+        if not has_key_limit and not banned:
+            return items
+        filtered = []
+        for item in items:
+            names = _model_entry_names(item)
+            if banned and any(fnmatch.fnmatchcase(n.lower(), p) for n in names for p in banned):
+                continue
+            if has_key_limit and not any(qoder_settings.key_allows_model(entry, n) for n in names):
+                continue
+            filtered.append(item)
+        return filtered
 
     def _model_precheck(self, model, realm):
         """模型级前置拒绝（统一落点，全部在 open_upstream 之前）。
@@ -12160,8 +12243,8 @@ class Handler(BaseHTTPRequestHandler):
         新增入口必须一并挂上，否则会出现「chat 被拦、别的协议绕过」的缺口。
         """
         blocked = (self._cross_realm_error(model, realm)
-                   or self._banned_model_error(model)
-                   or self._key_model_error(model))
+                   or self._banned_model_error(model, realm)
+                   or self._key_model_error(model, realm))
         if blocked:
             return blocked
         # Fail before opening a billed request, including web-tools/bridges.
@@ -12287,6 +12370,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _dispatch_api_method(self, method):
+        self.key_entry = None
+        _CLIENT_CTX.key_entry = None
         try:
             _CLIENT_CTX.ip = self.client_address[0]
             _CLIENT_CTX.ua = (self.headers.get("User-Agent") or "")[:160]
@@ -12314,6 +12399,7 @@ class Handler(BaseHTTPRequestHandler):
         # 会带回上一次 chat 的残留值 —— 那会让面板把「上一次的出口」当成「本次的」。
         self.realm_used = ""
         self.realm_reason = ""
+        self.key_entry = None
         _CLIENT_CTX.key_entry = None
         # issue #56：记录客户端 IP（团队账号的「是否被共用」统计用）
         try:
@@ -12528,30 +12614,43 @@ class Handler(BaseHTTPRequestHandler):
                 _models_cache[req_realm] = {"at": time.time(),
                                             "data": entries}
                 _offline_models_cache.pop(req_realm, None)
+            visible = self._filter_models_for_request([
+                model_entry(mid, meta, realm=req_realm)
+                for mid, meta in entries
+            ])
             return self._json(200, {"ok": True, "realm": req_realm,
-                                    "count": len(entries),
-                                    "ids": [mid for mid, _m in entries]})
+                                    "count": len(visible),
+                                    "ids": [item["upstream_key"] for item in visible]})
         if path in ("/v1/models", "/models"):
             if not self._authorized():
                 return
+            bound_realm = self._key_realm()
             req_realm = self._request_realm() or CURRENT_REALM
+            merge = str((query.get("merge_realms") or [""])[0]).lower() in (
+                "1", "true", "yes", "on")
+            if merge and not bound_realm:
+                # #26 步4：两区并集（**opt-in**）。默认必须保持单区视图 ——
+                # 否则 _verify_models 与既有客户端会看到「多出来的」别区模型；
+                # 绑定区域的 Key 不允许借 merge_realms=1 越区看到另一区模型。
+                try:
+                    merged = fetch_models_merged()
+                except Exception as exc:
+                    return self._error(502, str(exc))
+                data = self._filter_models_for_request([
+                    model_entry(mid, meta, realm=r)
+                    for mid, meta, r in merged
+                ])
+                return self._json(200, {"object": "list", "data": data,
+                                        "realm": "all", "merged": True,
+                                        "realms": ["cn", "intl"]})
             try:
                 entries = fetch_models(realm=req_realm)
             except Exception as exc:
                 return self._error(502, str(exc))
-            merge = str((query.get("merge_realms") or [""])[0]).lower() in (
-                "1", "true", "yes", "on")
-            if merge:
-                # #26 步4：两区并集（**opt-in**）。默认必须保持单区视图 ——
-                # 否则 _verify_models 与既有客户端会看到「多出来的」别区模型。
-                merged = fetch_models_merged()
-                data = [model_entry(mid, meta, realm=r)
-                        for mid, meta, r in merged]
-                return self._json(200, {"object": "list", "data": data,
-                                        "realm": "all", "merged": True,
-                                        "realms": ["cn", "intl"]})
-            data = [model_entry(mid, meta, realm=req_realm)
-                    for mid, meta in entries]
+            data = self._filter_models_for_request([
+                model_entry(mid, meta, realm=req_realm)
+                for mid, meta in entries
+            ])
             try:
                 catalog_source = qoder_catalog.snapshot_source(req_realm)
             except Exception as exc:   # 只读探针：失败也不能拖垮模型列表
@@ -15250,6 +15349,7 @@ class Handler(BaseHTTPRequestHandler):
         # chat 的出口/原因带到别的响应上。
         self.realm_used = ""
         self.realm_reason = ""
+        self.key_entry = None
         _CLIENT_CTX.key_entry = None
         # issue #56：记录客户端 IP（团队账号「是否被共用」统计用）
         try:
