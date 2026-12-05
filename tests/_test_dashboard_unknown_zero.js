@@ -31,13 +31,13 @@ function mk(){
   Object.defineProperty(el, 'innerHTML', { get(){ return el._html; }, set(v){ el._html = String(v); } });
   return el;
 }
-function run(sum, tasks){
+function run(sum, tasks, msg){
   const els = {};
-  const doc = { getElementById: (id) => (els[id] = els[id] || mk()), querySelector: () => null,
+  const doc = { getElementById: (id) => (els[id] = els[id] || mk()), querySelector: (sel) => sel === "#growthTable tbody" ? (els.growthBody = mk()) : null,
                 querySelectorAll: () => [], createElement: () => mk() };
   // renderCodePanel 与本套件无关，用空桩隔离被测单元（它只负责兑换码面板）
   const api = new Function('document', 'esc', 'renderCodePanel', FN + '; return renderGrowthTasks;')(doc, esc, () => {});
-  api({ tasks: tasks || [], summary: sum, accounts: [], mode: sum.mode || 'all' });
+  api({ tasks: tasks || [], summary: sum, accounts: [], mode: sum.mode || 'all', msg });
   return els;
 }
 // ① 正常数字
@@ -66,6 +66,12 @@ check('存在未知账号时不再声称「全部账号」', !/全部账号/.tes
 e = run({ mode: 'uid', energy: 0 });
 check('旧后端兼容：缺 credits_unknown 且 non-null → 走数字路径（不误判未知）',
   e.nrgBalance.textContent === '0' && !/未知/.test(e.nrgLabel.textContent));
+
+// #179：默认视图直接显示后端空态，并按纯文本转义。
+check('空态显示首次登录提示并转义文本',
+  run({ mode: 'all' }, [], '请先登录 <Qoder>').growthBody.innerHTML.includes('请先登录 &lt;Qoder&gt;'));
+check('旧后端空态保留原提示',
+  run({ mode: 'all' }, []).growthBody.innerHTML.includes('暂无任务或未登录账号'));
 
 // 指纹两行：**被测文件**与**套件自身**，各带 as-of（UTC）——并发编辑下先比时间戳，再谈要不要重跑
 console.log('SUITE: ' + path.basename(__filename) + ' md5=' + SUITE_MD5);

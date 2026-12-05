@@ -2377,7 +2377,7 @@ def _camp_for(uid):
                               "required_achievement_key": "", "achievement_completed": True,
                               "unavailable_reason": "REDEMPTION_CODE_OUT_OF_STOCK",
                               "placements": []}]
-    return base                    # c24：列表里没有该活动 = 无资格
+    return base                    # c24：上游未展示，不等于无资格
 
 
 A.Account.campaigns = lambda self, force=False: _camp_for(self.uid[:3])
@@ -2395,9 +2395,9 @@ finally:
 check("聚合为每个活动一行（3 个账号只出 1 行活动）",
       len(_rows24) == 1 and _rows24[0]["task_code"] == "campaign:act-cup", _rows24)
 _desc24 = _rows24[0]["description"]
-check("描述里逐账号标注：可领/名额发完/无资格",
+check("描述里逐账号标注：可领/名额发完/上游未展示",
       "可领 1/3：可领号" in _desc24 and "名额发完 1/3：补货号" in _desc24
-      and "无资格(不在定向) 1/3：无资格号" in _desc24, _desc24)
+      and "上游未展示 1/3：无资格号" in _desc24, _desc24)
 check("聚合行状态：有可领账号 -> 待领奖",
       _rows24[0]["status"] == "completed" and _rows24[0]["reward_text"] == "兑换码 ×1",
       _rows24[0])
