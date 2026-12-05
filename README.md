@@ -135,8 +135,13 @@ curl http://127.0.0.1:8790/v1/chat/completions \
 
 ## 致谢
 
-- 底层双区反代网关、COSY 协议签名与官方客户端兼容内核演进自 [qoder2api-hub](https://github.com/shuishuipingan/qoder2api-hub)（MIT License），衷心感谢原作者与所有社区贡献者。
-- 新版 Web 控制台的多页面布局与视觉交互受到 WorkBuddy Manager 的设计启发。
+衷心感谢以下优秀开源项目的作者与所有社区贡献者：
+
+- **[qoder2api-hub](https://github.com/shuishuipingan/qoder2api-hub)**（MIT License）：本项目底层双区反代网关、COSY 协议签名、设备指纹防风控与官方客户端兼容内核演进自该项目。
+- **[WorkBuddy Manager](https://github.com/ithtelab/workbuddy-manager)**（MIT License）：本项目新版 Next.js 15 暗黑 Web 控制台的多页面架构、交互设计与多语言前端基础改编自该项目。
+- **[linux-do/cdk](https://github.com/linux-do/cdk)**（MIT License）：前端设计令牌、`shadcn/ui` 组件层与悬浮导航栏组件由 WorkBuddy Manager 承袭自该项目。
+
+完整的上游版权归属与第三方许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 
@@ -144,4 +149,4 @@ curl http://127.0.0.1:8790/v1/chat/completions \
 
 本项目为独立的非官方自托管网关与管理控制台，与 Qoder 官方无任何隶属或合作关系，且使用原创图形图标，不包含任何 Qoder 官方商标或图形 Logo。本项目仅供技术研究以及个人在私有环境中使用自己合法授权的账号，不提供任何账号、密钥或额度。请严格遵守 Qoder 官方服务条款，不得用于商业转售、恶意并发等滥用行为。
 
-[MIT License](LICENSE)
+[MIT License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
