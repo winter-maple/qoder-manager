@@ -5885,7 +5885,7 @@ function renderGrowthTasks(r){
     const tb = document.querySelector("#growthTable tbody");
     if(!tb) return;
     if(!tasks.length){
-      tb.innerHTML = '<tr><td colspan="5" class="empty">暂无任务或未登录账号</td></tr>';
+      tb.innerHTML = '<tr><td colspan="5" class="empty">' + esc(r.msg || '暂无任务或未登录账号') + '</td></tr>';
       return;
     }
     tb.innerHTML = tasks.map(t => {

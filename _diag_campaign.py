@@ -151,11 +151,11 @@ def main():
               .get("source", "derived"))
         # 2) 套餐与额度
         if acc.fetch_credits().get("ok"):
-            pk = acc.credits.get("packages") or [{}, {}]
-            print("  [套餐额度] remain=%s (基础 %s/%s + 资源包 %s/%s) exceeded=%s"
-                  % (acc.credits.get("remain"), pk[0].get("remain"),
-                     pk[0].get("size"), pk[1].get("remain"),
-                     pk[1].get("size"), acc.credits.get("exceeded")))
+            print("  [套餐额度] remain=%s exceeded=%s"
+                  % (acc.credits.get("remain"), acc.credits.get("exceeded")))
+            for package in acc.credits.get("packages") or []:
+                print("      - %s: %s/%s" % (package.get("name") or "额度包",
+                                            package.get("remain"), package.get("size")))
         # 3) 活动平台
         st = acc.campaigns()
         print("  [活动平台] ok=%s show=%s claimable=%s identity=%s 条数=%d"
@@ -173,13 +173,17 @@ def main():
         if st.get("hint"):
             print("      （已知限制）%s" % st.get("hint"))
         for c in st.get("campaigns") or []:
-            print("      - %-18s %-28s %-14s +%s 成就=%s(%s)"
+            completed = c.get("achievement_completed")
+            achievement = ("已完成" if completed is True else
+                           "未完成" if completed is False else "上游未提供")
+            print("      - %-18s %-28s %-14s +%s 成就=%s(%s) 原因=%s"
                   % (c["campaign_key"], c["claim_status"], c["action_type"],
                      c["benefit"]["amount"],
                      c.get("required_achievement_key") or "-",
-                     "已完成" if c.get("achievement_completed") else "未完成"))
+                     achievement, c.get("unavailable_reason") or "-"))
         if st.get("ok") and not st.get("campaigns"):
-            print("      （列表为空：请求头/机器身份问题，或该账号不在任何活动定向内）")
+            print("      （上游未返回活动，不能据此判断资格）")
+            print("     ", A.CAMPAIGN_DESKTOP_LOGIN_HINT)
         # 4) 成就
         try:
             ach = A.http_json(A.get_realm_config(acc.realm)["openapi"]
@@ -192,15 +196,21 @@ def main():
             print("  [成就] 查询失败 %s" % str(exc)[:100])
         # 5) 判定
         daily = [c for c in st.get("campaigns") or []
-                 if c["action_type"] == "CLAIM_BENEFIT"]
-        if any(c["claim_status"] == "CLAIMABLE" for c in daily):
-            print("  [结论] 本账号在每日领取活动定向内，可在窗口内领取（网关会自动领取）。")
+                 if (c.get("benefit") or {}).get("kind") in ("", "CREDITS")
+                 and (c["action_type"] in ("", "CLAIM_BENEFIT") or c["benefit"].get("amount"))]
+        if not st.get("ok"):
+            print("  [结论] 活动查询失败：%s" % (st.get("error") or "上游未返回原因"))
+        elif any(c["claim_status"] == "CLAIMABLE" and c["action_type"] in ("", "CLAIM_BENEFIT")
+                 for c in daily):
+            print("  [结论] 上游有积分活动可领取。")
         elif any(c["claim_status"] == "CLAIMED" for c in daily):
-            print("  [结论] 本轮每日奖励已领取，等下一轮（每日 10:00 UTC+8 刷新）。")
+            print("  [结论] 上游显示积分活动已领取。")
+        elif any(A.campaign_needs_achievement(c) for c in daily):
+            print("  [结论] 有积分活动需先在官方桌面端完成指定任务。")
         elif daily:
-            print("  [结论] 有活动但未达成条件（成就未完成），需在官方桌面端完成任务。")
+            print("  [结论] 上游列出积分活动，但暂不可领取；请以上游状态及原因码为准。")
         else:
-            print("  [结论] 服务端未把本账号纳入当前活动定向（可能原因见上方常见原因①-④）。")
+            print("  [结论] 上游本次未返回积分活动，不能据此判断资格。")
     return 0
 
 
