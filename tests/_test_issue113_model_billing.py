@@ -10,12 +10,11 @@ P, A = bootstrap()
 import tempfile as _tf
 _orig_ud = P.USAGE_DIR
 P.USAGE_DIR = _tf.mkdtemp(prefix='b113-')
-declare_suite(__file__, ["qoder_proxy.py", "qoder_sign.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_sign.py"])
 import qoder_sign as S            # noqa: E402
 
 _src = io.open(os.path.join(ROOT, 'qoder_proxy.py'), encoding='utf-8').read()
 _sign = io.open(os.path.join(ROOT, 'qoder_sign.py'), encoding='utf-8').read()
-_dash = io.open(os.path.join(ROOT, 'dashboard.html'), encoding='utf-8').read()
 
 print("[#113] 客户端身份可覆盖（对齐用户自己的 CLI 版本）")
 check('COSY_CLIENT_TYPE 存在且默认 5（原行为不变）',
@@ -30,12 +29,6 @@ print("[#113] 计费自检端点")
 check('#121：自检端点已移除（不再对外承诺计费口径）',
       '/diag/model-billing' not in _src or '已移除' in _src)
 # issue #121 之后端点与面板入口都已移除，这里只保留身份覆盖相关的断言。
-
-print("[#113] 面板可见性")
-check('模型库的「自检」按钮已移除（#121）',
-      'checkModelBilling' not in _dash)
-check('不再出现 billed_mismatch 文案', 'billed_mismatch' not in _dash)
-check('最近请求的计费徽标已移除（#121）', 'billed_model' not in _dash)
 
 print("[#113] 未伪造任何身份")
 # 只允许出现在注释里（说明为什么这么做）；不允许有代码分支靠这个哨兵值绕过授权

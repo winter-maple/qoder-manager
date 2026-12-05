@@ -9,11 +9,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py"])
 
 _acc_src = io.open(os.path.join(ROOT, "qoder_accounts.py"), encoding="utf-8").read()
 _src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 
 print("[#141] 归一器：把任意额度响应拆成构成")
 _pay = {
@@ -82,13 +81,6 @@ check("summary 行带组成 / 来源 / 到期",
       '"composition": cred.get("composition") or []' in _src
       and '"source": cred.get("source") or ""' in _src
       and '"expires_at": cred.get("expires_at")' in _src)
-check("面板有「额度构成」区块", "额度构成" in _dash)
-check("面板展示四列", all(x in _dash for x in ("套餐内", "资源包", "SOTA", "共享池")))
-check("面板有自动探测按钮", "function probeCredits(" in _dash)
-check("按钮打 /credits/probe",
-      ('postJSON("/credits/probe"' in _dash) or
-      ('fetch("/credits/probe"' in _dash))
-check("挂进洞察加载链", "loadCreditsComposition(false)" in _dash)
 
 print("[#141 后续] 合计含 SOTA（修「INTL 少算 2000」）")
 _pay2 = {"userQuota": {"remaining": 0, "used": 0, "total": 0},
@@ -98,13 +90,6 @@ _n2 = A.normalize_quota_payload(_pay2, "intl")
 check("老口径只算 1800，归一后是 3800", _n2["remain"] == 3800, _n2["remain"])
 check("fetch_credits 用归一合计覆盖 remain/size",
       'remain = int(_norm.get("remain") or remain)' in _acc_src)
-
-print("[#141 后续] 构成显示在账号积分旁边")
-check("账号行渲染 composition 明细", "cred.composition" in _dash and "compLine" in _dash)
-check("四类分别展示", all(x in _dash for x in ('套餐内 "', '资源包 "', 'SOTA "', '共享 "')))
-check("带最近到期", "最近到期" in _dash)
-check("悬停显示取数端点", "取数端点：" in _dash)
-check("老网关 404 给出升级提示", "当前网关版本不支持额度探测" in _dash)
 
 print("[#141] 探测接口 GET/POST 共用同一实现（老版本 404 的教训）")
 check("有共用的 _handle_credits_probe", "def _handle_credits_probe" in _src)
@@ -139,7 +124,4 @@ print("[#141+] 探测要快（面板 Failed to fetch 的根因）")
 check("单候选超时 8s", "timeout=8, retries=0" in _acc_src)
 check("默认只试 4 个候选", "limit = 4" in _acc_src)
 check("已知来源排第一", "known = load_credits_sources" in _acc_src)
-check("面板用 AbortController 限时", "new AbortController()" in _dash)
-check("区分超时 / 404 / 网络中断",
-      "探测超时" in _dash and "not found" in _dash and "请求被中断" in _dash)
 finish()

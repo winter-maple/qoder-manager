@@ -8,11 +8,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py"])
 
 _src = io.open(os.path.join(ROOT, "qoder_accounts.py"), encoding="utf-8").read()
 _psrc = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 
 print("[credits] 端点常量（逆向 0.4.3 客户端）")
 check("credits-summary 常量存在",
@@ -81,15 +80,5 @@ check("服务端有 /accounts/credits/usage",
       'if path == "/accounts/credits/usage":' in _psrc)
 check("路由汇总 total/peak/daily 并支持 uid/realm 过滤",
       'want_uid' in _psrc and '"daily": daily' in _psrc)
-check("面板有「官方积分消耗」区块",
-      "creditUsageWrap" in _dash and "官方积分消耗" in _dash)
-check("面板渲染逐日热力图 + 账号明细表",
-      "heat-grid" in _dash and "峰值日期 / 错误" in _dash)
-check("面板有 60 秒节流（服务端另有 5 分钟缓存）",
-      "CREDIT_USAGE_AT" in _dash and "60000" in _dash)
-check("看板加载时挂钩（失败不影响主看板）",
-      "loadCreditUsage(!!force)" in _dash)
-check("渲染有签名去重（避免 issue #98 的跳动）",
-      "CREDIT_USAGE_SIG" in _dash)
 
 finish()

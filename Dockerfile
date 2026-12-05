@@ -16,6 +16,13 @@ RUN apk add --no-cache ca-certificates && \
     echo "WARN: UMID extraction failed (gateway will fall back to derived identity)"; \
     mkdir -p /build/umid
 
+FROM node:20-alpine AS web-builder
+WORKDIR /build/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build:export
+
 FROM python:3.11-alpine
 
 # Set environment
@@ -48,11 +55,11 @@ COPY qoder_proxy.py qoder_accounts.py qoder_catalog.py qoder_fingerprint.py \
      qoder_pricing.py qoder_activity.py qoder_webtools.py qoder_official_web.py qoder_web_response.py qoder_external_web.py qoder_session_cache.py \
      qoder_keepalive.py qoder_images.py qoder_cache.py qoder_admin.py qoder_routing.py qoder_logpaths.py \
      qoder_identity_guard.py qoder_traffic_guard.py qoder_http_pool.py qoder_wb_compat.py \
-     dashboard.html baseprompt.json ./
+     baseprompt.json ./
 
 # 官方模型目录快照（运行时优先读取；缺失会回退 qoder_catalog.py 内嵌冻结副本）
 COPY qoder_catalog_intl.json qoder_catalog_cn.json ./
-COPY i18n/ ./i18n/
+COPY --from=web-builder /build/web/out /app/web/out
 
 # UMID 原生组件（构建期提取；运行时 qoder_accounts.runtime_info_exe() 在
 # POSIX 下按 <repo>/umid/runtime-info 查找）。builder 提取失败时这里是空目录。

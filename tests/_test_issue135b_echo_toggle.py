@@ -8,11 +8,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "qoder_settings.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_settings.py"])
 import qoder_settings as ST        # noqa: E402
 
 _src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 
 print("[#135+] 设置层读写")
 _tmp = tempfile.mkdtemp(prefix="tem135-")
@@ -54,10 +53,6 @@ check("POST /settings/tool-echo-mode", 'if path == "/settings/tool-echo-mode":' 
 check("非法值 400", "mode must be strict or lenient" in _src)
 _route = _src[_src.index('if path == "/settings/tool-echo-mode":'):][:400]
 check("需要面板会话", "panel password required" in _route)
-check("面板有下拉框", 'id="setToolEcho"' in _dash)
-check("面板有保存函数", "function saveToolEchoMode(" in _dash or
-      "async function saveToolEchoMode(" in _dash)
-check("环境变量优先时面板给出提示", "由环境变量固定为" in _dash)
 
 print("[#139] 排队诊断端点仍可用")
 check("路由在", '"/diag/queue"' in _src)

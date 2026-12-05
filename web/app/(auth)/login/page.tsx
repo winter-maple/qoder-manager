@@ -98,7 +98,7 @@ export default function LoginPage() {
             className="h-11 w-11 rounded-2xl shadow-sm"
           />
           <div className="space-y-1">
-            <h1 className="text-lg font-semibold tracking-[-0.01em]">Qoder2API-Hub</h1>
+            <h1 className="text-lg font-semibold tracking-[-0.01em]">Qoder Manager</h1>
             <p className="text-xs text-muted-foreground">
               Qoder 双区账号池与 OpenAI / Anthropic 兼容网关
             </p>

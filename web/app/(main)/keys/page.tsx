@@ -220,7 +220,7 @@ export default function KeysPage() {
     <>
       <PageHeader
         title={t('keys.title')}
-        description="管理 Qoder2API-Hub 对外访问密钥、版本归属与模型白名单"
+        description="管理 Qoder Manager 对外访问密钥、版本归属与模型白名单"
         actions={
           <>
             {isAdmin && (
@@ -438,7 +438,7 @@ export default function KeysPage() {
           <DialogHeader>
             <DialogTitle>{editing ? t('keys.editTitle') : t('keys.createTitle')}</DialogTitle>
             <DialogDescription>
-              {editing ? '修改该 API Key 的名称、版本归属、模型白名单或备注' : '创建新的 Qoder2API-Hub 访问密钥'}
+              {editing ? '修改该 API Key 的名称、版本归属、模型白名单或备注' : '创建新的 Qoder Manager 访问密钥'}
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="max-h-[min(70vh,560px)]">

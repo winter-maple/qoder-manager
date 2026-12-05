@@ -10,10 +10,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_proxy.py"])
 
 _src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 
 print("[#129+] 系数与折算")
 check("默认系数来自实测拟合（1.069/0.086/4.277）",
@@ -74,16 +73,5 @@ P.USAGE_LOG, P.USAGE_DIR = _ol, _od
 print("[#129+] /usage/recent 每行带 credit_split")
 check("recent 里注入 credit_split",
       '_row["credit_split"] = split_credit(' in _src)
-
-print("[#129+] 面板：积分拆分列")
-check("表头有「积分拆分」", "积分拆分</th>" in _dash)
-check("有 creditSplitCell 渲染器", "function creditSplitCell(" in _dash)
-check("三段都有颜色区分（输入/缓存/输出）",
-      "color:#e08b2b" in _dash and "color:#26bb82" in _dash
-      and "color:var(--think)" in _dash)
-check("名义成本行标注「名义」", "名义</span>" in _dash)
-check("缓存字段缺失显示 ?", 'title="上游没有回报缓存字段' in _dash)
-check("悬停给出三段与合计", "非缓存输入 ' + (sp.input || 0)" in _dash)
-check("合计行也按三段拆开", "（拆分：' + splitTxt + '）" in _dash)
 
 finish()

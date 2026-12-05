@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py"])
 
 
 class FakePool:
@@ -118,14 +118,11 @@ check("#43 public() 暴露最后成功时间与刷新状态",
       and _pub.get("creditsRefreshState") == "idle"
       and _pub.get("creditsPending") is False, _pub)
 
-# ---- 静态：record_usage 打标 + main 启动 + 面板新鲜度行
+# ---- 静态：record_usage 打标 + main 启动
 _src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-_js = open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 check("#43 record_usage 里只打标（不联网）",
       "CREDITS_USAGE_REFRESHER.mark_used(account)" in _src)
 check("#43 main() 启动刷新器", "CreditsUsageRefresher(" in _src)
-check("#43 面板显示最后成功查询时间/状态",
-      "creditsUpdatedIso" in _js and "查询失败，显示旧快照" in _js)
 
 # ---- issue #40 后续：签到成功后立刻刷新余额 ----
 _http_calls = []
@@ -191,9 +188,5 @@ finally:
     A.http_json = _real_http
 check("#40 正常体清掉降级标记", _acc_dg.credits_degraded is None
       and (_acc_dg.credits or {}).get("remain") == 10)
-
-_js40 = open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
-check("#40 面板对空额度显示 0*（不是「未查询」）",
-      "空额度" in _js40 and "creditsDegraded" in _js40)
 
 finish()

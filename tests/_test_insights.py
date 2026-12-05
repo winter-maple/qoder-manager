@@ -11,7 +11,7 @@ from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_pricing.py", "qoder_activity.py",
-                         "qoder_proxy.py", "dashboard.html"])
+                         "qoder_proxy.py"])
 import qoder_pricing as PR         # noqa: E402
 import qoder_activity as AC        # noqa: E402
 
@@ -70,10 +70,5 @@ for _p in ("/pricing", "/accounts/credits/grants", "/usage/remaining",
 check("签到路由会写流水", "qoder_activity.record(" in _src)
 check("快照里带 cost_usd / unpriced",
       '"cost_usd"' in _src and '"unpriced"' in _src)
-
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
-for _fn in ("loadInsights", "renderGrants", "renderRemaining", "renderActivity"):
-    check("面板有 %s" % _fn, _fn in _dash)
-check("洞察区块已挂载", 'id="insightCards"' in _dash)
 
 finish()

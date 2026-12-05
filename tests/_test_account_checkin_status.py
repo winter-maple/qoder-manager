@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_accounts.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_accounts.py"])
 
 print("[acct] 今日签到状态")
 _acc = A.Account({"uid": "u-ck-1", "realm": "cn", "accessToken": "t"})
@@ -70,19 +70,5 @@ check("变化值可落盘并读回", _round.last_credits_delta == 100
       (_round.last_credits_delta, _round.last_credits_delta_at))
 check("to_dict 带字段",
       _round.to_dict().get("lastCreditsDelta") == 100)
-
-print("[acct] 面板渲染")
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
-check("有 checkinBadge 渲染函数", "function checkinBadge(" in _dash)
-check("有积分变化 chip 渲染函数", "function creditsDeltaChip(" in _dash)
-check("账号名旁插入签到徽标", "checkinBadge(a)" in _dash)
-check("积分列插入变化 chip", "creditsDeltaChip(a)" in _dash)
-check("徽标样式（已签到/未签到）",
-      ".ck-badge.done" in _dash and ".ck-badge.pending" in _dash)
-check("chip 样式（涨/跌）与动画",
-      ".delta-chip.up" in _dash and ".delta-chip.down" in _dash
-      and "deltaPop" in _dash)
-check("尊重 reduced-motion",
-      "prefers-reduced-motion" in _dash)
 
 finish()

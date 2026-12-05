@@ -1047,7 +1047,7 @@ export const maintenanceApi = {
     '/api/maintenance/database/compact', {}, {timeout: 600000})).data,
 };
 
-/* ── Qoder2API-Hub 原生能力接口 ────────────────────────── */
+/* ── Qoder Manager 原生能力接口 ────────────────────────── */
 export interface QoderDesktopCred {
   path: string;
   source?: string;

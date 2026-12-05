@@ -9,11 +9,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "qoder_settings.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_settings.py"])
 import qoder_settings as ST        # noqa: E402
 
 _src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 
 print("[#105] 换模型计费的记录")
 _orig_usage = dict(P._usage)
@@ -44,7 +43,6 @@ check("#121：不再写 billed_model（上游回报 auto 不携带计费信息�
 check("一致时不写 billed_model（行格式零变化）",
       "billed_model" not in _r[1], _r[1])
 check("上游没带 model 字段时不写", "billed_model" not in _r[2], _r[2])
-check("面板不再显示计费替换徽标", "billed_model" not in _dash)
 P.USAGE_DIR = _orig_dir_u
 P._usage.clear(); P._usage.update(_orig_usage)
 
@@ -110,7 +108,5 @@ check("/settings 输出 model_context",
 _route = _src[_src.index("/settings/model-context"):]
 check("POST /settings/model-context 需面板鉴权",
       "panel password required" in _route[:400])
-check("面板模型库有上下文下拉",
-      "saveModelContext" in _dash and "ctx-select" in _dash)
 
 finish()

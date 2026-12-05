@@ -72,7 +72,7 @@ import urllib.request
 BLOB_MIN_LEN = 4000                     # 长 base64 字面量阈值（字符数）
 BUNDLE_MEMBER = "package/bundle/qoder-worker-runtime.mjs"
 REGISTRY_URL = "https://registry.npmjs.org/@qoder-ai/qodercli"
-USER_AGENT = "qoder2api-hub/umid-installer"
+USER_AGENT = "qoder-manager/umid-installer"
 TARGET_FILENAME = "runtime-info"
 DEFAULT_DEST_DIRNAME = "umid"
 

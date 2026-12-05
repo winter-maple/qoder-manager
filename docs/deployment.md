@@ -75,10 +75,10 @@ docker run -d --name qoder-proxy --restart unless-stopped \
   -p 127.0.0.1:8790:8790 \
   -v "$(pwd)/accounts:/app/accounts" \
   -v "$(pwd)/usage:/app/usage" \
-  ghcr.io/shuishuipingan/qoder2api-hub:latest
+  ghcr.io/winter-maple/qoder-manager:latest
 ```
 
-**镜像 tag**（[包页面](https://github.com/shuishuipingan/qoder2api-hub/pkgs/container/qoder2api-hub)）：
+**镜像 tag**（[包页面](https://github.com/winter-maple/qoder-manager/pkgs/container/qoder-manager)）：
 
 | Tag | 含义 |
 |---|---|

@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_proxy.py"])
 
 # ---------------------------------------------------------------- 排队模式
 print("[87] 排队模式与中文原因")
@@ -88,9 +88,6 @@ check("#87 质量指标字段齐全",
            "queue_rate", "recovery", "queue_mode"]) <= set(_q), sorted(_q))
 check("#87 跳过无 account 的测试夹具行", isinstance(_q.get("requests"), int))
 check("#87 /health 暴露 quality", '"quality": quality_snapshot()' in _src)
-_dash = open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
-check("#87 面板展示首字延迟与排队率",
-      "kpiTTFT" in _dash and "loadQuality" in _dash)
 
 # ---------------------------------------------------------------- 测试隔离
 print("[87] 测试不写真实 usage 日志")

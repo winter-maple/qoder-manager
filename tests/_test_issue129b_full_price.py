@@ -10,10 +10,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_proxy.py"])
 
 _src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 
 print("[#129+] 后端：全价请求指标")
 check("阈值可配（默认 100k）", "FULL_PRICE_PROMPT_MIN" in _src)
@@ -62,17 +61,5 @@ check("占比按窗口总积分算（400/411）",
       fp.get("credit_share"))
 check("prompt 合计只含那两条", fp.get("prompt") == 300000, fp.get("prompt"))
 P.USAGE_LOG, P.USAGE_DIR = _orig_log, _orig_ud
-
-print("[#129+] 面板：卡片与渲染")
-check("区块标题「全价请求」", "全价请求" in _dash)
-check("容器 id", 'id="fullPriceWrap"' in _dash)
-check("渲染函数", "function renderFullPrice(" in _dash)
-check("无此类请求时给「前缀复用良好」的正向文案",
-      "前缀复用良好" in _dash)
-check("有请求时展示次数与积分占比",
-      "次</span>" in _dash and "占窗口积分" in _dash)
-check("给出可操作建议（保持前缀稳定/压缩历史）",
-      "保持前缀稳定" in _dash and "压缩历史" in _dash)
-check("挂进 stats 回调", "renderFullPrice(statData && statData.full_price)" in _dash)
 
 finish()

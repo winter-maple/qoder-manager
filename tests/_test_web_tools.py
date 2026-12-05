@@ -10,7 +10,7 @@ from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_webtools.py", "qoder_proxy.py",
-                         "qoder_settings.py", "dashboard.html"])
+                         "qoder_settings.py"])
 import qoder_webtools as W         # noqa: E402
 import qoder_settings as S         # noqa: E402
 
@@ -107,8 +107,5 @@ check("请求入口按开关与声明分流",
 check("轮次上限可配（QD_WEB_TOOLS_ROUNDS）",
       "QD_WEB_TOOLS_ROUNDS" in _src)
 check("开关端点存在", 'if path == "/settings/web-tools":' in _src)
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
-check("面板有开关与说明", "setWebTools" in _dash and "saveWebTools" in _dash
-      and "本地 web 工具" in _dash)
 
 finish()

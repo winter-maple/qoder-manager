@@ -5,7 +5,7 @@ from _suite_head import *
 from unittest import mock
 P,A=bootstrap()
 import qoder_routing as R
-declare_suite(__file__,['qoder_routing.py','qoder_proxy.py','dashboard.html'])
+declare_suite(__file__,['qoder_routing.py','qoder_proxy.py'])
 with tempfile.TemporaryDirectory() as directory:
  pool=A.AccountPool(directory,log=lambda *a,**k:None)
  for uid,realm in [('a','cn'),('b','cn'),('c','cn'),('i','intl')]:

@@ -5,7 +5,7 @@ from _suite_head import *
 from unittest import mock
 P,A=bootstrap()
 import qoder_agents as G
-declare_suite(__file__,['qoder_agents.py','dashboard.html'])
+declare_suite(__file__,['qoder_agents.py'])
 automatic=[cid for cid,c in G.CLIENTS.items() if c.get('mode')!='manual']
 check('catalog includes 30+ named clients',len(G.CLIENTS)>=30,len(G.CLIENTS))
 check('at least thirteen automatic harness adapters',len(automatic)>=13,automatic)
@@ -53,8 +53,4 @@ with tempfile.TemporaryDirectory() as root:
   check('repeat configuration failure restores immediate prior bytes',all(open(p,'rb').read()==data for p,data in snap.items()))
   G.restore(state,'codex',home=home)
   check('state contains no plaintext configured key','FAKE-SECRET' not in open(G._state_path(state),encoding='utf-8').read())
-html=open(os.path.join(ROOT,'dashboard.html'),encoding='utf-8').read()
-settings=html[html.index('<div id="pageSettings"'):html.index('<div id="pageSettings"')+5000]
-agents=html[html.index('<div id="pageAgents"'):html.index('<div id="pageSettings"')]
-check('API examples live only on Agents page','id="adminApiExamples"' in agents and 'id="adminApiExamples"' not in settings)
 finish()

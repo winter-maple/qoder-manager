@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py", "dashboard.html",
+declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py",
                          "docs/accounts.md"])
 
 print("[#90] 判定口径")
@@ -50,10 +50,6 @@ print("[#90] 面板与接口")
 _pub = _org.public()
 check("public() 暴露 isTeam", _pub.get("isTeam") is True)
 check("public() 暴露 orgLabel", _pub.get("orgLabel") == "示例科技")
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
-check("面板有企业徽标渲染", "function teamBadge(" in _dash)
-check("账号行插入徽标", "teamBadge(a)" in _dash)
-check("徽标样式存在", ".team-badge" in _dash)
 
 print("[#90] 登录路径兼容 camelCase")
 _src = io.open(os.path.join(ROOT, "qoder_accounts.py"), encoding="utf-8").read()

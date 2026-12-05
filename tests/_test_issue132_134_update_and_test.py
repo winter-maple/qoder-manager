@@ -7,11 +7,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_proxy.py"])
 import qoder_catalog as C          # noqa: E402
 
 _src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 
 print("[#132] /update/plan 给出权威可执行性")
 _i = _src.index('if path == "/update/plan":')
@@ -25,13 +24,6 @@ for token, why in (("QD_UPDATE_DISABLE=1", "环境变量禁用"),
                    ("QD_UPDATE_ALLOW_REMOTE=1", "非本机"),
                    ("已是最新版本", "无新版本")):
     check("阻断原因含：%s" % why, token in _seg)
-
-print("[#132] 面板按 can_apply 渲染按钮")
-check("先取 /update/plan", "getJSON('/update/plan')" in _dash)
-check("只有 can_apply 才给一键更新按钮",
-      "if(canApply){" in _dash and "applyUpdate(this)" in _dash)
-check("否则展示阻断原因 + 手动路径",
-      "无法一键更新：' + why.join" in _dash and "下载新 release 覆盖安装目录" in _dash)
 
 print("[#134] 测试默认用免费模型探活")
 check("有 _default_test_model", "def _default_test_model(" in _src)
@@ -53,13 +45,7 @@ print("[#134] 额度/排队类失败不再给账号叠冷却")
 check("112/110/10605 被排除在 note_error 之外",
       '"112" not in _detail' in _src and '"10605" not in _detail' in _src)
 
-print("[#134] 面板 toast 优先显示 hint")
-check("hint 放前面", "const _head = r.hint ?" in _dash)
-check("原文放括号里（仍可追查）",
-      "'（' + (r.error || r.status || '异常') + '）'" in _dash)
+print("[#134] 排队结果标记")
 check("排队结果带显式标记", '"queued": bool("10605" in _detail' in _seg2)
-check("排队显示为未完成而非测试失败",
-      "r.queued === true" in _dash and "_blocked ? 'warn' : 'bad'" in _dash
-      and "测试未完成: " in _dash)
 
 finish()

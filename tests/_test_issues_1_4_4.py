@@ -19,7 +19,7 @@ from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_proxy.py", "qoder_accounts.py",
-                         "qoder_anthropic.py", "dashboard.html"])
+                         "qoder_anthropic.py"])
 import qoder_anthropic as AN        # noqa: E402
 
 ROOT_SRC = os.path.join(ROOT, "qoder_proxy.py")
@@ -321,8 +321,5 @@ check("#41 原密码错返回 403（不是 401——401 会让前端弹登录）
 check("#41 校验发生在 set_panel_password 之前",
       0 <= _blk41.find("verified_panel_password_binding") < _blk41.find("set_panel_password")
       if _blk41 else False)
-_js41 = _read(os.path.join(ROOT, "dashboard.html"))
-check("#41 前端 403 不弹登录遮罩（既有契约，回归钉死）",
-      "403" in _js41 and "panelGate" in _js41)
 
 finish()

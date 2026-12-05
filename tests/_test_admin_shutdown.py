@@ -33,7 +33,7 @@ os.environ.pop("QD_SHUTDOWN_DISABLE", None)
 os.environ.pop("QD_SHUTDOWN_ALLOW_REMOTE", None)
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "dashboard.html", "docs/api.md",
+declare_suite(__file__, ["qoder_proxy.py", "docs/api.md",
                          "docs/deployment.md"])
 import qoder_settings as ST        # noqa: E402
 
@@ -215,16 +215,6 @@ check("延迟关闭在 shutdown 之前 sleep（先让响应发出去）",
       "time.sleep(delay)" in src and "server.shutdown()" in src)
 check("POST 路由在 admin 鉴权之后才处理",
       'path.startswith("/admin/")' in src and '"/admin/shutdown"' in src)
-
-dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
-check("面板有关闭网关按钮", 'id="btnShutdown"' in dash
-      and 'onclick="shutdownGateway(this)"' in dash)
-check("面板调用 /admin/shutdown 并带 confirm:true",
-      "postJSON('/admin/shutdown'" in dash and 'confirm: true' in dash)
-check("面板在不可执行时隐藏按钮（can_shutdown 门控）",
-      "info.can_shutdown" in dash and "blocked_reasons" in dash)
-check("面板会停掉轮询避免向已停进程刷请求",
-      "PANEL_TIMERS || []" in dash and "clearInterval" in dash)
 
 api = io.open(os.path.join(ROOT, "docs", "api.md"), encoding="utf-8").read()
 check("docs/api.md 记录了 /admin/shutdown", "/admin/shutdown" in api)

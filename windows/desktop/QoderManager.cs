@@ -936,7 +936,7 @@ namespace QoderManagerDesktop
             _splashTitle.Margin = new Padding(0, 0, 0, 10);
 
             _splashDetail = new Label();
-            _splashDetail.Text = "正在连接 / 启动 Qoder2API-Hub 本地网关…";
+            _splashDetail.Text = "正在连接 / 启动 Qoder Manager 本地网关…";
             _splashDetail.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Regular);
             _splashDetail.ForeColor = Color.FromArgb(160, 168, 184);
             _splashDetail.AutoSize = true;
@@ -1000,10 +1000,6 @@ namespace QoderManagerDesktop
             ToolStripMenuItem miBrowser = new ToolStripMenuItem("在浏览器中打开面板");
             miBrowser.Click += delegate { OpenUrlInBrowser(_gateway.BaseUrl + "/"); };
             menu.Items.Add(miBrowser);
-
-            ToolStripMenuItem miLegacy = new ToolStripMenuItem("打开经典看板 (/legacy)");
-            miLegacy.Click += delegate { OpenUrlInBrowser(_gateway.BaseUrl + "/legacy"); };
-            menu.Items.Add(miLegacy);
 
             ToolStripMenuItem miReload = new ToolStripMenuItem("刷新界面");
             miReload.Click += delegate
@@ -1106,7 +1102,7 @@ namespace QoderManagerDesktop
 
         private void BeginStartupSequence()
         {
-            SetSplash("正在连接 / 启动 Qoder2API-Hub 本地网关…", false);
+            SetSplash("正在连接 / 启动 Qoder Manager 本地网关…", false);
             Task.Factory.StartNew(delegate
             {
                 string err;
@@ -1212,10 +1208,8 @@ namespace QoderManagerDesktop
                 || uri.Equals(_gateway.BaseUrl, StringComparison.OrdinalIgnoreCase)
                 || uri.StartsWith(string.Format("http://localhost:{0}/", _gateway.Port), StringComparison.OrdinalIgnoreCase);
 
-            bool isLegacy = isLocal && uri.IndexOf("/legacy", StringComparison.OrdinalIgnoreCase) >= 0;
-
-            // External links (OAuth authorization, GitHub, docs) and /legacy open in default system browser
-            if (!isLocal || isLegacy)
+            // External links (OAuth authorization, GitHub, docs) open in default system browser
+            if (!isLocal)
             {
                 e.Handled = true;
                 OpenUrlInBrowser(uri);

@@ -193,7 +193,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     <div className="flex flex-col gap-4 md:gap-6">
       <PageHeader
         title={t('nav.settings')}
-        description="管理 Qoder2API-Hub 网关策略、模型价目与系统运维"
+        description="管理 Qoder Manager 网关策略、模型价目与系统运维"
       />
 
       <SectionTabs items={navItems} active={settingsTabHref(activeTab)} />
@@ -383,7 +383,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
               {canShutdown && (
                 <div className="pt-2">
                   <ConfirmDialog
-                    title="确认关闭 Qoder2API-Hub 网关？"
+                    title="确认关闭 Qoder Manager 网关？"
                     description="关闭后需通过 start-qoder-proxy.bat 或启动脚本重新拉起服务。"
                     confirmText="关闭网关"
                     destructive
@@ -411,17 +411,19 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
           {/* 5. 关于 */}
           <TabsContent value="about">
             <section className="space-y-3 rounded-[20px] bg-muted p-5 text-xs leading-6 text-muted-foreground">
-              <h2 className="text-sm font-medium text-foreground">关于 Qoder2API-Hub</h2>
+              <h2 className="text-sm font-medium text-foreground">关于 Qoder Manager</h2>
               <p>
-                后端由 <strong className="text-foreground">Qoder2API-Hub</strong>（纯 Python 零依赖双区网关）驱动，支持 OpenAI Chat Completions、Responses API 与 Anthropic Messages 三协议转换。
-              </p>
-              <p>
-                Web 控制台 UI 视觉与交互体系基于开源项目 <strong className="text-foreground">WorkBuddy Manager</strong> 深度适配改造，通过静态导出直接由本机 Python 网关托管。
+                <strong className="text-foreground">Qoder Manager</strong> 是内置纯 Python 零依赖双区反代网关与现代化 Web 控制台的一体化管理工具，支持 OpenAI Chat Completions、Responses API 与 Anthropic Messages 三协议转换。
               </p>
               <div className="flex flex-wrap gap-2 pt-2">
                 <Button variant="outline" size="sm" className="rounded-full" asChild>
-                  <a href="/legacy" target="_blank" rel="noreferrer">
-                    打开原版经典看板 (/legacy)
+                  <a href="https://github.com/winter-maple/qoder-manager" target="_blank" rel="noreferrer">
+                    GitHub 仓库 (winter-maple/qoder-manager)
+                  </a>
+                </Button>
+                <Button variant="outline" size="sm" className="rounded-full" asChild>
+                  <a href="https://github.com/winter-maple/qoder-manager/releases" target="_blank" rel="noreferrer">
+                    查看 Releases
                   </a>
                 </Button>
               </div>

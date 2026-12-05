@@ -85,7 +85,7 @@ function joinDetails(rows: CheckinResultRow[], maxItems = 2): string {
 /**
  * 将批量签到接口结果映射为准确的用户提示级别与文案。
  *
- * 原则（与旧看板 dashboard.html 的 checkinOutcome / checkinToastKind 保持一致）：
+ * 原则：
  *   · 只有真实新增积分（earned > 0 / state='claimed'）才报绿色成功；
  *   · 本轮已签到（already / already_claimed）报中性提示并附下次 10:00（UTC+8）窗口；
  *   · 上游未报错但未新增积分（no_credit）报警告并透出原因，绝不写成「签到成功」；

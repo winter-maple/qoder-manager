@@ -5,7 +5,7 @@ from _suite_head import *
 P,A=bootstrap()
 import qoder_admin as D
 from unittest import mock
-declare_suite(__file__,['qoder_admin.py','qoder_proxy.py','dashboard.html'])
+declare_suite(__file__,['qoder_admin.py','qoder_proxy.py'])
 now=1800000123
 accounts=[types.SimpleNamespace(uid='a',nickname='A',group='production',realm='cn',enabled=True,access_token='FAKE',ready=lambda:True),types.SimpleNamespace(uid='b',nickname='B',group='',realm='intl',enabled=False,access_token='FAKE',ready=lambda:False)]
 rows=[{'at':now-20,'account':'a','total_tokens':100},{'at':now-30,'account':'a','error':'failed','total_tokens':2},{'at':now-650,'account':'b','total_tokens':25},{'at':now-700,'total_tokens':10},{'at':now-7*3600,'account':'a','total_tokens':999},{'at':now+100,'account':'a'},{'at':'bad'},None]
@@ -26,10 +26,4 @@ check('empty traffic does not fabricate percentage',empty['traffic']['success_ra
 check('empty account stays null rate',all(a['success_rate'] is None for a in empty['accounts']))
 # Aggregator receives chronological and non-chronological rows identically.
 check('input ordering does not change aggregate',D.build_overview(list(reversed(rows)),accounts,now=now)==r)
-html=open(os.path.join(ROOT,'dashboard.html'),encoding='utf-8').read()
-check('official hero wire and throughput sections',['cp-heroPanel','cpLiveWire','cpTrafficChart','cpCredentialHealth','cpRuntimeRows'].count('absent')==0 and all(s in html for s in ['cp-heroPanel','cpLiveWire','cpTrafficChart','cpCredentialHealth','cpRuntimeRows']))
-check('official motion timing retained',all(s in html for s in ['/900','*.07,.36','.45s var(--ease-out-strong)','.36s var(--ease-out-strong)']))
-check('curve does not use random data','Math.random' not in html[html.index('function cpSmooth'):html.index('function cpRenderOverview')])
-check('official login dot field ported','function cpLoginField' in html and 'function cpStartLogin' in html and 'sampleDotTargets' in html)
-check('reduced-motion check retained','prefers-reduced-motion: reduce' in html)
 finish()

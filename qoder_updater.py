@@ -25,7 +25,7 @@ import threading
 import time
 import urllib.request
 
-REPO = "shuishuipingan/qoder2api-hub"
+REPO = "winter-maple/qoder-manager"
 TARBALL_URL = "https://github.com/%s/archive/refs/tags/%s.tar.gz" % (REPO, "%s")
 
 PROTECTED_TOP = {

@@ -10,7 +10,7 @@ from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py",
-                         "qoder_tasks.py", "qoder_scheduler.py", "dashboard.html"])
+                         "qoder_tasks.py", "qoder_scheduler.py"])
 
 print("[#102] 两个谓词解耦")
 _on = A.Account({"uid": "u1", "realm": "cn", "accessToken": "t", "enabled": True})
@@ -44,7 +44,6 @@ print("[#102] 三条签到路径都改了口径")
 _src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
 _tasks = io.open(os.path.join(ROOT, "qoder_tasks.py"), encoding="utf-8").read()
 _sched = io.open(os.path.join(ROOT, "qoder_scheduler.py"), encoding="utf-8").read()
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 check("面板每日签到用 checkin_eligible",
       "if a is not None and a.checkin_eligible()" in _src)
 check("批量签到/领福利 targets 用 checkin_eligible",
@@ -60,9 +59,6 @@ print("[#102] 切换接口与面板控件")
 check("有 /accounts/checkin-when-disabled 路由",
       'if path == "/accounts/checkin-when-disabled":' in _src)
 check("路由会落盘", "target.save(os.path.dirname(target.path))" in _src)
-check("面板有「仍签到」勾选",
-      "ck-when-off" in _dash and "setCheckinWhenDisabled" in _dash)
-check("只在停用行显示", "(!a.enabled)" in _dash and "仍签到" in _dash)
 
 print("[#102] 端到端：切换后保存并可读回")
 _tmp = tempfile.mkdtemp(prefix="ck102-")

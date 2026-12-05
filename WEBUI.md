@@ -1,10 +1,10 @@
-# Qoder Manager (`qoder2api-hub` + Next.js WebUI)
+# Qoder Manager
 
-基于纯 Python 零依赖双区网关 **[qoder2api-hub](https://github.com/shuishuipingan/qoder2api-hub)** 与 **[WorkBuddy Manager](https://github.com/ithtelab/workbuddy-manager)** 前端界面体系深度适配改造的控制台与反代网关一体化仓库。
+纯 Python 零依赖双区反代网关与 Next.js 现代化 Web 控制台一体化项目（[winter-maple/qoder-manager](https://github.com/winter-maple/qoder-manager)）。
 
 ## 特性亮点
 
-- **零额外 Python 运行时依赖**：新增 [qoder_wb_compat.py](qoder_wb_compat.py) 纯标准库兼容与实时遥测层，直接由 `qoder_proxy.py` 托管 `web/out/` 静态导出包，保留原版 `dashboard.html` 在 `/legacy`。
+- **零额外 Python 运行时依赖**：[qoder_wb_compat.py](qoder_wb_compat.py) 提供纯标准库 `/api/*` 适配与实时遥测层，直接由 `qoder_proxy.py` 托管 `web/out/` 静态导出包。
 - **双区账号池与精确积分构成**：支持国内版（`qoder.com.cn`）与国际版（`qoder.com`）自动探测切换，支持 OAuth 授权 / PAT 导入 / 本机桌面端凭据扫描；主余额仅统计通用可用积分（套餐内 + 资源包 + 可用共享池），SOTA / QBot 等限时活动专属积分包以 `+N 专属` 徽章与临期倒计时独立展示。
 - **完整用量、日志与测试台**：
   - 实时并发 / RPM / 3 分钟滑动序列监控；
@@ -38,7 +38,7 @@ python qoder_proxy.py --set-panel-password
 python qoder_proxy.py --host 127.0.0.1 --port 8790
 ```
 
-浏览器访问 `http://127.0.0.1:8790` 即可进入新版控制台；如需访问原版看板，可在 **「设置 → 关于」** 点击打开 `/legacy`。
+浏览器访问 `http://127.0.0.1:8790` 即可进入控制台（Windows 下也可直接运行 `QoderManager.exe` 桌面应用）。
 
 ### 3. 本地前端开发热重载（可选）
 
@@ -59,7 +59,6 @@ npm run dev
 - `usage/`、`logs/`、`qoder-proxy.pid`、`.env`
 - `web/node_modules/`、`web/.next/`、`web/out/`
 
-## 致谢与协议
+## 协议
 
-- 后端核心：[shuishuipingan/qoder2api-hub](https://github.com/shuishuipingan/qoder2api-hub)（MIT License）
-- 前端 UI 设计与组件体系改编自：[ithtelab/workbuddy-manager](https://github.com/ithtelab/workbuddy-manager)
+[MIT License](LICENSE) — 仓库地址：[winter-maple/qoder-manager](https://github.com/winter-maple/qoder-manager)

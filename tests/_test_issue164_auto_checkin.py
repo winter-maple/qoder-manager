@@ -6,7 +6,7 @@ sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *
 P,A=bootstrap()
 import qoder_scheduler as S
-declare_suite(__file__,["qoder_scheduler.py","dashboard.html","docs/accounts.md"])
+declare_suite(__file__,["qoder_scheduler.py","docs/accounts.md"])
 class Event:
     def __init__(self,cancel=False):self.stopped=False;self.cancel=cancel;self.waits=[]
     def wait(self,seconds):
@@ -62,7 +62,4 @@ with tempfile.TemporaryDirectory(prefix="q164-") as tmp:
         scheduler.enabled=False;scheduler.log("fixture pause")
     restored=S.Scheduler(pool)
     check("pause persisted after restart",restored.enabled is False)
-source=open(os.path.join(ROOT,"dashboard.html"),encoding="utf-8").read()
-check("panel clearly names automatic checkin","自动签到 / Token 保活" in source)
-check("panel explains daily times and running requirement","自动签到默认每日 09:00 / 21:00" in source and "网关需保持运行" in source)
 finish()

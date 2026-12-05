@@ -13,7 +13,7 @@ from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_accounts.py", "qoder_settings.py",
-                         "qoder_proxy.py", "dashboard.html"])
+                         "qoder_proxy.py"])
 import qoder_settings as S         # noqa: E402
 
 # ---------------------------------------------------------------- 账号备注
@@ -50,12 +50,5 @@ _seg = _src.split('if path == "/accounts/note":')[1][:2500]
 check("#69 备注端点要求面板会话", "_panel_ok()" in _seg)
 check("#69 备注端点保存到磁盘", ".save(ACCOUNTS_DIR)" in _seg)
 check("#69 备注长度受限（120）", "[:120]" in _seg)
-
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
-check("#69 账号行显示备注", "a.note" in _dash and "editAccountNote" in _dash)
-check("#69 账号「备注」按钮存在", "备注</button>" in _dash)
-check("#69 Key 编辑表单有备注输入", "editKeyNote_" in _dash)
-check("#69 Key 保存带 note", "note: (row.note || '').trim()" in _dash)
-check("#69 Key 卡片显示备注", "row.note ?" in _dash)
 
 finish()

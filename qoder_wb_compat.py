@@ -1,8 +1,8 @@
-"""WorkBuddy-Manager WebUI compatibility adapter for Qoder2API-Hub.
+"""Qoder Manager WebUI API adapter.
 
 Zero external dependencies (Python standard library only).
 Translates `/api/*` endpoints expected by the Next.js static dashboard (`web/out`)
-onto Qoder2API-Hub's native runtime state, account pool, usage JSONL, pricing,
+onto Qoder Manager's native runtime state, account pool, usage JSONL, pricing,
 catalog, scheduler, tasks, agents, and settings — without fabricating data.
 """
 import collections
@@ -561,25 +561,23 @@ def _guess_mime(filepath):
 
 def should_serve_webui_get(px, handler, path):
     """Decide whether a GET path should be served from Next.js `web/out` before
-    falling through to legacy qoder_proxy JSON/API routes.
+    falling through to backend JSON/API routes.
 
     Disambiguates overlapping paths like `/accounts`, `/logs`, `/tasks`,
     `/models`, `/settings`, `/agents`:
       - Browser HTML navigations carry `Accept: text/html` and no `X-Panel-Token`,
         or Next.js trailing-slash routes like `/accounts/`, `/settings/system/`.
-      - Legacy JSON/API fetches (from `/legacy` dashboard or curl/tests) carry
-        `X-Panel-Token` or `Accept: */*` without `text/html`.
+      - Direct JSON/API fetches (curl/tests) carry `X-Panel-Token` or
+        `Accept: */*` without `text/html`.
     """
     if not has_built_webui(px):
         return False
     p = str(path or "/")
-    if p == "/legacy":
-        return False
     if p.startswith("/api/") or p.startswith("/v1/") or p.startswith("/admin/") or p.startswith("/panel/"):
         return False
     if p.startswith("/_next/") or p.startswith("/favicon/") or p == "/favicon.ico":
         return True
-    if p in ("/", "/dashboard", "/dashboard/", "/login", "/login/",
+    if p in ("/", "/dashboard", "/dashboard/", "/ui", "/ui/", "/login", "/login/",
              "/keys", "/keys/", "/stats", "/stats/", "/playground", "/playground/"):
         return True
     # Exported Next.js RSC payload files (`*.txt`) inside web/out
@@ -617,7 +615,7 @@ def serve_static(px, handler, path):
 
     rel = clean.lstrip("/")
     candidates = []
-    if not rel:
+    if not rel or rel in ("ui", "ui/"):
         candidates.append("index.html")
     else:
         candidates.append(rel)
@@ -1155,7 +1153,7 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
         "models": models,
         "source": "tencent" if models else "none",
         "source_label": "Qoder 官方目录 (%s)" % qr.upper(),
-        "via": "qoder2api-hub",
+        "via": "qoder-manager",
         "errors": errors,
         "cached": cached,
         "cache_age": cache_age,
@@ -2212,7 +2210,7 @@ def handle_api(px, handler, method, path, query):
             handler._json(200, {
                 "items": [{
                     "id": None,
-                    "name": "Qoder2API-Hub",
+                    "name": "Qoder Manager",
                     "base_url": "http://127.0.0.1:%s" % getattr(px, "PORT", 8790),
                     "has_key": bool(px.API_KEY or keys),
                     "api_key_masked": (px.API_KEY[:4] + "******") if px.API_KEY else "",
@@ -2226,12 +2224,12 @@ def handle_api(px, handler, method, path, query):
             })
             return True
         if method == "POST":
-            _detail_error(handler, 400, "Qoder2API-Hub 内置统一双区账号池，无需额外添加外部上游分组")
+            _detail_error(handler, 400, "Qoder Manager 内置统一双区账号池，无需额外添加外部上游分组")
             return True
 
     if re.match(r"^/api/upstreams/[^/]+(?:/probe)?$", path):
         if path.endswith("/probe") and method == "POST":
-            handler._json(200, {"ok": True, "message": "内置 Qoder2API-Hub 网关在线"})
+            handler._json(200, {"ok": True, "message": "内置 Qoder Manager 网关在线"})
             return True
         if method in ("PATCH", "DELETE"):
             _detail_error(handler, 400, "默认内置上游分组不支持修改或删除")
@@ -2287,7 +2285,7 @@ def handle_api(px, handler, method, path, query):
         return True
 
     if path == "/api/restart" and method == "POST":
-        handler._json(200, {"ok": True, "message": "Qoder2API-Hub 配置均已热生效，无需重启"})
+        handler._json(200, {"ok": True, "message": "Qoder Manager 配置均已热生效，无需重启"})
         return True
 
     # ── 4. Accounts ───────────────────────────────────────────────────────
@@ -2382,7 +2380,7 @@ def handle_api(px, handler, method, path, query):
             "accounts": accs,
             "pool_synced": len(accs),
             "pool_available": True,
-            "upstream": {"id": None, "name": "Qoder2API-Hub", "is_default": True},
+            "upstream": {"id": None, "name": "Qoder Manager", "is_default": True},
             "auth_dir": px.ACCOUNTS_DIR,
             "manageable": True,
         })
@@ -2807,7 +2805,7 @@ def handle_api(px, handler, method, path, query):
                 })
                 return True
             if action == "move" and method == "POST":
-                _detail_error(handler, 400, "Qoder2API-Hub 使用统一双区账号池，暂不支持跨分组移动")
+                _detail_error(handler, 400, "Qoder Manager 使用统一双区账号池，暂不支持跨分组移动")
                 return True
             if action == "clear-cooling" and method == "POST":
                 acc.clear_error()
@@ -3635,16 +3633,17 @@ def handle_api(px, handler, method, path, query):
                 info = {
                     "latest": latest_ver,
                     "has_update": lat_t > cur_t,
-                    "url": str(rel.get("url") or "https://github.com/shuishuipingan/qoder2api-hub/releases"),
+                    "url": str(rel.get("url") or "https://github.com/winter-maple/qoder-manager/releases"),
                     "error": "",
                     "notes": "",
                 }
             except Exception as exc:
+                is_no_release = getattr(exc, "code", None) == 404
                 info = {
                     "latest": px.VERSION,
                     "has_update": False,
-                    "url": "https://github.com/shuishuipingan/qoder2api-hub/releases",
-                    "error": str(exc)[:200],
+                    "url": "https://github.com/winter-maple/qoder-manager/releases",
+                    "error": "" if is_no_release else str(exc)[:200],
                     "notes": "",
                 }
             with _UPDATE_CACHE_LOCK:
@@ -3658,13 +3657,13 @@ def handle_api(px, handler, method, path, query):
             "manager": {
                 "current": px.VERSION, "latest": latest, "has_update": has_upd,
                 "error": str(info.get("error") or ""),
-                "url": str(info.get("url") or "https://github.com/shuishuipingan/qoder2api-hub/releases"),
+                "url": str(info.get("url") or "https://github.com/winter-maple/qoder-manager/releases"),
                 "assets_ready": True, "release_notes": str(info.get("notes") or "")[:2000],
-                "repo": "shuishuipingan/qoder2api-hub",
+                "repo": "winter-maple/qoder-manager",
             },
             "upstream": {
                 "current": px.VERSION, "latest": px.VERSION, "has_update": False,
-                "error": "", "date": "", "subject": "", "repo": "shuishuipingan/qoder2api-hub",
+                "error": "", "date": "", "subject": "", "repo": "winter-maple/qoder-manager",
             },
             "has_any": has_upd,
         })

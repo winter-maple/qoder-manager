@@ -10,7 +10,7 @@ from _suite_head import bootstrap, check, finish, declare_suite
 P, A = bootstrap()
 import qoder_tasks as T
 
-declare_suite(__file__, ["qoder_accounts.py", "qoder_tasks.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_accounts.py", "qoder_tasks.py"])
 
 
 def account(uid="fixture", realm="cn", nickname="重复昵称"):

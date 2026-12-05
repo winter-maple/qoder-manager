@@ -1,12 +1,12 @@
-<h1 align="center">Qoder2API-Hub</h1>
+<h1 align="center">Qoder Manager</h1>
 
 <p align="center">
-  把 Qoder 国内版（qoder.com.cn）与国际版（qoder.com）封装成 OpenAI / Anthropic 兼容接口的多账号网关
+  把 Qoder 国内版（qoder.com.cn）与国际版（qoder.com）封装成 OpenAI / Anthropic 兼容接口的多账号网关与管理控制台
 </p>
 
 <p align="center">
-  <a href="https://github.com/shuishuipingan/qoder2api-hub/releases"><img src="https://img.shields.io/github/v/release/shuishuipingan/qoder2api-hub?style=flat-square" alt="Release"></a>
-  <a href="https://github.com/shuishuipingan/qoder2api-hub/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/shuishuipingan/qoder2api-hub/tests.yml?branch=main&style=flat-square&label=tests" alt="Tests"></a>
+  <a href="https://github.com/winter-maple/qoder-manager/releases"><img src="https://img.shields.io/github/v/release/winter-maple/qoder-manager?style=flat-square" alt="Release"></a>
+  <a href="https://github.com/winter-maple/qoder-manager/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/winter-maple/qoder-manager/tests.yml?branch=main&style=flat-square&label=tests" alt="Tests"></a>
   <img src="https://img.shields.io/badge/Python-3.9+-blue?style=flat-square" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/dependencies-zero-ff69b4?style=flat-square" alt="Zero dependencies">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT"></a>
@@ -30,8 +30,14 @@
 需要 Python 3.9+ 或 Docker。先获取代码：
 
 ```bash
-git clone https://github.com/shuishuipingan/qoder2api-hub.git
-cd qoder2api-hub
+git clone https://github.com/winter-maple/qoder-manager.git
+cd qoder-manager
+```
+
+首次从源码启动前，构建前端控制台静态产物（Docker 镜像会在构建期自动完成）：
+
+```bash
+cd web && npm ci && npm run build:export && cd ..
 ```
 
 然后选一种方式启动：
@@ -91,29 +97,10 @@ curl http://127.0.0.1:8790/v1/chat/completions \
 | [开发与测试](docs/development.md) | 模块结构、测试、维护脚本 |
 | [更新日志](CHANGELOG.md) | 各版本变更 |
 
-## 🔗 相关：多平台合集面板
-
-如果你同时在用别的 AI 编程平台账号，可以看看这块合集面板：
-
-**[WorkBuddy2API Panel](https://github.com/xu20060420fan-cell/workbuddy2api-trae-qoder-minimax-panel)**
-
-同样支持 **Qoder**（每日额度按账号轮转领取、凭证自动续期），另外还统管 **WorkBuddy / CodeBuddy / Trae / MiniMax / 豆包 Doubao / 华为云 CodeArts 码道**，全部账号共用一个 OpenAI 兼容网关。
-
-## 赞助商
-
-> 目前还没有赞助商。想出现在这里，联系 **zhang8586201314@gmail.com**
-
 ---
-
-## 致谢
-
-- [mmqz/cpa-multi-plugins](https://github.com/mmqz/cpa-multi-plugins)：双区常量表、OAuth 设备授权与 PAT 交换、COSY 签名与自定义 Base64、签到与保活排程
-- [Liki4/qodercli2api](https://github.com/Liki4/qodercli2api)：OAuth 与推理协议的逆向记录（PKCE、deviceToken / jobToken、SSE 信封）
-- [Sliverkiss/workbuddy2api](https://github.com/Sliverkiss/workbuddy2api)：设备指纹派生（`derive_id`）、整点排程、DeepSeek 思维链回填
-- WorkBuddy2API-Hub：本项目架构、看板交互与功能矩阵的蓝本
 
 ## 免责声明
 
-本项目是非官方的自托管网关，仅供技术研究，以及个人在私有环境中使用自己合法授权的账号。本项目不提供任何账号或额度。请遵守 Qoder 官方服务条款，不得用于商业转售、恶意并发等滥用行为。
+本项目是非官方的自托管网关与管理控制台，仅供技术研究，以及个人在私有环境中使用自己合法授权的账号。本项目不提供任何账号或额度。请遵守 Qoder 官方服务条款，不得用于商业转售、恶意并发等滥用行为。
 
 [MIT License](LICENSE)

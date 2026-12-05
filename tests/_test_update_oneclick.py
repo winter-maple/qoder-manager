@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_updater.py", "qoder_proxy.py", "dashboard.html"])
+declare_suite(__file__, ["qoder_updater.py", "qoder_proxy.py"])
 import qoder_updater as U          # noqa: E402
 
 
@@ -130,14 +130,6 @@ check("支持 QD_UPDATE_DISABLE 禁用", "QD_UPDATE_DISABLE" in _src)
 check("更新后自动重启（按原 argv）",
       "schedule_restart(_LAUNCH_ARGV" in _src and "_LAUNCH_ARGV = list(sys.argv)" in _src)
 check("GET /update/plan 预检存在", 'if path == "/update/plan":' in _src)
-
-# ---------------------------------------------------------------- 面板接线
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
-check("面板有「一键更新」按钮", "applyUpdate(this)" in _dash and "一键更新" in _dash)
-check("面板调用 /update/apply", "'/update/apply'" in _dash)
-check("更新后轮询 /health 并自动刷新",
-      "waitForRestart" in _dash and "location.reload()" in _dash)
-check("更新前有确认提示", "confirm(" in _dash.split("function applyUpdate")[1][:400])
 check("schedule_restart 无 argv 时返回 False", U.schedule_restart([]) is False)
 
 finish()

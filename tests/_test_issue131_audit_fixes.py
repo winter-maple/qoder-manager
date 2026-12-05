@@ -10,13 +10,12 @@ from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_proxy.py", "qoder_accounts.py", "qoder_webtools.py",
-                         "qoder_settings.py", "dashboard.html"])
+                         "qoder_settings.py"])
 import qoder_settings as ST        # noqa: E402
 import qoder_webtools as WT        # noqa: E402
 
 _src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
 _acc_src = io.open(os.path.join(ROOT, "qoder_accounts.py"), encoding="utf-8").read()
-_dash = io.open(os.path.join(ROOT, "dashboard.html"), encoding="utf-8").read()
 
 print("[#131-1] Key 白名单与备注不再被保存链清空")
 _tmp = tempfile.mkdtemp(prefix="i131-")
@@ -30,8 +29,6 @@ check("设置视图回显 models", _src_has)
 check("设置视图回显 note", '"note": entry.get("note") or ""' in _src)
 check("保存时区分「未提交」与「显式空列表」",
       'if "models" in item:' in _src and 'models_val = _prev.get("models")' in _src)
-check("前端载荷带上 models（缺省时序列化会丢掉该字段）",
-      "models: Array.isArray(row.models) ? row.models.slice() : undefined" in _dash)
 
 print("[#131-2] Web 工具入口也要过模型前置检查")
 _i = _src.index("def _handle_web_tools")

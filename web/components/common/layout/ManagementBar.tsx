@@ -15,7 +15,6 @@ import {
   User,
   LogOut as LogOutIcon,
   ShieldAlert as ShieldAlertIcon,
-  Link2,
   FolderGit2,
   ChevronRight,
   Pin as PinIcon,
@@ -682,7 +681,7 @@ export function ManagementBar() {
                                 {me.username}
                               </div>
                               <div className="truncate text-xs text-muted-foreground">
-                                Qoder2API-Hub
+                                Qoder Manager
                               </div>
                               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                                 <Badge variant="secondary" className="h-5 rounded-full px-2 text-[10px]">
@@ -820,37 +819,15 @@ export function ManagementBar() {
                   <div className="space-y-2">
                     <div className="text-[11px] font-medium text-muted-foreground">{t('profile.quickLinks')}</div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <a
-                        href="/legacy"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
-                      >
-                        <div className="flex items-center gap-2">
-                          <Link2 className="size-3.5 text-foreground/60" />
-                          <span className="text-xs font-medium text-foreground">经典看板 (/legacy)</span>
-                        </div>
-                      </a>
                       <Link
-                        href="https://github.com/shuishuipingan/qoder2api-hub"
+                        href="https://github.com/winter-maple/qoder-manager"
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
                       >
                         <div className="flex items-center gap-2">
                           <FolderGit2 className="size-3.5 text-foreground/60" />
-                          <span className="text-xs font-medium text-foreground">qoder2api-hub</span>
-                        </div>
-                      </Link>
-                      <Link
-                        href="https://github.com/ithtelab/workbuddy-manager"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
-                      >
-                        <div className="flex items-center gap-2">
-                          <Users className="size-3.5 text-foreground/60" />
-                          <span className="text-xs font-medium text-foreground">{t('profile.uiReference')}</span>
+                          <span className="text-xs font-medium text-foreground">qoder-manager</span>
                         </div>
                       </Link>
                       <Link

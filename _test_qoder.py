@@ -399,16 +399,6 @@ check("qmodel_38max is_free=true still carries promotion (peak 0.5 / valley 0.2)
       (me_freeflag.get("is_free"), me_freeflag.get("price_factor_peak"),
        me_freeflag.get("price_factor_valley")))
 
-# 看板分支顺序回归：promo 分支必须在 0 价分支之前
-_dash = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "dashboard.html"), encoding="utf-8").read()
-_i_promo = _dash.find("if(promo && valley != null)")
-_i_free = _dash.find("valley === 0")
-check("dashboard: promotion branch BEFORE free branch (highlight no longer swallowed)",
-      0 <= _i_promo < _i_free, {"promo": _i_promo, "free": _i_free})
-check("dashboard: is_free no longer triggers the 0.00x branch",
-      "m.is_free || valley === 0" not in _dash)
-
 print()
 print("[11] transient upstream errors (418/provider_error) — retry not punish")
 import time as _time_for_11
@@ -2544,13 +2534,6 @@ check("账号面板 /accounts/checkin 只做每日签到，且间隔传 CHECKIN_
       and ("CHECKIN_MIN_GAP = %r" % P.CHECKIN_MIN_GAP) in _src25)
 check("签到与福利中心 /tasks/run 仍是全量领取",
       "run_batch_checkin(targets, gap=1.0)" in _src25)
-_dash25 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "dashboard.html"), encoding="utf-8").read()
-check("按钮文案：领取全部福利 / 仅领 Pro 福利包",
-      ">领取全部福利<" in _dash25 and ">仅领 Pro 福利包<" in _dash25
-      and "一键签到领积分" not in _dash25)
-check("领取全部福利 = 活动全量 + Pro 福利包（run + travel）",
-      'postJSON("/tasks/run"' in _dash25 and 'postJSON("/tasks/travel"' in _dash25)
 
 print()
 print("[26] PR#7 合并回归：信封层 403(10605 排队) -> 账号冷却 + 解绑 + 轮换")
@@ -3925,171 +3908,11 @@ check("#37·结构化交互：on 模式下回读守卫仍独立生效（同一�
 _dd_pre = "我先看看：" + _M33[:9]
 _dd_rest = _M33[9:] + "\n" + _CALLS34
 _t, _tc, _fn = _run34([_f33(_dd_pre), _f33(_dd_rest), _f33("", "stop")])
-print()
-print("[36] issue #20：签到结果文案分流（前端离线仿真：node 抽取 dashboard.html）")
-import shutil as _sh36
-import subprocess as _sp36
-import tempfile as _tf36
-
-_NODE36 = _sh36.which("node")
-if not _NODE36:
-    for _cand36 in (r"C:\Users\shuishui\AppData\Local\nvm\v24.19.0\node.exe",):
-        if os.path.isfile(_cand36):
-            _NODE36 = _cand36
-            break
-_DASH36 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
-_JS36 = r"""
-const fs = require('fs');
-const html = fs.readFileSync(process.env.DASH36, 'utf-8');
-// 页面现在有多个 <script> 块（head 主题脚本 + body 主脚本）——只取第一个会
-// 抽到主题脚本而拿不到 fmtNextCheckin（#52 曾因此误报 missing）。取全部块拼接。
-const blocks = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]);
-const script = blocks.join('\n');
-const s = script.indexOf('function fmtNextCheckin(x){');
-const e = script.indexOf('async function doCheckin(btn){');
-let pure = (s >= 0 && e > s) ? script.slice(s, e) : '';
-const MUT = process.env.MUTATE36 === '1';
-if (MUT) {
-  pure = 'function fmtNextCheckin(x){ return ""; }'
-       + ' function checkinOutcome(x){ const nm = x.nickname || String(x.uid||"").slice(0,6) || "账号";'
-       + ' return {state:"claimed", name: nm, text: nm + ": 签到成功"}; }'
-       + ' function checkinToastKind(rows){ return "ok"; }'
-       + ' function checkinToastText(rows){ return "每日签到: 签到成功"; }';
-}
-if (!pure) { console.log(JSON.stringify({missing:true})); process.exit(0); }
-const api = new Function(pure + '\nreturn {fmtNextCheckin:fmtNextCheckin,'
-  + ' checkinOutcome:checkinOutcome, checkinToastKind:checkinToastKind,'
-  + ' checkinToastText:checkinToastText};')();
-
-const NOTE = '10-05 10:00（UTC+8）';
-const CASES = {
-  claimed_new:   {uid:'aaa111', ok:true, claimed:['每日领 100'], earned_credit:100,
-                  message:'活动领取成功 +100 Credits（每日领 100）',
-                  next_available_at:1791123600, next_available_note:NOTE},
-  idle_with_msg: {uid:'bbb222', ok:true, claimed:[], message:'今日活动奖励已领取',
-                  next_available_at:1791123600, next_available_note:NOTE},
-  idle_no_msg:   {uid:'ccc333', ok:true, claimed:[],
-                  next_available_at:1791123600, next_available_note:NOTE},
-  idle_at_only:  {uid:'eee555', ok:true, claimed:[], next_available_at:1791123600},
-  fail_msg_only: {uid:'ddd444', ok:false, error:'', message:'token 已过期，请重新登录'},
-  legacy_credit: {uid:'fff666', ok:true, earned_credit:100, msg:''},
-  legacy_none:   {uid:'ggg777', ok:true, earned_credit:0, msg:''},
-};
-// kind 的判据是「已处理 row 的 state」，因此这里必须传 checkinOutcome 的产物
-const C_OK  = api.checkinOutcome({uid:'a1', ok:true, claimed:['活动A'], message:'到账'});
-const C_IDL = api.checkinOutcome({uid:'b2', ok:true, claimed:[], message:'已领',
-                                  next_available_note:NOTE});
-const C_FAIL= api.checkinOutcome({uid:'c3', ok:false, error:'失败原因'});
-const KIND_CASES = {
-  all_claimed: [C_OK],
-  claimed_plus_idle: [C_OK, C_IDL],
-  all_idle: [C_IDL],
-  fail_plus_idle: [C_FAIL, C_IDL],
-  all_fail: [C_FAIL],
-  empty_rows: [],
-};
-const out = {pure:true, cases:{}, kinds:{}};
-for (const k of Object.keys(CASES)) out.cases[k] = api.checkinOutcome(CASES[k]);
-for (const k of Object.keys(KIND_CASES)) {
-  out.kinds[k] = {kind: api.checkinToastKind(KIND_CASES[k]),
-                  text: api.checkinToastText(KIND_CASES[k])};
-}
-console.log(JSON.stringify(out));
-"""
-if not _NODE36:
-    skip("issue #20 前端分流仿真（本机无 node）", "node not found")
-else:
-    _dir36 = _tf36.mkdtemp(prefix="qd-js36-")
-    _jsf36 = os.path.join(_dir36, "probe.js")
-    with open(_jsf36, "w", encoding="utf-8") as _fh36:
-        _fh36.write(_JS36)
-
-    def _run36_tz(tz=None, mutate=False):
-        _env36 = dict(os.environ)
-        _env36["DASH36"] = _DASH36
-        _env36["MUTATE36"] = "1" if mutate else "0"
-        if tz:
-            _env36["TZ"] = tz
-        _r36 = _sp36.run([_NODE36, _jsf36], capture_output=True, text=True,
-                         encoding="utf-8", env=_env36, timeout=60)
-        try:
-            return json.loads((_r36.stdout or "").strip().splitlines()[-1])
-        except Exception:
-            return {"missing": True,
-                    "err": ((_r36.stderr or _r36.stdout or "")[:200])}
-
-    _b36 = _run36_tz()
-    check("#52 前端：能抽到分流纯函数组（fmtNextCheckin/checkinOutcome/"
-          "checkinToastKind/checkinToastText）",
-          isinstance(_b36, dict) and _b36.get("pure") is True,
-          json.dumps(_b36, ensure_ascii=False)[:200])
-    if isinstance(_b36, dict) and _b36.get("pure"):
-        _cs36 = _b36.get("cases") or {}
-        _ks36 = _b36.get("kinds") or {}
-
-        def _txt36(_k):
-            return str((_cs36.get(_k) or {}).get("text") or "")
-
-        def _st36(_k):
-            return (_cs36.get(_k) or {}).get("state")
-
-        check("#52 前端·claimed 非空 → state=claimed 且文案含服务端 message",
-              _st36("claimed_new") == "claimed"
-              and "活动领取成功 +100 Credits" in _txt36("claimed_new"),
-              (_st36("claimed_new"), _txt36("claimed_new")[:90]))
-        check("#52 前端·claimed 空（有 message）→ **不含「签到成功」** 且带下次可签到",
-              _st36("idle_with_msg") != "claimed"
-              and "签到成功" not in _txt36("idle_with_msg")
-              and "10-05 10:00" in _txt36("idle_with_msg"),
-              (_st36("idle_with_msg"), _txt36("idle_with_msg")[:110]))
-        check("#52 前端·claimed 空（无 message）→ 兜底文案 + 下次可签到",
-              _st36("idle_no_msg") != "claimed"
-              and "签到成功" not in _txt36("idle_no_msg")
-              and "本次没有新增积分" in _txt36("idle_no_msg")
-              and "10-05 10:00" in _txt36("idle_no_msg"),
-              (_st36("idle_no_msg"), _txt36("idle_no_msg")[:110]))
-        check("#52 前端·ok=false 只有 message → state=failed、文案含 message、非 undefined",
-              _st36("fail_msg_only") == "failed"
-              and "token 已过期" in _txt36("fail_msg_only")
-              and "undefined" not in _txt36("fail_msg_only"),
-              (_st36("fail_msg_only"), _txt36("fail_msg_only")[:110]))
-        check("#52 前端·旧字段兜底（earned_credit>0、无 claimed）→ 视为到账且含 +100",
-              _st36("legacy_credit") == "claimed" and "100" in _txt36("legacy_credit"),
-              (_st36("legacy_credit"), _txt36("legacy_credit")[:90]))
-        check("#52 前端·旧字段兜底（earned_credit=0）→ 不得出现「签到成功」",
-              _st36("legacy_none") != "claimed"
-              and "签到成功" not in _txt36("legacy_none"),
-              (_st36("legacy_none"), _txt36("legacy_none")[:90]))
-        _at36 = _txt36("idle_at_only")
-        check("#52 前端·note 缺失时用 next_available_at 兜底格式化（含 UTC+8 标注）",
-              "（UTC+8）" in _at36 and "-" in _at36 and _at36 != _txt36("idle_no_msg"),
-              _at36[:110])
-        _b36u = _run36_tz("UTC")
-        _b36n = _run36_tz("America/New_York")
-        check("#52 前端·时区无关：TZ=UTC / America/New_York / 默认 三份输出逐字节一致",
-              json.dumps(_b36u, ensure_ascii=False, sort_keys=True)
-              == json.dumps(_b36n, ensure_ascii=False, sort_keys=True)
-              == json.dumps(_b36, ensure_ascii=False, sort_keys=True),
-              ((_b36u.get("cases") or {}).get("idle_at_only", {}).get("text"),
-               (_b36n.get("cases") or {}).get("idle_at_only", {}).get("text")))
-        for _k36, _want36 in (("all_claimed", "ok"), ("claimed_plus_idle", "ok"),
-                              ("all_idle", "warn"), ("fail_plus_idle", "warn"),
-                              ("all_fail", "bad"), ("empty_rows", "warn")):
-            check("#52 前端·toast kind（%s）→ %s" % (_k36, _want36),
-                  (_ks36.get(_k36) or {}).get("kind") == _want36,
-                  (_k36, (_ks36.get(_k36) or {}).get("kind")))
-        _bm36 = _run36_tz(None, mutate=True)
-        _mt36 = str(((_bm36.get("cases") or {}).get("idle_with_msg") or {}).get("text") or "")
-        check("#52 能红证据：把分流改回「ok 就写死签到成功」→ claimed 空的两条断言必红",
-              "签到成功" in _mt36, _mt36[:80])
-    else:
-        skip("issue #20 前端分流断言（抽不到纯函数组）",
-             json.dumps(_b36, ensure_ascii=False)[:140])
-    _sh36.rmtree(_dir36, ignore_errors=True)
 
 print()
 print("[37] issue #20 后端：下次可签到窗口（next_checkin_window）边界 + 时区无关")
 import datetime as _dt37
+import subprocess as _sp36
 _UTC8_37 = _dt37.timezone(_dt37.timedelta(hours=8))
 
 

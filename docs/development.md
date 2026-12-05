@@ -21,7 +21,8 @@
 | `qoder_agents.py` | 智能体一键配置；也可以作为独立的 CLI 运行 |
 | `qoder_fingerprint.py` | 按 UID 派生设备指纹（`derive_id`） |
 | `baseprompt.json` | 官方推理请求体模板 |
-| `dashboard.html` | 单文件 Web 看板 |
+| `qoder_wb_compat.py` | WebUI `/api/*` 适配与静态托管层 |
+| `web/` | Next.js 现代化 Web 控制台源码（`npm run build:export` 输出到 `web/out/`） |
 
 ## 测试
 
