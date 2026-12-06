@@ -11,6 +11,7 @@
   3. 未知模型 -> 不计价（面板显示 —，绝不猜数字）
 """
 import json
+import math
 import os
 
 # USD / 1M tokens: (输入未命中, 输入缓存命中, 输出)
@@ -59,11 +60,17 @@ def load_overrides(usage_dir):
     for key, val in data.items():
         try:
             if isinstance(val, dict):
-                out[_norm(key)] = (float(val.get("in", 0)),
-                                   float(val.get("cached", val.get("in", 0))),
-                                   float(val.get("out", 0)))
+                raw_vals = (val.get("in", 0), val.get("cached", val.get("in", 0)), val.get("out", 0))
             elif isinstance(val, (list, tuple)) and len(val) == 3:
-                out[_norm(key)] = tuple(float(x) for x in val)
+                raw_vals = tuple(val)
+            else:
+                continue
+            if any(isinstance(x, bool) for x in raw_vals):
+                continue
+            nums = tuple(float(x) for x in raw_vals)
+            if not all(math.isfinite(x) and x >= 0 for x in nums):
+                continue
+            out[_norm(key)] = nums
         except Exception:
             continue
     return out

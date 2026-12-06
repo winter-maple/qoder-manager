@@ -1877,6 +1877,25 @@ def usage_log_path():
     return os.path.join(d, "usage.jsonl")
 
 
+def _canonical_usage_model_key(model, realm=None):
+    """Normalize model names/aliases/case/provider-prefix to a stable daily-quota key."""
+    raw = str(model or "").strip()
+    if not raw:
+        return ""
+    try:
+        import qoder_catalog as _qc
+        resolved = _qc.resolve_upstream_key(raw, realm=realm)
+        if resolved and str(resolved).strip():
+            raw = str(resolved).strip()
+    except Exception:
+        pass
+    if "/" in raw:
+        tail = raw.rsplit("/", 1)[-1].strip()
+        if tail:
+            raw = tail
+    return raw.lower()
+
+
 def fold_daily_usage(log_path=None, day=None, max_lines=200000):
     """折叠「当日、按 uid」的 token / credit（只读本地 usage.jsonl，**不联网**）。
 
@@ -1924,7 +1943,8 @@ def fold_daily_usage(log_path=None, day=None, max_lines=200000):
             continue
         out["tokens"][uid] = out["tokens"].get(uid, 0) + tokens
         out["credits"][uid] = round(out["credits"].get(uid, 0.0) + credit, 6)
-        model = str(row.get("model") or "")
+        raw_model = str(row.get("upstream_model_key") or row.get("model") or "")
+        model = _canonical_usage_model_key(raw_model, realm=row.get("realm") or None)
         if model:
             per = out["model_tokens"].setdefault(uid, {})
             per[model] = per.get(model, 0) + tokens
@@ -1960,10 +1980,12 @@ def _is_fake_ip(ip):
 
 def _host_boundary_violation(ip, allow_local):
     """True when the resolved/IP address must be refused."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     if ip.is_loopback:
         return not allow_local
     if (ip.is_private or ip.is_reserved or ip.is_link_local
-            or ip.is_multicast or ip.is_unspecified):
+            or ip.is_multicast or ip.is_unspecified or not ip.is_global):
         return True
     return False
 
@@ -2531,6 +2553,7 @@ class Account(object):
         self.daily_credits_today = None
         self.model_daily_token_limit = 0    # G4 单模型当日 token（<=0 关）
         self.model_daily_tokens = {}        # {model: tokens}
+        self._daily_usage_day = ""          # 当日计数所属自然日（YYYY-MM-DD，用于跨日安全清零）
         self.free_models = frozenset()      # 目录 is_free 名单（与守卫同批推送，R3）
         self.expiring_window_days = 0       # R7：即将过期窗口（天），默认 0 = 关
         self.balance_until = 0.0            # 402 停放（时钟 = UTC+8 每日 10:00，R5）
@@ -3013,10 +3036,39 @@ class Account(object):
         except (TypeError, ValueError):
             return False
 
+    def _daily_usage_stale(self):
+        day = getattr(self, "_daily_usage_day", "")
+        return bool(day) and day != time.strftime("%Y-%m-%d")
+
+    def note_daily_usage(self, tokens=0, credit=0.0, model=None, day=None):
+        """Record an incremental same-day usage update in memory so daily guards fire immediately."""
+        today = str(day or time.strftime("%Y-%m-%d"))[:10]
+        try:
+            t = max(0, int(tokens or 0))
+        except (TypeError, ValueError):
+            t = 0
+        try:
+            c = max(0.0, float(credit or 0.0))
+        except (TypeError, ValueError):
+            c = 0.0
+        mkey = _canonical_usage_model_key(model, realm=self.realm) if model else ""
+        with _QUOTA_LOCK:
+            if self._daily_usage_day and self._daily_usage_day != today:
+                self.daily_tokens_today = 0
+                self.daily_credits_today = 0.0
+                self.model_daily_tokens = {}
+            self._daily_usage_day = today
+            self.daily_tokens_today = int(self.daily_tokens_today or 0) + t
+            self.daily_credits_today = round(float(self.daily_credits_today or 0.0) + c, 6)
+            if mkey and t > 0:
+                if not isinstance(self.model_daily_tokens, dict):
+                    self.model_daily_tokens = {}
+                self.model_daily_tokens[mkey] = int(self.model_daily_tokens.get(mkey) or 0) + t
+
     def daily_limit_blocked(self):
         """G2 当日 token 总额。计数 None = 未折叠 -> fail-open（R2）。"""
         limit = self.daily_token_limit
-        if not limit or limit <= 0:
+        if not limit or limit <= 0 or self._daily_usage_stale():
             return False
         used = self.daily_tokens_today
         if used is None:
@@ -3033,7 +3085,7 @@ class Account(object):
     def credit_limit_reached(self):
         """G3a 当日 credit 总额（账号级事实，与模型无关）。"""
         limit = self.daily_credit_limit
-        if not limit or limit <= 0:
+        if not limit or limit <= 0 or self._daily_usage_stale():
             return False
         used = self.daily_credits_today
         if used is None:
@@ -3050,35 +3102,46 @@ class Account(object):
         return self.credit_limit_reached()
 
     def model_token_limit_blocked(self, model=None):
-        """G4 单模型当日 token 额。"""
+        """G4 单模型当日 token 额（按规范模型键汇总与查表，防别名/大小写/前缀绕过）。"""
         limit = self.model_daily_token_limit
-        if not limit or limit <= 0 or not model:
+        if not limit or limit <= 0 or not model or self._daily_usage_stale():
             return False
         per = self.model_daily_tokens
-        if not isinstance(per, dict):
+        if not isinstance(per, dict) or not per:
             return False
-        used = per.get(model)
-        if used is None:
+        target = _canonical_usage_model_key(model, realm=self.realm)
+        if not target:
+            return False
+        total = 0
+        matched = False
+        for k, v in list(per.items()):
+            if k == target or k == model or _canonical_usage_model_key(k, realm=self.realm) == target:
+                try:
+                    total += int(v or 0)
+                    matched = True
+                except (TypeError, ValueError):
+                    continue
+        if not matched:
             return False
         try:
-            return int(used) >= int(limit)
+            return int(total) >= int(limit)
         except (TypeError, ValueError):
             return False
 
     def blocked_model_names(self):
         """当前超额的模型名集合（只服务日志：状态翻转才打印）。"""
         limit = self.model_daily_token_limit
-        if not limit or limit <= 0 \
+        if not limit or limit <= 0 or self._daily_usage_stale() \
                 or not isinstance(self.model_daily_tokens, dict):
             return set()
-        out = set()
-        for name, used in self.model_daily_tokens.items():
+        agg = {}
+        for name, used in list(self.model_daily_tokens.items()):
+            mkey = _canonical_usage_model_key(name, realm=self.realm) or str(name)
             try:
-                if int(used) >= int(limit):
-                    out.add(name)
+                agg[mkey] = agg.get(mkey, 0) + int(used or 0)
             except (TypeError, ValueError):
                 continue
-        return out
+        return {mkey for mkey, total in agg.items() if total >= int(limit)}
 
     def soonest_expiring_days(self, now=None):
         """「还有余额、最早到期」的积分包剩余天数；无法判断返回 None。
@@ -5306,11 +5369,13 @@ class AccountPool(object):
                 for a in accounts:
                     a.free_models = names
             if usage is not None:
+                day = str(usage.get("day") or time.strftime("%Y-%m-%d"))[:10]
                 tokens = usage.get("tokens") or {}
                 credits = usage.get("credits") or {}
                 per_model = usage.get("model_tokens") or {}
                 for a in accounts:
                     uid = a.uid
+                    a._daily_usage_day = day
                     a.daily_tokens_today = int(tokens.get(uid, 0) or 0)
                     a.daily_credits_today = float(credits.get(uid, 0) or 0)
                     a.model_daily_tokens = dict(per_model.get(uid) or {})

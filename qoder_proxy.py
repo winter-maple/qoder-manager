@@ -221,10 +221,12 @@ def _is_fake_ip(ip):
 
 def _host_boundary_violation(ip, allow_local):
     """True when the resolved/IP address must be refused."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     if ip.is_loopback:
         return not allow_local
     if (ip.is_private or ip.is_reserved or ip.is_link_local
-            or ip.is_multicast or ip.is_unspecified):
+            or ip.is_multicast or ip.is_unspecified or not ip.is_global):
         return True
     return False
 
@@ -1048,6 +1050,18 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
         else:
             _mark_usage_summary_dirty()
     _persist_usage(row, summary, "usage persist failed")
+    # 同步更新内存当日计数，使 daily_token/credit/model 护栏立即生效（无需等待 30min 折叠）
+    try:
+        if acc is not None and callable(getattr(acc, "note_daily_usage", None)):
+            _quota_model = row.get("upstream_model_key") or row.get("model") or model
+            acc.note_daily_usage(
+                tokens=fields.get("total_tokens", 0),
+                credit=fields.get("credit", 0.0),
+                model=_quota_model,
+                day=str(row.get("iso") or "")[:10] or None,
+            )
+    except Exception:
+        pass
     # issue #43：把「这个号刚被用过」告诉余额刷新器（**只打标，不联网**）。
     # 打标失败绝不能影响记账/响应，所以整段吞异常。
     try:
@@ -6417,20 +6431,27 @@ def _sse_normalize_tool_call_indices(frames):
                     wire_index = call_position
                 call_id = call.get("id")
                 call_id = call_id if isinstance(call_id, str) and call_id.strip() else ""
+                fn = call.get("function")
+                call_name = fn.get("name") if isinstance(fn, dict) else ""
+                call_name = call_name.strip() if isinstance(call_name, str) and call_name.strip() else ""
                 slot = state["ids"].get(call_id) if call_id else None
                 if slot is None:
                     slot = state["active"].get(wire_index)
                     if slot is not None and call_id and slot["id"] and slot["id"] != call_id:
                         slot = None
+                    elif slot is not None and not call_id and call_name and slot.get("named"):
+                        slot = None
                 if slot is None:
                     normalized_index = wire_index
                     if normalized_index in state["slots"]:
                         normalized_index = max(state["slots"], default=-1) + 1
-                    slot = {"index": normalized_index, "id": call_id}
+                    slot = {"index": normalized_index, "id": call_id, "named": bool(call_name)}
                     state["slots"][normalized_index] = slot
                 if call_id:
                     slot["id"] = call_id
                     state["ids"][call_id] = slot
+                if call_name:
+                    slot["named"] = True
                 state["active"][wire_index] = slot
                 if call.get("index") != slot["index"] or isinstance(call.get("index"), bool):
                     call["index"] = slot["index"]
@@ -6932,15 +6953,37 @@ def _sse_recover_dsml(frames, allowed_names=None):
             hold = _dsml_tail_hold(piece)
             body = piece[:len(piece) - len(hold)] if hold else piece
             if "DSML" in body:
+                extra_frame = _strip_content_and_finish(payload)
+                if extra_frame is not None:
+                    yield ("data: " + json.dumps(extra_frame, ensure_ascii=False)
+                           + "\n\n").encode("utf-8")
+                if fin:
+                    finish = (_strip_content_for_finish(payload), fin)
                 buf = body
                 tail = hold
                 continue
             if body:
                 payload2 = _chunk_with_content(payload, body)
+                if hold and fin:
+                    payload2["choices"][0]["finish_reason"] = None
+                    finish = (_strip_content_for_finish(payload), fin)
                 yield ("data: " + json.dumps(payload2, ensure_ascii=False)
                        + "\n\n").encode("utf-8")
+            else:
+                extra_frame = _strip_content_and_finish(payload)
+                if extra_frame is not None:
+                    yield ("data: " + json.dumps(extra_frame, ensure_ascii=False)
+                           + "\n\n").encode("utf-8")
+                if fin:
+                    finish = (_strip_content_for_finish(payload), fin)
             tail = hold
             continue
+        extra_frame = _strip_content_and_finish(payload)
+        if extra_frame is not None:
+            yield ("data: " + json.dumps(extra_frame, ensure_ascii=False)
+                   + "\n\n").encode("utf-8")
+        if fin:
+            finish = (_strip_content_for_finish(payload), fin)
         buf += piece
 
     if buf:
@@ -7087,6 +7130,8 @@ def _sse_guard_nameless_tool_calls(frames):
       · 流结束仍无名 -> 明确协议失败，绝不降级为正常 stop。
     """
     pending = {}
+    wire_to_idx = {}
+    id_to_idx = {}
 
     for raw in frames:
         text = (raw.decode("utf-8", "replace")
@@ -7117,15 +7162,31 @@ def _sse_guard_nameless_tool_calls(frames):
         for tc in tcs:
             if not isinstance(tc, dict):
                 continue
-            idx = tc.get("index")
-            idx = idx if isinstance(idx, int) else 0
+            wire_idx = tc.get("index")
+            wire_idx = wire_idx if isinstance(wire_idx, int) and not isinstance(wire_idx, bool) else 0
             fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
             name = str(fn.get("name") or "")
             args = fn.get("arguments") or ""
-            slot = pending.setdefault(idx, {"id": "", "type": tc.get("type"),
-                                            "name": "", "args": [], "opened": False})
-            if tc.get("id"):
-                slot["id"] = str(tc["id"])
+            tc_id = str(tc.get("id") or "").strip()
+            if tc_id and tc_id in id_to_idx:
+                idx = id_to_idx[tc_id]
+                slot = pending[idx]
+            else:
+                idx = wire_to_idx.get(wire_idx, wire_idx)
+                slot = pending.get(idx)
+                if slot is not None and slot["opened"] and (
+                    (tc_id and slot["id"] and tc_id != slot["id"])
+                    or (not tc_id and name)
+                ):
+                    idx = max(pending, default=-1) + 1
+                    slot = None
+            if slot is None:
+                slot = pending.setdefault(idx, {"id": "", "type": tc.get("type"),
+                                                "name": "", "args": [], "opened": False})
+            wire_to_idx[wire_idx] = idx
+            if tc_id:
+                slot["id"] = tc_id
+                id_to_idx[tc_id] = idx
             if name:
                 slot["name"] = name
             if not slot["name"]:
@@ -7133,9 +7194,12 @@ def _sse_guard_nameless_tool_calls(frames):
                 continue
             if not slot["opened"]:
                 slot["opened"] = True
+                if not slot["id"]:
+                    slot["id"] = _new_id("call_")
+                id_to_idx[slot["id"]] = idx
                 forwarded.append({
                     "index": idx,
-                    "id": slot["id"] or _new_id("call_"),
+                    "id": slot["id"],
                     "type": slot["type"] or "function",
                     "function": {"name": slot["name"],
                                  "arguments": "".join(slot["args"]) + args},
@@ -7193,14 +7257,12 @@ def _tool_tag_tail_hold(text):
 
 
 def _strip_content_for_finish(payload):
-    """Return a shallow copy of payload with delta.content removed while keeping finish_reason."""
+    """Return a shallow copy of payload with delta cleared while keeping finish_reason."""
     out = dict(payload)
     choices = list(payload.get("choices") or [])
     if choices and isinstance(choices[0], dict):
         first = dict(choices[0])
-        delta = dict(first.get("delta") or {})
-        delta.pop("content", None)
-        first["delta"] = delta
+        first["delta"] = {}
         choices[0] = first
         out["choices"] = choices
     return out
@@ -16077,8 +16139,8 @@ class Handler(BaseHTTPRequestHandler):
                                 continue
                             # issue #71：排队耗尽 -> 先试另一区（同一模型、区域级排队），
                             # 仍不行再转成 429 + Retry-After，而不是把 403 丢给客户端。
-                            _alt71 = ("" if self.headers.get("X-Realm") else
-                                      _alt_realm_ready(req_realm, model))
+                            _alt71 = ("" if (req_realm or self.headers.get("X-Realm")) else
+                                      _alt_realm_ready(usage_ctx.get("realm") or req_realm, model))
                             if (_envelope_queue_wait(exc) > 0 and _alt71
                                     and not _switched71):
                                 log("queue exhausted -> failing over to %s (issue #71)"
@@ -16796,8 +16858,8 @@ class Handler(BaseHTTPRequestHandler):
                                 continue
                             # issue #71：排队耗尽 -> 先试另一区（同一模型、区域级排队），
                             # 仍不行再转成 429 + Retry-After，而不是把 403 丢给客户端。
-                            _alt71 = ("" if self.headers.get("X-Realm") else
-                                      _alt_realm_ready(req_realm, model))
+                            _alt71 = ("" if (req_realm or self.headers.get("X-Realm")) else
+                                      _alt_realm_ready(usage_ctx.get("realm") or req_realm, model))
                             if (_envelope_queue_wait(exc) > 0 and _alt71
                                     and not _switched71):
                                 log("queue exhausted -> failing over to %s (issue #71)"

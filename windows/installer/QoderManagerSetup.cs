@@ -195,6 +195,100 @@ namespace QoderManagerSetup
                 || File.Exists(Path.Combine(installDir, "qoder_proxy.py"));
         }
 
+        public static bool ValidateInstallDir(string rawDir, out string error)
+        {
+            error = "";
+            if (string.IsNullOrWhiteSpace(rawDir))
+            {
+                error = "安装目录不能为空。";
+                return false;
+            }
+            string full;
+            try
+            {
+                full = Path.GetFullPath(rawDir.Trim()).TrimEnd('\\', '/');
+            }
+            catch (Exception ex)
+            {
+                error = "安装目录路径无效：" + ex.Message;
+                return false;
+            }
+            if (string.IsNullOrEmpty(full))
+            {
+                error = "安装目录路径无效。";
+                return false;
+            }
+            string root = (Path.GetPathRoot(full) ?? "").TrimEnd('\\', '/');
+            if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+            {
+                error = "不能直接安装到磁盘根目录（" + full + "\\），请选择专用子目录（例如 " + Path.Combine(full + "\\", "QoderManager") + "）。";
+                return false;
+            }
+
+            Environment.SpecialFolder[] blockedFolders = new[]
+            {
+                Environment.SpecialFolder.Windows,
+                Environment.SpecialFolder.System,
+                Environment.SpecialFolder.SystemX86,
+                Environment.SpecialFolder.ProgramFiles,
+                Environment.SpecialFolder.ProgramFilesX86,
+                Environment.SpecialFolder.CommonProgramFiles,
+                Environment.SpecialFolder.UserProfile,
+                Environment.SpecialFolder.Desktop,
+                Environment.SpecialFolder.DesktopDirectory,
+                Environment.SpecialFolder.Personal,
+                Environment.SpecialFolder.ApplicationData,
+                Environment.SpecialFolder.LocalApplicationData,
+                Environment.SpecialFolder.CommonApplicationData,
+                Environment.SpecialFolder.StartMenu,
+                Environment.SpecialFolder.Programs
+            };
+            foreach (Environment.SpecialFolder sf in blockedFolders)
+            {
+                try
+                {
+                    string sp = (Environment.GetFolderPath(sf) ?? "").TrimEnd('\\', '/');
+                    if (!string.IsNullOrEmpty(sp) && string.Equals(full, sp, StringComparison.OrdinalIgnoreCase))
+                    {
+                        error = "不能直接安装到系统或用户根目录（" + full + "），请选择专用子目录（例如 " + Path.Combine(full, "QoderManager") + "）。";
+                        return false;
+                    }
+                }
+                catch { }
+            }
+            try
+            {
+                string tmpRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\', '/');
+                if (string.Equals(full, tmpRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "不能直接安装到系统临时目录根目录，请选择专用子目录。";
+                    return false;
+                }
+            }
+            catch { }
+
+            if (Directory.Exists(full) && !IsExistingInstall(full))
+            {
+                try
+                {
+                    using (IEnumerator<string> en = Directory.EnumerateFileSystemEntries(full).GetEnumerator())
+                    {
+                        if (en.MoveNext())
+                        {
+                            error = "目标目录已包含其他文件且不是现有的 Qoder Manager 安装目录。为避免覆盖或卸载误删其他文件，请选择空目录或专用子目录（例如 " + Path.Combine(full, "QoderManager") + "）。";
+                            return false;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    error = "无法检查目标目录内容：" + ex.Message;
+                    return false;
+                }
+            }
+            return true;
+        }
+
         public static string GenerateStrongPassword(int length)
         {
             const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*-_";
@@ -429,8 +523,52 @@ namespace QoderManagerSetup
             }
         }
 
-        private static void WriteUninstallerAndRegistry(string installDir, long estimatedKb)
+        private static void WriteInstallManifest(string installDir, ICollection<string> relFiles)
         {
+            string manifestPath = Path.Combine(installDir, "install-manifest.txt");
+            HashSet<string> entries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (File.Exists(manifestPath))
+            {
+                try
+                {
+                    foreach (string rawLine in File.ReadAllLines(manifestPath, Encoding.UTF8))
+                    {
+                        string prev = (rawLine ?? "").Trim().Replace('/', '\\').TrimStart('\\');
+                        if (string.IsNullOrEmpty(prev)) continue;
+                        if (prev.StartsWith("accounts\\", StringComparison.OrdinalIgnoreCase)
+                            || prev.StartsWith("logs\\", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(prev, "uninstall.ps1", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (File.Exists(Path.Combine(installDir, prev)))
+                            entries.Add(prev);
+                    }
+                }
+                catch { }
+            }
+            if (relFiles != null)
+            {
+                foreach (string rel in relFiles)
+                {
+                    string norm = (rel ?? "").Trim().Replace('/', '\\').TrimStart('\\');
+                    if (string.IsNullOrEmpty(norm)) continue;
+                    if (norm.StartsWith("accounts\\", StringComparison.OrdinalIgnoreCase)
+                        || norm.StartsWith("logs\\", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(norm, "uninstall.ps1", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    entries.Add(norm);
+                }
+            }
+            entries.Add("Uninstall.cmd");
+            entries.Add("install-manifest.txt");
+
+            List<string> sorted = new List<string>(entries);
+            sorted.Sort(StringComparer.OrdinalIgnoreCase);
+            File.WriteAllLines(manifestPath, sorted.ToArray(), new UTF8Encoding(false));
+        }
+
+        private static void WriteUninstallerAndRegistry(string installDir, long estimatedKb, ICollection<string> installedFiles)
+        {
+            WriteInstallManifest(installDir, installedFiles);
             string uninstallPs1 = Path.Combine(installDir, "uninstall.ps1");
             string uninstallCmd = Path.Combine(installDir, "Uninstall.cmd");
 
@@ -460,12 +598,29 @@ if (-not $Silent) {
     $KeepData = ($dataAns -eq [System.Windows.Forms.DialogResult]::Yes)
 }
 
-# Stop running processes inside this install directory
-$norm = $InstallDir.TrimEnd('\','/')
+# Stop running processes strictly inside this install directory (with path boundary check)
+$norm = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\','/')
+$normPrefix = $norm + '\'
+
+function Test-PathBoundaryMatch([string]$text, [string]$needle) {
+    if ([string]::IsNullOrEmpty($text) -or [string]::IsNullOrEmpty($needle)) { return $false }
+    $pos = 0
+    while ($pos -lt $text.Length) {
+        $idx = $text.IndexOf($needle, $pos, [System.StringComparison]::OrdinalIgnoreCase)
+        if ($idx -lt 0) { return $false }
+        $leftOk = ($idx -eq 0) -or ($text[$idx - 1] -in @('""', '''', '=', ' ', ""`t""))
+        $after = $idx + $needle.Length
+        $rightOk = ($after -ge $text.Length) -or ($text[$after] -in @('\', '/', '""', '''', ' ', ""`t""))
+        if ($leftOk -and $rightOk) { return $true }
+        $pos = $idx + 1
+    }
+    return $false
+}
+
 Get-CimInstance Win32_Process | Where-Object {
     $_.Name -in @('QoderManager.exe','python.exe','pythonw.exe') -and (
-        ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($norm, [System.StringComparison]::OrdinalIgnoreCase)) -or
-        ($_.CommandLine -and $_.CommandLine.IndexOf($norm, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($normPrefix, [System.StringComparison]::OrdinalIgnoreCase)) -or
+        (Test-PathBoundaryMatch $_.CommandLine $norm)
     )
 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 Start-Sleep -Milliseconds 500
@@ -473,25 +628,73 @@ Start-Sleep -Milliseconds 500
 # Remove shortcuts & startup key
 $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Qoder Manager.lnk'
 $startMenuLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Qoder Manager.lnk'
-if (Test-Path $desktopLnk) { Remove-Item $desktopLnk -Force }
-if (Test-Path $startMenuLnk) { Remove-Item $startMenuLnk -Force }
+if (Test-Path -LiteralPath $desktopLnk) { Remove-Item -LiteralPath $desktopLnk -Force }
+if (Test-Path -LiteralPath $startMenuLnk) { Remove-Item -LiteralPath $startMenuLnk -Force }
 Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'QoderManager' -ErrorAction SilentlyContinue
 Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\QoderManager' -Recurse -Force -ErrorAction SilentlyContinue
 
-# Remove program files (preserve accounts/logs if requested)
-Get-ChildItem -LiteralPath $InstallDir -Force | ForEach-Object {
-    if ($KeepData -and ($_.Name -in @('accounts','logs'))) { return }
-    if ($_.Name -eq 'uninstall.ps1') { return }
-    Remove-Item -LiteralPath $_.FullName -Recurse -Force
+# Remove only files owned by Qoder Manager (manifest-driven; never wipes unrelated files)
+$manifestPath = Join-Path $norm 'install-manifest.txt'
+$trackedDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+    Get-Content -LiteralPath $manifestPath -Encoding UTF8 | ForEach-Object {
+        $rel = ($_ -as [string]).Trim()
+        if ([string]::IsNullOrEmpty($rel) -or $rel -ieq 'uninstall.ps1') { return }
+        if ($rel.StartsWith('accounts\', [System.StringComparison]::OrdinalIgnoreCase) -or
+            $rel.StartsWith('logs\', [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        $full = [System.IO.Path]::GetFullPath((Join-Path $norm $rel))
+        if (-not $full.StartsWith($normPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        if (Test-Path -LiteralPath $full -PathType Leaf) {
+            Remove-Item -LiteralPath $full -Force
+        }
+        $p = [System.IO.Path]::GetDirectoryName($full)
+        while ($p -and $p.StartsWith($normPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            [void]$trackedDirs.Add($p)
+            $p = [System.IO.Path]::GetDirectoryName($p)
+        }
+    }
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        Remove-Item -LiteralPath $manifestPath -Force
+    }
+} else {
+    foreach ($d in @('python','desktop-runtime','web')) {
+        $dp = Join-Path $norm $d
+        if (Test-Path -LiteralPath $dp -PathType Container) { Remove-Item -LiteralPath $dp -Recurse -Force }
+    }
+    foreach ($f in @('QoderManager.exe','Uninstall.cmd','baseprompt.json','qoder_catalog_cn.json','qoder_catalog_intl.json','start-qoder-proxy.bat','stop-qoder-proxy.bat','allow-firewall.bat','README.md','WEBUI.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md')) {
+        $fp = Join-Path $norm $f
+        if (Test-Path -LiteralPath $fp -PathType Leaf) { Remove-Item -LiteralPath $fp -Force }
+    }
+    Get-ChildItem -LiteralPath $norm -Filter 'qoder_*.py' -File | Remove-Item -Force
+    Get-ChildItem -LiteralPath $norm -Filter '_*.py' -File | Remove-Item -Force
+}
+
+$pycacheDir = Join-Path $norm '__pycache__'
+if (Test-Path -LiteralPath $pycacheDir -PathType Container) {
+    Remove-Item -LiteralPath $pycacheDir -Recurse -Force
 }
 
 if (-not $KeepData) {
-    $cmd = ""timeout /t 2 /nobreak >nul & rmdir /s /q `""$InstallDir`""""
-    Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $cmd -WindowStyle Hidden
-} else {
-    $cmd = ""timeout /t 1 /nobreak >nul & del /f /q `""$InstallDir\uninstall.ps1`""""
-    Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', $cmd -WindowStyle Hidden
+    foreach ($dataDir in @('accounts','logs','usage')) {
+        $dp = Join-Path $norm $dataDir
+        if (Test-Path -LiteralPath $dp -PathType Container) {
+            Remove-Item -LiteralPath $dp -Recurse -Force
+        }
+    }
 }
+
+# Remove emptied program subdirectories bottom-up
+$trackedDirs | Sort-Object Length -Descending | ForEach-Object {
+    if ((Test-Path -LiteralPath $_ -PathType Container) -and -not (Get-ChildItem -LiteralPath $_ -Force | Select-Object -First 1)) {
+        Remove-Item -LiteralPath $_ -Force
+    }
+}
+
+# Self-delete uninstall.ps1 and remove $InstallDir ONLY if completely empty
+$escapedDir = $norm.Replace('''', '''''')
+$escapedPs1 = (Join-Path $norm 'uninstall.ps1').Replace('''', '''''')
+$cleanupCmd = ""Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$escapedPs1' -Force -ErrorAction SilentlyContinue; if ((Test-Path -LiteralPath '$escapedDir' -PathType Container) -and -not (Get-ChildItem -LiteralPath '$escapedDir' -Force | Select-Object -First 1)) { Remove-Item -LiteralPath '$escapedDir' -Force -ErrorAction SilentlyContinue }""
+Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile', '-WindowStyle', 'Hidden', '-Command', $cleanupCmd -WindowStyle Hidden
 
 if (-not $Silent) {
     $tail = if ($KeepData) { ""`r`n已保留账号与日志目录：$InstallDir\accounts"" } else { '' }
@@ -582,9 +785,10 @@ if (-not $Silent) {
 
         public static void RunInstall(InstallOptions opts, Action<int, string> onProgress, Action<string> onLog)
         {
+            string dirError;
+            if (!ValidateInstallDir(opts.InstallDir, out dirError))
+                throw new ArgumentException(dirError);
             string dir = Path.GetFullPath((opts.InstallDir ?? "").Trim());
-            if (string.IsNullOrEmpty(dir))
-                throw new ArgumentException("安装目录不能为空");
 
             bool isUpgrade = IsExistingInstall(dir);
             onProgress(5, isUpgrade ? "准备升级已有安装…" : "准备安装目录…");
@@ -602,6 +806,7 @@ if (-not $Silent) {
 
             onProgress(18, "正在解压程序文件与内置 Python 运行时…");
             long totalExtractedBytes = 0;
+            HashSet<string> installedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string rootWithSep = dir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
                 ? dir
                 : (dir + Path.DirectorySeparatorChar);
@@ -650,6 +855,11 @@ if (-not $Silent) {
                         {
                             src.CopyTo(dst);
                         }
+                        if (!normRel.StartsWith("accounts/", StringComparison.OrdinalIgnoreCase)
+                            && !normRel.StartsWith("logs/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            installedFiles.Add(rel.TrimStart(Path.DirectorySeparatorChar));
+                        }
                         totalExtractedBytes += entry.Length;
 
                         if (idx == total || idx % 15 == 0)
@@ -687,7 +897,7 @@ if (-not $Silent) {
             {
                 Native.NotifyShellIconsChanged();
             }
-            WriteUninstallerAndRegistry(dir, totalExtractedBytes / 1024);
+            WriteUninstallerAndRegistry(dir, totalExtractedBytes / 1024, installedFiles);
             onLog("已写入卸载入口（可在 Windows「设置 → 应用」中一键卸载）。");
 
             onProgress(100, "安装完成！");
@@ -1942,9 +2152,11 @@ if (-not $Silent) {
             if (_finished) { Close(); return; }
 
             string dir = (_txtDir.Text ?? "").Trim();
-            if (string.IsNullOrEmpty(dir))
+            string dirError;
+            if (!InstallerCore.ValidateInstallDir(dir, out dirError))
             {
-                MessageBox.Show(this, "请先选择有效的安装目录。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, dirError, "安装目录不安全", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                _txtDir.Focus();
                 return;
             }
 

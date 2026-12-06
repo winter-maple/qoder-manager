@@ -13,10 +13,12 @@ import email.policy
 import email.utils
 import http.cookies
 import json
+import math
 import mimetypes
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 import urllib.error
@@ -2383,25 +2385,104 @@ def _build_pricing_info(px):
 # ---------------------------------------------------------------------------
 
 class BadRequestBody(ValueError):
-    """Raised when an HTTP request body has invalid Content-Length or malformed JSON."""
+    """Raised when an HTTP request body has invalid Content-Length, oversized payload, or malformed JSON."""
+
+    def __init__(self, message, status=400, close_connection=False):
+        super().__init__(message)
+        self.status = int(status or 400)
+        self.close_connection = bool(close_connection)
+
+
+def _header_ci(handler, name):
+    hdrs = getattr(handler, "headers", None)
+    if not hdrs:
+        return None
+    val = hdrs.get(name)
+    if val is not None:
+        return val
+    target = name.lower()
+    try:
+        for k, v in hdrs.items():
+            if str(k).lower() == target:
+                return v
+    except Exception:
+        pass
+    return None
+
+
+def _close_handler_conn(handler):
+    if hasattr(handler, "close_connection"):
+        handler.close_connection = True
+
+
+def _read_chunked_bytes(handler, max_bytes):
+    """Decode a Transfer-Encoding: chunked request body with a hard byte cap."""
+    chunks = []
+    total = 0
+    while True:
+        line = handler.rfile.readline(65536)
+        if not line:
+            _close_handler_conn(handler)
+            raise BadRequestBody("incomplete chunked request body", status=400, close_connection=True)
+        size_field = line.split(b";", 1)[0].strip()
+        if not size_field:
+            continue
+        try:
+            size = int(size_field, 16)
+        except ValueError:
+            _close_handler_conn(handler)
+            raise BadRequestBody("invalid chunked transfer size", status=400, close_connection=True)
+        if size < 0:
+            _close_handler_conn(handler)
+            raise BadRequestBody("negative chunked transfer size", status=400, close_connection=True)
+        if size == 0:
+            while True:
+                trailer = handler.rfile.readline(65536)
+                if not trailer or trailer in (b"\r\n", b"\n"):
+                    break
+            break
+        total += size
+        if total > max_bytes:
+            _close_handler_conn(handler)
+            raise BadRequestBody("request body too large", status=413, close_connection=True)
+        remaining = size
+        while remaining > 0:
+            data = handler.rfile.read(min(remaining, 65536))
+            if not data:
+                _close_handler_conn(handler)
+                raise BadRequestBody("truncated chunked request body", status=400, close_connection=True)
+            chunks.append(data)
+            remaining -= len(data)
+        term = handler.rfile.readline(64)
+        if term not in (b"\r\n", b"\n"):
+            _close_handler_conn(handler)
+            raise BadRequestBody("invalid chunk terminator", status=400, close_connection=True)
+    return b"".join(chunks)
 
 
 def _read_json_body(handler, allow_empty=True, expect_dict=True):
-    raw_len = handler.headers.get("Content-Length") if getattr(handler, "headers", None) else None
-    if raw_len is None or str(raw_len).strip() == "":
-        length = 0
+    te = str(_header_ci(handler, "Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        raw = _read_chunked_bytes(handler, 10 * 1024 * 1024)
     else:
-        try:
-            length = int(str(raw_len).strip())
-        except ValueError:
-            raise BadRequestBody("invalid Content-Length header")
-    if length < 0:
-        raise BadRequestBody("negative Content-Length header")
-    if length > 10 * 1024 * 1024:
-        raise BadRequestBody("request body too large")
-    if length == 0:
-        return {} if allow_empty else None
-    raw = handler.rfile.read(length)
+        raw_len = _header_ci(handler, "Content-Length")
+        if raw_len is None or str(raw_len).strip() == "":
+            length = 0
+        else:
+            try:
+                length = int(str(raw_len).strip())
+            except ValueError:
+                _close_handler_conn(handler)
+                raise BadRequestBody("invalid Content-Length header", status=400, close_connection=True)
+        if length < 0:
+            _close_handler_conn(handler)
+            raise BadRequestBody("negative Content-Length header", status=400, close_connection=True)
+        if length > 10 * 1024 * 1024:
+            _close_handler_conn(handler)
+            raise BadRequestBody("request body too large", status=413, close_connection=True)
+        if length == 0:
+            return {} if allow_empty else None
+        raw = handler.rfile.read(length)
     if not raw.strip():
         return {} if allow_empty else None
     try:
@@ -2435,17 +2516,29 @@ def _parse_multipart_files(handler):
 
     Returns list of (filename, bytes_payload).
     """
-    ctype = (handler.headers.get("Content-Type") or "") if getattr(handler, "headers", None) else ""
-    raw_len = handler.headers.get("Content-Length") if getattr(handler, "headers", None) else None
-    try:
-        length = int(str(raw_len).strip()) if raw_len is not None and str(raw_len).strip() else 0
-    except ValueError:
-        raise BadRequestBody("invalid Content-Length header")
-    if length < 0:
-        raise BadRequestBody("negative Content-Length header")
-    if length == 0:
-        return []
-    raw = handler.rfile.read(min(length, 20 * 1024 * 1024))
+    max_upload = 20 * 1024 * 1024
+    ctype = str(_header_ci(handler, "Content-Type") or "")
+    te = str(_header_ci(handler, "Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        raw = _read_chunked_bytes(handler, max_upload)
+        if not raw:
+            return []
+    else:
+        raw_len = _header_ci(handler, "Content-Length")
+        try:
+            length = int(str(raw_len).strip()) if raw_len is not None and str(raw_len).strip() else 0
+        except ValueError:
+            _close_handler_conn(handler)
+            raise BadRequestBody("invalid Content-Length header", status=400, close_connection=True)
+        if length < 0:
+            _close_handler_conn(handler)
+            raise BadRequestBody("negative Content-Length header", status=400, close_connection=True)
+        if length > max_upload:
+            _close_handler_conn(handler)
+            raise BadRequestBody("上传文件过大（上限 20MB）", status=413, close_connection=True)
+        if length == 0:
+            return []
+        raw = handler.rfile.read(length)
     if "multipart/form-data" in ctype.lower():
         header_bytes = ("Content-Type: %s\r\nMIME-Version: 1.0\r\n\r\n" % ctype).encode("utf-8", "replace")
         msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(header_bytes + raw)
@@ -2490,7 +2583,7 @@ def handle_api(px, handler, method, path, query):
     try:
         return _handle_api_inner(px, handler, method, path, query)
     except BadRequestBody as exc:
-        _detail_error(handler, 400, str(exc))
+        _detail_error(handler, exc.status, str(exc), close_connection=exc.close_connection)
         return True
 
 
@@ -2513,6 +2606,9 @@ def _handle_api_inner(px, handler, method, path, query):
             return True
         try:
             body = _read_json_body(handler) or {}
+        except BadRequestBody as exc:
+            _detail_error(handler, exc.status, "JSON 格式错误: %s" % exc, close_connection=exc.close_connection)
+            return True
         except Exception as exc:
             _detail_error(handler, 400, "JSON 格式错误: %s" % exc)
             return True
@@ -4015,12 +4111,15 @@ def _handle_api_inner(px, handler, method, path, query):
 
     if path == "/api/logs/clear" and method == "POST":
         try:
-            with px._lock:
-                with open(px.USAGE_LOG, "w", encoding="utf-8"):
-                    pass
-                if isinstance(getattr(px, "_usage", None), dict) and callable(getattr(px, "_empty_stats", None)):
-                    px._usage.clear()
-                    px._usage.update(px._empty_stats())
+            io_lock = getattr(px, "_USAGE_IO_LOCK", None)
+            io_ctx = io_lock if io_lock is not None else contextlib.nullcontext()
+            with io_ctx:
+                with px._lock:
+                    with open(px.USAGE_LOG, "w", encoding="utf-8"):
+                        pass
+                    if isinstance(getattr(px, "_usage", None), dict) and callable(getattr(px, "_empty_stats", None)):
+                        px._usage.clear()
+                        px._usage.update(px._empty_stats())
             with _USAGE_CACHE_LOCK:
                 _USAGE_CACHE["size"] = -1
         except OSError as exc:
@@ -4196,25 +4295,51 @@ def _handle_api_inner(px, handler, method, path, query):
                 else:
                     if not isinstance(ov, dict):
                         raise ValueError('override 必须为 JSON 对象，例如 {"cmodel": {"in": 3.0, "cached": 0.75, "out": 15.0}}')
+                    def _valid_price(val, label):
+                        if isinstance(val, bool):
+                            raise ValueError('模型 "%s" 价格必须为非负有限数值' % label)
+                        num = float(val)
+                        if not math.isfinite(num) or num < 0:
+                            raise ValueError('模型 "%s" 价格必须为非负有限数值' % label)
+                        return num
+
                     normalized = {}
                     for k, v in ov.items():
                         ks = str(k or "").strip()
                         if not ks:
                             continue
                         if isinstance(v, dict):
-                            pin = float(v.get("in", 0))
-                            pca = float(v.get("cached", pin))
-                            pout = float(v.get("out", 0))
+                            pin = _valid_price(v.get("in", 0), ks)
+                            pca = _valid_price(v.get("cached", pin), ks)
+                            pout = _valid_price(v.get("out", 0), ks)
                             normalized[ks] = {"in": pin, "cached": pca, "out": pout}
                         elif isinstance(v, list) and len(v) == 3:
-                            normalized[ks] = {"in": float(v[0]), "cached": float(v[1]), "out": float(v[2])}
+                            normalized[ks] = {
+                                "in": _valid_price(v[0], ks),
+                                "cached": _valid_price(v[1], ks),
+                                "out": _valid_price(v[2], ks),
+                            }
                         else:
                             raise ValueError('模型 "%s" 价格格式无效，需要 {"in", "cached", "out"} 或 [in, cached, out]' % ks)
                     if not normalized:
                         raise ValueError("未找到有效的模型价格项")
                     os.makedirs(px.USAGE_DIR, exist_ok=True)
-                    with open(ov_path, "w", encoding="utf-8") as fh:
-                        json.dump(normalized, fh, ensure_ascii=False, indent=2)
+                    serialized = json.dumps(normalized, ensure_ascii=False, indent=2, allow_nan=False)
+                    atomic_fn = getattr(px, "_atomic_write_text", None)
+                    if callable(atomic_fn):
+                        atomic_fn(ov_path, serialized)
+                    else:
+                        fd, tmp_path = tempfile.mkstemp(prefix=".pricing.", suffix=".tmp", dir=px.USAGE_DIR)
+                        try:
+                            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                                fh.write(serialized)
+                            os.replace(tmp_path, ov_path)
+                        except Exception:
+                            try:
+                                os.unlink(tmp_path)
+                            except OSError:
+                                pass
+                            raise
                 with _USAGE_CACHE_LOCK:
                     _USAGE_CACHE["size"] = -1
             except Exception as exc:

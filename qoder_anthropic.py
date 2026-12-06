@@ -548,6 +548,8 @@ def chat_to_messages(chat_obj, model=None, thinking_mode_override=None):
                         "signature": ""})
     if isinstance(text, str) and text:
         content.append({"type": "text", "text": text})
+    dropped_tool = False
+    emitted_tool = False
     for tc in msg.get("tool_calls") or []:
         if not isinstance(tc, dict):
             continue
@@ -564,20 +566,25 @@ def chat_to_messages(chat_obj, model=None, thinking_mode_override=None):
         if not _tool_name:
             # issue #116（非流式侧）：空 name 会让下游整轮 malformed —— 宁可
             # 不还原这一个调用，也不发坏块。
+            dropped_tool = True
             log("anthropic: dropped tool_use without name (id=%s) - issue #116"
                 % (tc.get("id") or "-"), level="WARN", tag="anthropic")
             continue
+        emitted_tool = True
         content.append({"type": "tool_use",
                         "id": str(tc.get("id") or _new_id("toolu_")),
                         "name": _tool_name,
                         "input": inp})
+    finish = choice.get("finish_reason")
+    if dropped_tool and finish == "tool_calls" and not emitted_tool:
+        finish = "stop"
     return {
         "id": _new_id("msg_"),
         "type": "message",
         "role": "assistant",
         "model": str(model or chat_obj.get("model") or ""),
         "content": content,
-        "stop_reason": _stop_reason(choice.get("finish_reason")),
+        "stop_reason": _stop_reason(finish),
         "stop_sequence": None,
         "usage": chat_usage_to_anthropic(chat_obj.get("usage")),
     }
@@ -595,7 +602,7 @@ def stream_anthropic_events(inner_lines, model="", holder=None, thinking_mode_ov
     msg_id = _new_id("msg_")
     next_index = 0
     thinking_index = text_index = live_tool_index = None
-    visible_started = emitted_text = emitted_thinking = False
+    visible_started = emitted_text = emitted_thinking = emitted_tool = False
     dropped_tool = False
     late_text = []
     pending_tools = {}
@@ -744,6 +751,7 @@ def stream_anthropic_events(inner_lines, model="", holder=None, thinking_mode_ov
                         text_index = None
                     live_tool_index, frame = start_tool(slot)
                     slot["index"] = live_tool_index
+                    emitted_tool = True
                     yield frame
                 if slot["index"] is not None:
                     yield from tool_deltas(slot["index"], slot)
@@ -769,6 +777,7 @@ def stream_anthropic_events(inner_lines, model="", holder=None, thinking_mode_ov
                 level="WARN", tag="anthropic")
             continue
         index, frame = start_tool(slot)
+        emitted_tool = True
         yield frame
         yield from tool_deltas(index, slot, final=True)
         yield ev("content_block_stop", {"index": index})
@@ -778,8 +787,8 @@ def stream_anthropic_events(inner_lines, model="", holder=None, thinking_mode_ov
         for txt in late_text:
             yield text_delta(index, txt)
         yield ev("content_block_stop", {"index": index})
-    if dropped_tool and finish == "tool_calls" and not (emitted_text or emitted_thinking):
-        finish = "stop"  # Preserve the existing nameless-tool fallback.
+    if dropped_tool and finish == "tool_calls" and not emitted_tool:
+        finish = "stop"  # Downgrade only when no valid tool_use block was emitted.
     final = chat_usage_to_anthropic(holder.get("usage"))
     # issue #42：新版 Anthropic 语义里 message_delta.usage 是**累计完整用量**，
     # Claude Code / AI SDK 系客户端按它读取最终计量。此前只回 output_tokens，

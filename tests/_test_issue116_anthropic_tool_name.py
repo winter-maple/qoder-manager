@@ -123,7 +123,8 @@ ev4 = events(lines_multi)
 st4 = [e for e in ev4 if e.get("type") == "content_block_start"]
 check("只有拿到 name 的那个开块", len(st4) == 1 and st4[0]["content_block"]["name"] == "grep", st4)
 md4 = [e for e in ev4 if e.get("type") == "message_delta"]
-check("有块被丢时也把 stop_reason 降级", md4 and md4[0]["delta"]["stop_reason"] == "end_turn",
+check("已有有效 tool_use 块发出时保持 stop_reason=tool_use（不因丢弃另一无名块中断工具循环）",
+      md4 and md4[0]["delta"]["stop_reason"] == "tool_use",
       md4[0]["delta"] if md4 else None)
 
 finish()

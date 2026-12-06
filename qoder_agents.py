@@ -32,6 +32,10 @@ import shutil
 import sys
 import time
 import tempfile
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 import urllib.error
 import urllib.request
 
@@ -317,6 +321,7 @@ def yaml_refs_upsert(text, key, value):
 
 _TOML_TABLE_RE = re.compile(r"^\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$")
 _TOML_KEY_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=")
+_TOML_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def _toml_value(value):
@@ -327,62 +332,237 @@ def _toml_value(value):
     return json.dumps(str(value))
 
 
+def _toml_scan_multiline_states(lines):
+    """Return list[bool] where inside[i] is True iff line i starts inside a TOML multiline string."""
+    inside = []
+    ml_delim = None
+    for line in lines:
+        inside.append(ml_delim is not None)
+        p = 0
+        n = len(line)
+        while p < n:
+            if ml_delim == '"""':
+                if line[p] == "\\":
+                    p += 2
+                    continue
+                if line[p:p + 3] == '"""':
+                    q = p
+                    while q < n and line[q] == '"':
+                        q += 1
+                    ml_delim = None
+                    p = q
+                    continue
+                p += 1
+            elif ml_delim == "'''":
+                if line[p:p + 3] == "'''":
+                    q = p
+                    while q < n and line[q] == "'":
+                        q += 1
+                    ml_delim = None
+                    p = q
+                    continue
+                p += 1
+            else:
+                ch = line[p]
+                if ch == "#":
+                    break
+                if line[p:p + 3] == '"""':
+                    ml_delim = '"""'
+                    p += 3
+                    continue
+                if line[p:p + 3] == "'''":
+                    ml_delim = "'''"
+                    p += 3
+                    continue
+                if ch == '"':
+                    p += 1
+                    while p < n:
+                        if line[p] == "\\":
+                            p += 2
+                            continue
+                        if line[p] == '"':
+                            p += 1
+                            break
+                        p += 1
+                    continue
+                if ch == "'":
+                    p += 1
+                    while p < n and line[p] != "'":
+                        p += 1
+                    if p < n:
+                        p += 1
+                    continue
+                p += 1
+    return inside
+
+
+def _toml_parse_key_segment(text, pos):
+    """Parse one TOML bare or quoted key segment starting at pos; return (segment, next_pos) or (None, pos)."""
+    n = len(text)
+    while pos < n and text[pos] in " \t":
+        pos += 1
+    if pos >= n:
+        return None, pos
+    ch = text[pos]
+    if ch == '"':
+        end = pos + 1
+        while end < n:
+            if text[end] == "\\":
+                end += 2
+                continue
+            if text[end] == '"':
+                raw_str = text[pos:end + 1]
+                try:
+                    return json.loads(raw_str), end + 1
+                except ValueError:
+                    return None, pos
+            end += 1
+        return None, pos
+    if ch == "'":
+        end = text.find("'", pos + 1)
+        if end < 0:
+            return None, pos
+        return text[pos + 1:end], end + 1
+    m = _TOML_BARE_KEY_RE.match(text, pos)
+    if m:
+        return m.group(0), m.end()
+    return None, pos
+
+
+def _toml_parse_table_header(line):
+    """Parse a TOML [table] or [[array]] header line.
+
+    Returns (kind, segments_tuple) where kind is 'table' or 'array',
+    or (None, None) if the line is not a valid table header.
+    """
+    s = line.lstrip(" \t")
+    if not s.startswith("["):
+        return None, None
+    is_array = s.startswith("[[")
+    pos = 2 if is_array else 1
+    closing = "]]" if is_array else "]"
+    segments = []
+    n = len(s)
+    while True:
+        seg, next_pos = _toml_parse_key_segment(s, pos)
+        if seg is None:
+            return None, None
+        segments.append(seg)
+        pos = next_pos
+        while pos < n and s[pos] in " \t":
+            pos += 1
+        if pos < n and s[pos] == ".":
+            pos += 1
+            continue
+        if s.startswith(closing, pos):
+            pos += len(closing)
+            rest = s[pos:].strip()
+            if not rest or rest.startswith("#"):
+                return ("array" if is_array else "table"), tuple(segments)
+        return None, None
+
+
+def _toml_parse_key_name(line):
+    """Parse the key name of a TOML `key = value` line (bare or single-segment quoted)."""
+    s = line.lstrip(" \t")
+    if not s or s.startswith("#") or s.startswith("["):
+        return None
+    seg, next_pos = _toml_parse_key_segment(s, 0)
+    if seg is None:
+        return None
+    rest = s[next_pos:].lstrip(" \t")
+    if rest.startswith("="):
+        return seg
+    return None
+
+
+def _toml_validate(rendered, context="TOML"):
+    """Verify generated TOML parses cleanly via stdlib tomllib before writing to disk."""
+    if tomllib is None:
+        return rendered
+    try:
+        tomllib.loads(rendered)
+    except Exception as exc:
+        raise AgentConfigError("generated %s is invalid: %s" % (context, exc))
+    return rendered
+
+
 def toml_upsert_top_key(text, key, value):
     """Upsert 顶层 `key = value`（写到第一个 [table] 前）。"""
     lines = text.split("\n")
+    inside = _toml_scan_multiline_states(lines)
     rendered = "%s = %s" % (key, _toml_value(value))
     idx = 0
     first_table = len(lines)
     while idx < len(lines):
-        if _TOML_TABLE_RE.match(lines[idx]):
-            first_table = idx
-            break
-        m = _TOML_KEY_RE.match(lines[idx])
-        if m and m.group(1) == key:
-            lines[idx] = rendered
-            return "\n".join(lines)
+        if not inside[idx]:
+            kind, _ = _toml_parse_table_header(lines[idx])
+            if kind is not None:
+                first_table = idx
+                break
+            if _toml_parse_key_name(lines[idx]) == key:
+                del_end = idx + 1
+                while del_end < len(lines) and inside[del_end]:
+                    del_end += 1
+                lines[idx:del_end] = [rendered]
+                return _toml_validate("\n".join(lines), "top-level TOML")
         idx += 1
     # 找顶层段最后一个非空行插入
     insert = first_table
     while insert > 0 and not lines[insert - 1].strip():
         insert -= 1
     lines.insert(insert, rendered)
-    return "\n".join(lines)
+    return _toml_validate("\n".join(lines), "top-level TOML")
 
 
 def toml_upsert_table(text, table, mapping):
     """Upsert `[table]` 下的键值（表不存在则建在文件末尾）。"""
     lines = text.split("\n")
+    inside = _toml_scan_multiline_states(lines)
+    _, target_segments = _toml_parse_table_header("[%s]" % table)
+    if not target_segments:
+        target_segments = tuple(table.split("."))
     rendered = ["[%s]" % table]
     for k, v in mapping.items():
         rendered.append("%s = %s" % (k, _toml_value(v)))
     idx = 0
     while idx < len(lines):
-        m = _TOML_TABLE_RE.match(lines[idx])
-        if m and m.group(1) == table:
-            end = idx + 1
-            while end < len(lines) and not _TOML_TABLE_RE.match(lines[end]):
-                end += 1
-            body = dict(mapping)
-            j = idx + 1
-            while j < end:
-                km = _TOML_KEY_RE.match(lines[j])
-                if km and km.group(1) in body:
-                    lines[j] = "%s = %s" % (km.group(1), _toml_value(body.pop(km.group(1))))
-                j += 1
-            if body:
-                insert = end
-                while insert > idx + 1 and not lines[insert - 1].strip():
-                    insert -= 1
-                extra = ["%s = %s" % (k, _toml_value(v)) for k, v in body.items()]
-                lines[insert:insert] = extra
-            return "\n".join(lines)
+        if not inside[idx]:
+            kind, segs = _toml_parse_table_header(lines[idx])
+            if kind == "table" and segs == target_segments:
+                end = idx + 1
+                while end < len(lines):
+                    if not inside[end] and _toml_parse_table_header(lines[end])[0] is not None:
+                        break
+                    end += 1
+                body = dict(mapping)
+                j = idx + 1
+                while j < end:
+                    if not inside[j]:
+                        kname = _toml_parse_key_name(lines[j])
+                        if kname in body:
+                            del_end = j + 1
+                            while del_end < end and inside[del_end]:
+                                del_end += 1
+                            lines[j:del_end] = ["%s = %s" % (kname, _toml_value(body.pop(kname)))]
+                            removed = del_end - j - 1
+                            if removed > 0:
+                                del inside[j + 1:del_end]
+                                end -= removed
+                    j += 1
+                if body:
+                    insert = end
+                    while insert > idx + 1 and not lines[insert - 1].strip():
+                        insert -= 1
+                    extra = ["%s = %s" % (k, _toml_value(v)) for k, v in body.items()]
+                    lines[insert:insert] = extra
+                return _toml_validate("\n".join(lines), "[%s] TOML" % table)
         idx += 1
     while lines and not lines[-1].strip():
         lines.pop()
     lines.append("")
     lines.extend(rendered)
-    return "\n".join(lines) + "\n"
+    return _toml_validate("\n".join(lines) + "\n", "[%s] TOML" % table)
 
 
 # ---------------------------------------------------------------------------
