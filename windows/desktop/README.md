@@ -19,6 +19,9 @@ powershell -ExecutionPolicy Bypass -File windows\desktop\build.ps1
 
 # 构建并创建桌面快捷方式「Qoder Manager.lnk」
 powershell -ExecutionPolicy Bypass -File windows\desktop\build.ps1 -CreateDesktopShortcut
+
+# 构建内置 Python 3.12 运行时的单文件一键安装包 dist\QoderManagerSetup.exe
+powershell -ExecutionPolicy Bypass -File windows\installer\build-setup.ps1 -VerifySilentInstall
 ```
 
 ## 命令行参数

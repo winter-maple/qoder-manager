@@ -280,4 +280,25 @@ with mock.patch.object(socket, "getaddrinfo", side_effect=_fake_gai_priv), \
 check("http_json does NOT retry SSRF private-IP rejection (fails on attempt 1)",
       _ssrf_blocked and _ssrf_calls[0] == 1, (_ssrf_blocked, _ssrf_calls[0]))
 
+# ---------------------------------------------------------------- 7) Single-file Windows Setup installer invariants
+print("[7] Single-file Windows installer (QoderManagerSetup.exe) & CI invariants")
+_setup_cs = open(os.path.join(ROOT, "windows", "installer", "QoderManagerSetup.cs"), encoding="utf-8").read()
+_setup_man = open(os.path.join(ROOT, "windows", "installer", "QoderManagerSetup.manifest"), encoding="utf-8").read()
+_setup_ps1 = open(os.path.join(ROOT, "windows", "installer", "build-setup.ps1"), encoding="utf-8").read()
+_m_scs = re.search(r'AssemblyVersion\("([^"]+)"\)', _setup_cs)
+_m_sman = re.search(r'assemblyIdentity\s+version="([^"]+)"', _setup_man)
+check("QoderManagerSetup.cs and manifest versions match qoder_proxy.VERSION",
+      _m_scs and _m_sman and _m_scs.group(1) == P.VERSION + ".0" and _m_sman.group(1) == P.VERSION + ".0",
+      (P.VERSION, _m_scs and _m_scs.group(1), _m_sman and _m_sman.group(1)))
+check("QoderManagerSetup.cs enforces Zip-Slip path boundary, stdin password piping & accounts/logs preservation",
+      "StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase)" in _setup_cs
+      and "RedirectStandardInput = true" in _setup_cs
+      and 'normRel.StartsWith("accounts/"' in _setup_cs
+      and "ContainsPathWithBoundary(" in _setup_cs)
+check("build-setup.ps1 verifies official Python embeddable SHA-256 and patches python*._pth with '..'",
+      "PythonSha256" in _setup_ps1 and "SHA-256 mismatch" in _setup_ps1 and 'python*._pth' in _setup_ps1)
+check("release.yml and tests.yml integrate QoderManagerSetup.exe build, compile smoke & version assert",
+      "build-setup.ps1" in _rel_yml and "QoderManagerSetup.exe" in _rel_yml
+      and "QoderManagerSetup.cs" in _tests_yml and "QoderManagerSetup.manifest" in _tests_yml)
+
 finish()

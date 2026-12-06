@@ -69,6 +69,14 @@ jobs:
           if ($manifestContent -match 'assemblyIdentity\s+version="([^"]+)"' -and $Matches[1] -ne "$srcVer.0") {
             throw "QoderManager.manifest version ($($Matches[1])) does not match $srcVer.0"
           }
+          $setupCsContent = Get-Content -Raw -Encoding UTF8 "windows\installer\QoderManagerSetup.cs"
+          if ($setupCsContent -match 'AssemblyVersion\("([^"]+)"\)' -and $Matches[1] -ne "$srcVer.0") {
+            throw "QoderManagerSetup.cs AssemblyVersion ($($Matches[1])) does not match $srcVer.0"
+          }
+          $setupManContent = Get-Content -Raw -Encoding UTF8 "windows\installer\QoderManagerSetup.manifest"
+          if ($setupManContent -match 'assemblyIdentity\s+version="([^"]+)"' -and $Matches[1] -ne "$srcVer.0") {
+            throw "QoderManagerSetup.manifest version ($($Matches[1])) does not match $srcVer.0"
+          }
           $webPkg = Get-Content -Raw -Encoding UTF8 "web\package.json" | ConvertFrom-Json
           if ($webPkg.version -ne $srcVer) {
             throw "web/package.json version ($($webPkg.version)) does not match $srcVer"
@@ -187,9 +195,23 @@ jobs:
 
           Write-Host "Packaged $zipPath ($('{0:N2}' -f ((Get-Item $zipPath).Length / 1MB)) MB)"
           Write-Host "SHA256: $hash"
+
+          # Build all-in-one single-file installer (bundles official Python 3.12 embeddable runtime)
+          $setupExePath = Join-Path $distDir "QoderManagerSetup.exe"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File windows\installer\build-setup.ps1 -SkipWebBuild -SkipDesktopBuild -VerifySilentInstall -OutputPath $setupExePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path $setupExePath)) {
+            throw "QoderManagerSetup.exe was not built"
+          }
+          $setupShaPath = "$setupExePath.sha256"
+          $setupHash = (Get-FileHash -Path $setupExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Add-Content -Path $shaPath -Value "$setupHash  QoderManagerSetup.exe" -Encoding Ascii
+
           echo "zip_path=$zipPath" >> $env:GITHUB_OUTPUT
           echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
           echo "sha_path=$shaPath" >> $env:GITHUB_OUTPUT
+          echo "setup_path=$setupExePath" >> $env:GITHUB_OUTPUT
+          echo "setup_sha_path=$setupShaPath" >> $env:GITHUB_OUTPUT
 
       - name: Generate Release Notes from CHANGELOG.md
         shell: pwsh
@@ -232,12 +254,13 @@ jobs:
 
           ### 下载与运行
 
-          - **Windows 便携桌面包**：下载下方 `{zip_name}` 解压后，先在终端执行 `python qoder_proxy.py --set-panel-password`，再双击 `QoderManager.exe` 启动（需本机已安装 Python 3.9+，无需安装 Node.js）。
+          - **Windows 单文件一键安装包（推荐，免装 Python / Node.js）**：下载下方 `QoderManagerSetup.exe` 双击安装（默认用户级安装到 `%LocalAppData%\\QoderManager`，内置官方 Python 3.12 运行时，首次安装可在向导中直接设置面板密码，覆盖升级自动保留 `accounts` 与 `logs`；可在 Windows「设置 → 应用」卸载）。
+          - **Windows 轻量便携包**：下载 `{zip_name}` 解压后，先在终端执行 `python qoder_proxy.py --set-panel-password`，再双击 `QoderManager.exe` 启动（需本机已安装 Python 3.9+）。
           - **Docker 多架构镜像（amd64 / arm64）**：
             ```bash
             docker pull ghcr.io/{repo.lower()}:{ver}
             ```
-          - **文件校验**：请使用 `SHA256SUMS.txt` 核对安装包完整性。
+          - **文件校验**：请使用 `SHA256SUMS.txt` 或 `QoderManagerSetup.exe.sha256` 核对安装包完整性。
           """).strip()
 
           os.makedirs("dist", exist_ok=True)
@@ -254,6 +277,8 @@ jobs:
           name: windows-portable-${{ steps.ver.outputs.tag }}
           path: |
             ${{ steps.pkg.outputs.zip_path }}
+            ${{ steps.pkg.outputs.setup_path }}
+            ${{ steps.pkg.outputs.setup_sha_path }}
             ${{ steps.pkg.outputs.sha_path }}
             dist/RELEASE_NOTES.md
 
@@ -265,6 +290,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           $tag = "${{ steps.ver.outputs.tag }}"
           $zipPath = "${{ steps.pkg.outputs.zip_path }}"
+          $setupPath = "${{ steps.pkg.outputs.setup_path }}"
+          $setupShaPath = "${{ steps.pkg.outputs.setup_sha_path }}"
           $shaPath = "${{ steps.pkg.outputs.sha_path }}"
           $notesPath = "dist\RELEASE_NOTES.md"
 
@@ -275,9 +302,9 @@ jobs:
           if ($exists) {
             gh release edit $tag --title "Qoder Manager $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release upload $tag $zipPath $shaPath --clobber
+            gh release upload $tag $setupPath $setupShaPath $zipPath $shaPath --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create $tag $zipPath $shaPath --title "Qoder Manager $tag" --notes-file $notesPath
+            gh release create $tag $setupPath $setupShaPath $zipPath $shaPath --title "Qoder Manager $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

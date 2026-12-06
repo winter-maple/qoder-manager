@@ -37,10 +37,14 @@ python/
 .tmp_*
 _acc/
 
-# ---- Windows 桌面客户端编译产物（由 windows/desktop/build.ps1 本地生成）----
+# ---- Windows 桌面客户端与单文件安装包编译产物 ----
 QoderManager.exe
+QoderManagerSetup.exe
 desktop-runtime/
 windows/desktop/QoderManager.ico
+windows/installer/.cache/
+windows/installer/dist/
+dist/
 
 # ---- Next.js WebUI 构建依赖与产物 ----
 web/node_modules/

@@ -33,15 +33,10 @@
 
 ## 快速开始
 
-### 方式一：Windows 便携桌面包（推荐，免装 Node.js）
+### 方式一：Windows 一键安装包 / 便携包（推荐，免装 Python 与 Node.js）
 
-1. 确保本机已安装 **Python 3.9+**（已勾选 Add Python to PATH）。
-2. 前往 [GitHub Releases](https://github.com/winter-maple/qoder-manager/releases) 下载最新的 `QoderManager-vX.Y.Z-windows-x64.zip` 并解压到任意目录。
-3. 首次使用前，在解压目录打开终端初始化面板登录密码：
-   ```powershell
-   python qoder_proxy.py --set-panel-password
-   ```
-4. 双击 **`QoderManager.exe`** 即可启动系统托盘桌面应用与内置反代网关。
+- **单文件一键安装包（最省心，约 14 MB）**：前往 [GitHub Releases](https://github.com/winter-maple/qoder-manager/releases) 下载 **`QoderManagerSetup.exe`** 双击运行即可。已内置官方 Python 3.12 免安装运行时与 WebUI，首次安装可在图形向导中直接设置面板密码（支持一键随机生成并复制），覆盖升级自动保留 `accounts/` 与 `logs/`，并注册 Windows 标准卸载入口。
+- **轻量便携 ZIP（约 2.7 MB，需本机已装 Python 3.9+）**：下载 `QoderManager-vX.Y.Z-windows-x64.zip` 解压后，先执行 `python qoder_proxy.py --set-panel-password`，再双击 **`QoderManager.exe`** 启动。
 
 ### 方式二：Docker Compose（推荐用于服务器 / NAS）
 

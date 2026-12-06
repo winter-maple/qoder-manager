@@ -119,6 +119,14 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File windows\desktop\build.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "QoderManager.exe")) { throw "QoderManager.exe not built" }
+      - name: Compile QoderManagerSetup.cs smoke check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /optimize+ /warn:4 /target:winexe /platform:x64 /utf8output /codepage:65001 /win32manifest:windows\installer\QoderManagerSetup.manifest /out:QoderManagerSetup_compilecheck.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Management.dll /reference:System.Windows.Forms.dll windows\installer\QoderManagerSetup.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item QoderManagerSetup_compilecheck.exe -Force -ErrorAction SilentlyContinue
 
   # 发版与日常 PR 纪律：qoder_proxy.py VERSION、桌面端 AssemblyVersion、
   # QoderManager.manifest、web/package.json 四处源码版本必须一致；v* tag 还须与源码一致。
@@ -133,8 +141,10 @@ jobs:
           SRC=$(grep -oP 'VERSION = "\K[^"]+' qoder_proxy.py | head -n1 || true)
           DESK=$(grep -oP 'AssemblyVersion\("\K[^"]+' windows/desktop/QoderManager.cs | head -n1 || true)
           MANIFEST=$(grep -oP 'assemblyIdentity\s+version="\K[^"]+' windows/desktop/QoderManager.manifest | head -n1 || true)
+          SETUP_CS=$(grep -oP 'AssemblyVersion\("\K[^"]+' windows/installer/QoderManagerSetup.cs | head -n1 || true)
+          SETUP_MAN=$(grep -oP 'assemblyIdentity\s+version="\K[^"]+' windows/installer/QoderManagerSetup.manifest | head -n1 || true)
           WEBVER=$(python3 -c 'import json; print(json.load(open("web/package.json"))["version"])')
-          echo "source: version=$SRC desktop=$DESK manifest=$MANIFEST web=$WEBVER ref=$GITHUB_REF"
+          echo "source: version=$SRC desktop=$DESK manifest=$MANIFEST setup=$SETUP_CS setup_manifest=$SETUP_MAN web=$WEBVER ref=$GITHUB_REF"
           if [ -z "$SRC" ]; then
             echo "::error::could not read VERSION from qoder_proxy.py"
             exit 1
@@ -145,6 +155,14 @@ jobs:
           fi
           if [ -n "$MANIFEST" ] && [ "$MANIFEST" != "${SRC}.0" ]; then
             echo "::error::QoderManager.manifest version ($MANIFEST) != ${SRC}.0"
+            exit 1
+          fi
+          if [ -n "$SETUP_CS" ] && [ "$SETUP_CS" != "${SRC}.0" ]; then
+            echo "::error::QoderManagerSetup.cs AssemblyVersion ($SETUP_CS) != ${SRC}.0"
+            exit 1
+          fi
+          if [ -n "$SETUP_MAN" ] && [ "$SETUP_MAN" != "${SRC}.0" ]; then
+            echo "::error::QoderManagerSetup.manifest version ($SETUP_MAN) != ${SRC}.0"
             exit 1
           fi
           if [ "$WEBVER" != "$SRC" ]; then
