@@ -7,6 +7,24 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.106`；下方保留历史内核演进记录以供追溯。
 
+## v1.0.9 — 协议流式工具调用、配额与 SSRF 边界及 Windows 安装器加固（2026-12-06）
+
+### 协议与流式修复
+
+- **无 `id` 多工具并行归一化与守卫分拆**：`_sse_normalize_tool_call_indices()` 与 `_sse_guard_nameless_tool_calls()` 新增已命名槽位与独立 ID 追踪，解决上游连续返回 `index=0, id=""` 多工具调用时被错误合并并剥离第二个工具名、进而触发 502 参数截断误报的问题。
+- **DSML 缓冲保留终态与思考/工具字段**：`_sse_recover_dsml()` 在命中 `"DSML"` 或缓冲期间通过 `_strip_content_and_finish()` / `_strip_content_for_finish()` 保留同帧 `finish_reason`、`reasoning_content` 与 `tool_calls` 且避免重复下发。
+- **Anthropic 混合无名与有效工具 `stop_reason` 修正**：`stream_anthropic_events()` 与 `chat_to_messages()` 追踪有效发出的 `tool_use` 块，仅当所有工具均因无名被丢弃时才降级 `stop_reason="end_turn"`，避免已发有效 `tool_use` 块却被提前结束工具循环。
+
+### 配额、路由与安全加固
+
+- **每日配额实时记账与规范模型键防绕过**：`record_usage()` 落盘后通过 `Account.note_daily_usage()` 立即更新当日 token / credit / 单模型内存计数（带跨日安全重置，消除最长 30 分钟的 `CreditsRefresher` 同步滞后）；`fold_daily_usage()` 与 `Account.model_token_limit_blocked()` 统一归一化上游模型 key、别名、大小写及厂商前缀，防止换写模型名绕过单模型日限额。
+- **SSRF 拦截 RFC 6598 CGNAT 与显式区域守卫**：`qoder_proxy.py` 与 `qoder_accounts.py` 的 `_host_boundary_violation()` 补齐 IPv4-mapped IPv6 解包与 `not ip.is_global` 校验，阻断 `100.64.0.0/10` 等非公网地址；Chat/Responses 排队跨区 failover 同时尊重 `?realm=` 查询参数与 API Key 绑定区域，防止显式指定出口被静默漂移。
+- **WebUI 兼容层与 Agent TOML 编辑器加固**：`qoder_wb_compat.py` 支持 `Transfer-Encoding: chunked` 有界读取、超 20MB 上传与超 10MB 请求返回 `413` 并关闭复用连接、`PUT /api/settings/pricing` 与 `qoder_pricing.load_overrides()` 拒绝 `NaN`/`Infinity`/负值并原子写盘、`POST /api/logs/clear` 按 `_USAGE_IO_LOCK` → `_lock` 同步加锁；`qoder_agents.py` 升级 TOML 编辑器为多行字符串状态机 + 引号表头/数组节识别 + `tomllib.loads` 写前校验。
+
+### Windows 安装器与卸载安全
+
+- **安装目录安全校验与清单驱动卸载**：`QoderManagerSetup.cs` 在 GUI 与静默安装入口统一拒绝磁盘根目录、系统/用户敏感根目录及含无关文件的非空目录；安装时写入 `install-manifest.txt`，卸载脚本 `uninstall.ps1` 改用严格路径边界匹配进程（防止误杀 `C:\Qoder-dev\python.exe` 等兄弟目录进程），仅按清单删除本程序文件与已清空子目录，绝不误删用户其他文件。
+
 ## v1.0.8 — 两轮安全与并发状态机加固、单账号并发上限热配置（2026-12-06）
 
 ### 新增
