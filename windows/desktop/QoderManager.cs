@@ -524,6 +524,8 @@ namespace QoderManagerDesktop
                 SetEnvDefault(envMap, "QD_PASSTHROUGH_PARAMS", "1");
                 SetEnvDefault(envMap, "QD_SESSION_CACHE", "memory");
                 SetEnvDefault(envMap, "QD_PROXY_DEFAULT_REALM", "intl");
+                // Stdout/stderr are already redirected directly to gateway.log / gateway.err.log below.
+                envMap["QD_LOG_REDIRECTED"] = "1";
 
                 string[] proxyKeys = new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy" };
                 if (NetworkMode == "direct")
@@ -620,9 +622,9 @@ namespace QoderManagerDesktop
                 }
             }
 
-            // Wait up to 15 seconds for /health to become ready
+            // Wait up to 25 seconds for /health to become ready
             Stopwatch sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < 15000)
+            while (sw.ElapsedMilliseconds < 25000)
             {
                 HealthSnapshot h = ProbeHealth(800);
                 if (h.Online)
@@ -640,7 +642,7 @@ namespace QoderManagerDesktop
                 Thread.Sleep(250);
             }
 
-            errorMsg = "等待网关就绪超时（15 秒），请查看 logs\\gateway.log 与 logs\\gateway.err.log。";
+            errorMsg = "等待网关就绪超时（25 秒），请查看 logs\\gateway.log 与 logs\\gateway.err.log。";
             return false;
         }
 

@@ -2920,7 +2920,7 @@ def free_model_names(realm=None):
     """
     names = set()
     try:
-        for mid, meta in fetch_models(realm=realm or CURRENT_REALM):
+        for mid, meta in fetch_models(realm=realm or CURRENT_REALM, allow_network=False):
             meta = meta if isinstance(meta, dict) else {}
             if not meta.get("is_free"):
                 continue
@@ -17250,7 +17250,9 @@ def main():
             url = "http://%s:%d/health" % (
                 "127.0.0.1" if args.host == "0.0.0.0" else args.host,
                 args.port)
-            with urllib.request.urlopen(url, timeout=timeout) as probe:
+            # Bypass any system/env HTTP_PROXY when probing loopback /health.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url, timeout=timeout) as probe:
                 return json.loads(probe.read().decode("utf-8"))
         except Exception:
             return None
@@ -17361,19 +17363,16 @@ def main():
         pass
     # issue #64：容器/部署自检——时钟漂移会让 COSY 签名直接 401，
     # 账户目录不可写会让设备身份无法持久（重建即换设备）。
+    # 网络时钟漂移探测放到端口绑定后的后台线程异步执行，避免阻塞本地监听就绪。
     try:
-        _skew = _measure_clock_skew()
         _env = env_report()
         log("env: container=%s proxy=%s accounts_writable=%s identity_cached=%s "
             "clock_skew=%ss traffic_guard=%s"
             % (_env["container"], _env["proxy"], _env["accounts_writable"],
                _env["identity_cached"],
-               "?" if _skew is None else _skew, _env["traffic_guard"]),
+               "?" if _env["clock_skew_s"] is None else _env["clock_skew_s"],
+               _env["traffic_guard"]),
             tag="realm")
-        if _skew is not None and abs(_skew) > 120:
-            log("clock skew %ss detected: COSY signatures are time-based and will "
-                "fail with 401 - fix container time sync (issue #64)" % _skew,
-                level="WARN", tag="realm")
         if not _env["accounts_writable"]:
             log("accounts dir is not writable: device identity cannot persist, "
                 "container rebuild will look like a new device (issue #18)",
@@ -17525,6 +17524,19 @@ def main():
                 fetch_models(realm=_r)
             except Exception:
                 pass
+        try:
+            if POOL is not None:
+                POOL.apply_quota_limits(free_models=free_model_names(CURRENT_REALM))
+        except Exception:
+            pass
+        try:
+            _skew = _measure_clock_skew()
+            if _skew is not None and abs(_skew) > 120:
+                log("clock skew %ss detected: COSY signatures are time-based and will "
+                    "fail with 401 - fix container time sync (issue #64)" % _skew,
+                    level="WARN", tag="realm")
+        except Exception:
+            pass
 
     _warm = threading.Thread(target=_warm_models, name="qd-models-warm",
                              daemon=True)
