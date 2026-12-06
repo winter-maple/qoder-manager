@@ -2,7 +2,9 @@
 
 import {useEffect, useState} from 'react';
 import {
+  Activity,
   FileText,
+  Globe,
   Info,
   KeyRound,
   Loader2,
@@ -18,7 +20,8 @@ import {
 import {usePathname} from 'next/navigation';
 import {notify} from '@/lib/toast';
 import {useI18n} from '@/lib/i18n/provider';
-import {qoderApi, systemApi, errText} from '@/lib/api';
+import {proxyApi, qoderApi, systemApi, errText} from '@/lib/api';
+import type {OutboundProxyMode, ProxyProbe} from '@/lib/types';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {
   DEFAULT_SETTINGS_TAB,
@@ -64,10 +67,12 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
   const {values, isInitialLoading, isInitialFailed, reload} = useAsyncAll({
     qoder: () => qoderApi.settings(),
+    proxy: () => proxyApi.settings(),
     update: () => systemApi.checkUpdate(false),
   }, []);
 
   const cfg = (values.qoder ?? {}) as Record<string, unknown>;
+  const proxyCfg = values.proxy;
   const [freshUpdate, setFreshUpdate] = useState<typeof values.update | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const updateInfo = freshUpdate ?? values.update;
@@ -81,6 +86,13 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   const [anthropicThinking, setAnthropicThinking] = useState('__default__');
   const [bannedModels, setBannedModels] = useState('');
   const [saving, setSaving] = useState(false);
+
+  // Outbound proxy form state
+  const [proxyMode, setProxyMode] = useState<OutboundProxyMode>('env');
+  const [proxyUrl, setProxyUrl] = useState('');
+  const [proxySaving, setProxySaving] = useState(false);
+  const [proxyProbing, setProxyProbing] = useState(false);
+  const [proxyProbeRes, setProxyProbeRes] = useState<ProxyProbe | null>(null);
 
   const identityGuardEnv = String(cfg.identity_guard_env || '').trim();
   const webToolsEnv = String(cfg.web_tools_enabled_env || '').trim();
@@ -111,6 +123,63 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     const bm = raw.banned_models;
     setBannedModels(Array.isArray(bm) ? bm.join('\n') : String(bm || ''));
   }, [values.qoder]);
+
+  useEffect(() => {
+    if (!values.proxy) return;
+    const m = values.proxy.mode;
+    setProxyMode(m === 'direct' || m === 'system' || m === 'custom' || m === 'env' ? m : 'env');
+    setProxyUrl(values.proxy.url ?? '');
+  }, [values.proxy]);
+
+  async function saveProxySettings() {
+    if (proxyMode === 'custom' && !proxyUrl.trim()) {
+      notify.warn('请先填写代理地址（例如 http://127.0.0.1:7890）');
+      return;
+    }
+    setProxySaving(true);
+    setProxyProbeRes(null);
+    try {
+      const saved = await proxyApi.saveSettings({
+        mode: proxyMode,
+        url: proxyUrl.trim(),
+      });
+      notify.ok(
+        saved.effective
+          ? `出站代理已保存并立即生效（${saved.effective}）`
+          : '出站代理已切换为直连并立即生效',
+      );
+      await reload();
+    } catch (e) {
+      notify.err(errText(e));
+    } finally {
+      setProxySaving(false);
+    }
+  }
+
+  async function probeProxySettings() {
+    if (proxyMode === 'custom' && !proxyUrl.trim()) {
+      notify.warn('请先填写代理地址再测试连通性');
+      return;
+    }
+    setProxyProbing(true);
+    setProxyProbeRes(null);
+    try {
+      const res = await proxyApi.probeGlobal({
+        mode: proxyMode,
+        url: proxyUrl.trim(),
+      });
+      setProxyProbeRes(res);
+      if (res.ok) {
+        notify.ok(`连通性测试通过（${res.ms} ms）`);
+      } else {
+        notify.warn('连通性测试失败', res.error || '请检查代理服务是否正在运行');
+      }
+    } catch (e) {
+      notify.err(errText(e));
+    } finally {
+      setProxyProbing(false);
+    }
+  }
 
   async function saveGatewaySettings() {
     setSaving(true);
@@ -312,6 +381,152 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   </div>
                 </div>
               </div>
+            </section>
+
+            {/* 出站代理配置 */}
+            <section className="space-y-4 rounded-[20px] bg-muted p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="flex items-center gap-1.5 text-sm font-medium">
+                      <Globe className="h-4 w-4" />
+                      出站代理配置
+                    </h2>
+                    {proxyCfg && (
+                      <Badge
+                        variant="secondary"
+                        className={
+                          proxyCfg.effective
+                            ? 'rounded-full bg-emerald-500/15 font-mono text-[11px] text-emerald-400'
+                            : 'rounded-full text-[11px] text-muted-foreground'
+                        }
+                      >
+                        {proxyCfg.effective ? `当前代理：${proxyCfg.effective}` : '当前直连（不走代理）'}
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    控制网关访问上游服务器的网络出口；保存后立即热生效并清理旧连接池，无需重启
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="rounded-full"
+                    disabled={proxyProbing || isInitialLoading}
+                    onClick={() => void probeProxySettings()}
+                  >
+                    {proxyProbing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Activity className="h-3.5 w-3.5" />}
+                    测试连通性
+                  </Button>
+                  <Button
+                    size="sm"
+                    className="rounded-full"
+                    disabled={proxySaving || isInitialLoading}
+                    onClick={() => void saveProxySettings()}
+                  >
+                    {proxySaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                    保存代理
+                  </Button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">出站代理模式</Label>
+                  <Select
+                    value={proxyMode}
+                    onValueChange={(v) => {
+                      setProxyMode(v as OutboundProxyMode);
+                      setProxyProbeRes(null);
+                    }}
+                  >
+                    <SelectTrigger className="bg-background"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="direct">直连模式（强制不走代理，推荐）</SelectItem>
+                      <SelectItem value="system">跟随系统代理（实时读取 Windows 系统代理）</SelectItem>
+                      <SelectItem value="custom">自定义代理地址（HTTP / HTTPS）</SelectItem>
+                      <SelectItem value="env">跟随启动环境变量（默认）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                {proxyMode === 'custom' ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <Label className="text-xs text-muted-foreground">代理地址</Label>
+                      {proxyCfg?.system_proxy_detected && proxyUrl.trim() !== proxyCfg.system_proxy_detected && (
+                        <button
+                          type="button"
+                          className="text-[11px] text-blue-400 hover:underline"
+                          onClick={() => setProxyUrl(proxyCfg.system_proxy_detected || '')}
+                        >
+                          填入系统代理 ({proxyCfg.system_proxy_detected})
+                        </button>
+                      )}
+                    </div>
+                    <Input
+                      value={proxyUrl}
+                      onChange={(e) => setProxyUrl(e.target.value)}
+                      placeholder="例如：http://127.0.0.1:7890"
+                      className="bg-background font-mono text-xs"
+                    />
+                  </div>
+                ) : (
+                  <div className="flex flex-col justify-center rounded-xl bg-background/60 px-3.5 py-2.5 text-xs">
+                    {proxyMode === 'system' ? (
+                      proxyCfg?.system_proxy_detected ? (
+                        <div className="text-emerald-400">
+                          检测到系统代理：<span className="font-mono">{proxyCfg.system_proxy_detected}</span>
+                        </div>
+                      ) : (
+                        <div className="text-amber-400">
+                          当前未检测到已开启的系统代理（将自动直连，开启 FlClash 等系统代理后自动生效）
+                        </div>
+                      )
+                    ) : proxyMode === 'direct' ? (
+                      <div className="text-muted-foreground">
+                        强制直连上游服务器，忽略 Windows 系统代理与启动环境变量。
+                      </div>
+                    ) : (
+                      <div className="text-muted-foreground">
+                        {proxyCfg?.env_http_proxy
+                          ? <>读取启动环境变量：<span className="font-mono text-foreground">{proxyCfg.env_http_proxy}</span></>
+                          : '启动环境变量未设置 HTTP_PROXY / HTTPS_PROXY，当前等效直连。'}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {proxyProbeRes && (
+                <div
+                  className={
+                    proxyProbeRes.ok
+                      ? 'rounded-xl bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-400'
+                      : 'rounded-xl bg-red-500/10 px-3.5 py-2.5 text-xs text-red-400'
+                  }
+                >
+                  {proxyProbeRes.ok ? (
+                    <>
+                      连通成功 · <span className="font-mono">{proxyProbeRes.ms} ms</span> ·{' '}
+                      {proxyProbeRes.effective ? `经 ${proxyProbeRes.effective}` : '直连'} →{' '}
+                      <span className="font-mono">{proxyProbeRes.target}</span>
+                      {proxyProbeRes.status ? ` (HTTP ${proxyProbeRes.status})` : ''}
+                    </>
+                  ) : (
+                    <>
+                      连通失败（<span className="font-mono">{proxyProbeRes.ms} ms</span>）：{proxyProbeRes.error || '无法连接到上游'}
+                    </>
+                  )}
+                </div>
+              )}
+
+              <p className="text-[11px] text-muted-foreground">
+                仅支持 <code className="font-mono">http://</code> 与 <code className="font-mono">https://</code> 协议（例如 FlClash / Clash 的 mixed-port 填{' '}
+                <code className="font-mono">http://127.0.0.1:7890</code>）；若单账号已绑定独立代理，则以单账号配置优先。
+              </p>
             </section>
 
             <section className="space-y-3 rounded-[20px] bg-muted p-5">

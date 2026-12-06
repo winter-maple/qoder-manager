@@ -361,4 +361,103 @@ check("release.yml and tests.yml integrate QoderManagerSetup.exe build, compile 
       "build-setup.ps1" in _rel_yml and "QoderManagerSetup.exe" in _rel_yml
       and "QoderManagerSetup.cs" in _tests_yml and "QoderManagerSetup.manifest" in _tests_yml)
 
+# ---------------------------------------------------------------- 8) Global outbound proxy settings & hot-reload
+print("[8] Global outbound proxy settings (direct / system / custom / env) & credential preservation")
+import tempfile
+import shutil
+import qoder_settings as S
+
+_px_tmp = tempfile.mkdtemp(prefix="qd-proxy-cfg-")
+_orig_px_cfg = A.get_global_proxy_config()
+_env_bak_px = os.environ.get("HTTPS_PROXY")
+try:
+    check("outbound_proxy defaults to mode='env' on fresh dir",
+          S.outbound_proxy(_px_tmp) == {"mode": "env", "url": ""},
+          S.outbound_proxy(_px_tmp))
+
+    # Reject socks5 / missing custom URL / invalid port
+    _bad_ok = True
+    for _bad_mode, _bad_url in [("custom", ""), ("custom", "socks5://127.0.0.1:7890"), ("custom", "http://127.0.0.1:99999"), ("bogus", "")]:
+        try:
+            S.set_outbound_proxy(_px_tmp, _bad_mode, _bad_url)
+            _bad_ok = False
+        except ValueError:
+            pass
+    check("set_outbound_proxy rejects empty custom url, socks5, bad port, and unknown mode", _bad_ok)
+
+    # Credential preservation when saving masked URL
+    S.set_outbound_proxy(_px_tmp, "custom", "http://alice:s3cr3t@127.0.0.1:7890")
+    _masked = A.sanitize_proxy_url("http://alice:s3cr3t@127.0.0.1:7890")
+    S.set_outbound_proxy(_px_tmp, "custom", _masked)
+    _stored_px = S.outbound_proxy(_px_tmp)
+    check("set_outbound_proxy preserves stored credentials when masked ***@ URL is re-submitted",
+          _masked == "http://***@127.0.0.1:7890"
+          and _stored_px == {"mode": "custom", "url": "http://alice:s3cr3t@127.0.0.1:7890"},
+          (_masked, _stored_px))
+
+    # Runtime effective_global_proxy_map precedence: direct > env; custom; system; account override > global
+    os.environ["HTTPS_PROXY"] = "http://127.0.0.1:9999"
+    A.set_global_proxy_config("direct", "")
+    _map_direct = A.effective_global_proxy_map()
+    A.set_global_proxy_config("custom", "http://127.0.0.1:7890")
+    _map_custom = A.effective_global_proxy_map()
+    _acc_dir = A.Account({"uid": "px-dir", "realm": "intl", "accessToken": "t", "proxyUrl": "direct"})
+    _acc_inh = A.Account({"uid": "px-inh", "realm": "intl", "accessToken": "t"})
+    with mock.patch.object(A, "read_system_proxy_map", return_value={"http": "http://127.0.0.1:7891", "https": "http://127.0.0.1:7891"}):
+        A.set_global_proxy_config("system", "")
+        _map_sys = A.effective_global_proxy_map()
+    _win_parsed = A._parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7890")
+    check("effective_global_proxy_map honors direct/custom/system modes and Windows ProxyServer format",
+          _map_direct == {}
+          and _map_custom == {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}
+          and _map_sys == {"http": "http://127.0.0.1:7891", "https": "http://127.0.0.1:7891"}
+          and _win_parsed == {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+          (_map_direct, _map_custom, _map_sys, _win_parsed))
+    A.set_global_proxy_config("custom", "http://127.0.0.1:7890")
+    check("account without proxyUrl inherits global custom proxy while account proxyUrl='direct' overrides it",
+          _acc_inh.effective_proxy_map() == {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}
+          and _acc_dir.effective_proxy_map() == {},
+          (_acc_inh.effective_proxy_map(), _acc_dir.effective_proxy_map()))
+    # Compat layer GET/PUT /api/settings/proxy masks credentials and applies hot reload
+    import qoder_wb_compat as W
+    _orig_acc_dir = P.ACCOUNTS_DIR
+    P.ACCOUNTS_DIR = _px_tmp
+    try:
+        class _FakeHandler:
+            def __init__(self, body=None):
+                raw = json.dumps(body).encode("utf-8") if body is not None else b""
+                self.rfile = io.BytesIO(raw)
+                self.headers = {"Content-Length": str(len(raw))} if body is not None else {}
+                self.resp = None
+            def _json(self, code, obj, extra_headers=None):
+                self.resp = (code, obj)
+            def _panel_ok(self):
+                return True
+            def _client_is_loopback(self):
+                return True
+        _h_put = _FakeHandler({"mode": "custom", "url": "http://u:pw123@127.0.0.1:7890"})
+        W.handle_api(P, _h_put, "PUT", "/api/settings/proxy", {})
+        _h_get = _FakeHandler()
+        W.handle_api(P, _h_get, "GET", "/api/settings/proxy", {})
+        _h_bad_probe = _FakeHandler({"mode": "custom", "url": "socks5://127.0.0.1:7890"})
+        W.handle_api(P, _h_bad_probe, "POST", "/api/settings/proxy/probe", {})
+        check("PUT/GET /api/settings/proxy persists, hot-reloads, masks password, and probe rejects socks5",
+              _h_put.resp is not None and _h_put.resp[0] == 200
+              and _h_get.resp is not None and _h_get.resp[0] == 200
+              and _h_get.resp[1].get("mode") == "custom"
+              and _h_get.resp[1].get("url") == "http://***@127.0.0.1:7890"
+              and "pw123" not in json.dumps(_h_get.resp[1])
+              and A.get_global_proxy_config().get("mode") == "custom"
+              and _h_bad_probe.resp is not None and _h_bad_probe.resp[0] == 400,
+              (_h_put.resp, _h_get.resp, _h_bad_probe.resp, A.get_global_proxy_config()))
+    finally:
+        P.ACCOUNTS_DIR = _orig_acc_dir
+finally:
+    A.set_global_proxy_config(_orig_px_cfg.get("mode", "env"), _orig_px_cfg.get("url", ""))
+    if _env_bak_px is None:
+        os.environ.pop("HTTPS_PROXY", None)
+    else:
+        os.environ["HTTPS_PROXY"] = _env_bak_px
+    shutil.rmtree(_px_tmp, ignore_errors=True)
+
 finish()

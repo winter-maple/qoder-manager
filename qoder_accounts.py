@@ -2061,6 +2061,131 @@ def _proxy_map_from_env():
     return out
 
 
+_GLOBAL_PROXY_LOCK = threading.Lock()
+_GLOBAL_PROXY_CFG = {"mode": "env", "url": ""}
+_SYS_PROXY_CACHE = {"ts": 0.0, "map": {}}
+_SYS_PROXY_CACHE_TTL = 2.0
+
+
+def _parse_windows_proxy_server(server):
+    """把 Windows Internet Settings 的 ProxyServer 字符串解析为 http/https 代理映射。"""
+    raw = str(server or "").strip()
+    if not raw:
+        return {}
+    out = {}
+    if "=" in raw:
+        for seg in raw.split(";"):
+            s = seg.strip()
+            if not s or "=" not in s:
+                continue
+            proto, val = s.split("=", 1)
+            proto = proto.strip().lower()
+            val = val.strip()
+            if proto in ("http", "https") and val:
+                if "://" not in val:
+                    val = "http://" + val
+                norm, err = validate_proxy_url(val)
+                if not err and norm not in ("", "direct"):
+                    out[proto] = norm
+        if "https" in out and "http" not in out:
+            out["http"] = out["https"]
+        elif "http" in out and "https" not in out:
+            out["https"] = out["http"]
+        return out
+    val = raw if "://" in raw else ("http://" + raw)
+    norm, err = validate_proxy_url(val)
+    if err or norm in ("", "direct"):
+        return {}
+    return {"http": norm, "https": norm}
+
+
+def read_system_proxy_map(force=False):
+    """按需读取 Windows 系统代理配置（仅在显式启用 system 模式或面板展示时调用）。"""
+    if os.name != "nt":
+        return {}
+    now = time.monotonic()
+    with _GLOBAL_PROXY_LOCK:
+        if not force and (now - _SYS_PROXY_CACHE["ts"]) < _SYS_PROXY_CACHE_TTL:
+            return dict(_SYS_PROXY_CACHE["map"])
+    result = {}
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as rk:
+            enabled, _ = winreg.QueryValueEx(rk, "ProxyEnable")
+            if int(enabled or 0):
+                server, _ = winreg.QueryValueEx(rk, "ProxyServer")
+                result = _parse_windows_proxy_server(server)
+    except Exception:
+        result = {}
+    with _GLOBAL_PROXY_LOCK:
+        _SYS_PROXY_CACHE["ts"] = now
+        _SYS_PROXY_CACHE["map"] = dict(result)
+    return dict(result)
+
+
+def set_global_proxy_config(mode="env", url=""):
+    """更新进程内生效的全局出站代理策略（立即生效，无需重启）。"""
+    m = str(mode or "env").strip().lower()
+    if m not in ("env", "direct", "system", "custom"):
+        m = "env"
+    u = str(url or "").strip()
+    if u:
+        if "://" not in u and m == "custom":
+            u = "http://" + u
+        norm, err = validate_proxy_url(u)
+        u = "" if (err or norm == "direct") else norm
+    if m == "custom" and not u:
+        m = "env"
+    with _GLOBAL_PROXY_LOCK:
+        _GLOBAL_PROXY_CFG["mode"] = m
+        _GLOBAL_PROXY_CFG["url"] = u
+        _SYS_PROXY_CACHE["ts"] = 0.0
+    return {"mode": m, "url": u}
+
+
+def get_global_proxy_config():
+    """返回当前生效的全局出站代理策略副本。"""
+    with _GLOBAL_PROXY_LOCK:
+        return dict(_GLOBAL_PROXY_CFG)
+
+
+def effective_global_proxy_map(mode=None, url=None, force_system=False):
+    """计算当前（或指定候选）全局出站代理映射：
+
+    - mode='env'（默认）: 严格遵守 #27，只读 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY，不读注册表；
+    - mode='direct'     : 强制直连（忽略环境变量代理）；
+    - mode='system'     : 跟随系统代理（Windows 实时读注册表；未开启时回退环境变量）；
+    - mode='custom'     : 使用面板配置的固定 HTTP/HTTPS 代理 URL。
+    """
+    if mode is None:
+        cfg = get_global_proxy_config()
+        m = cfg["mode"]
+        u = cfg["url"]
+    else:
+        m = str(mode or "env").strip().lower()
+        u = str(url or "").strip()
+    if m == "direct":
+        return {}
+    if m == "custom":
+        if not u:
+            return {}
+        if "://" not in u:
+            u = "http://" + u
+        norm, err = validate_proxy_url(u)
+        if err or norm in ("", "direct"):
+            return {}
+        return {"http": norm, "https": norm}
+    if m == "system":
+        sys_map = read_system_proxy_map(force=force_system)
+        if sys_map:
+            return sys_map
+        return _proxy_map_from_env()
+    return _proxy_map_from_env()
+
+
 class _VpcRedirectHandler(urllib.request.HTTPRedirectHandler):
     """VPC 请求只允许在本实例的 HTTPS 默认端口之间重定向。"""
 
@@ -2180,7 +2305,7 @@ def _opener_for_request(*, follow_redirects=True, proxy_map=None):
     """
     if proxy_map is None:
         scoped = getattr(_ACCOUNT_PROXY_CTX, "proxy_map", None)
-        proxies = _proxy_map_from_env() if scoped is None else dict(scoped)
+        proxies = effective_global_proxy_map() if scoped is None else dict(scoped)
     else:
         proxies = dict(proxy_map)
     redirects = _VpcRedirectHandler() if follow_redirects else _NoRedirectHandler()
@@ -2465,7 +2590,7 @@ class Account(object):
             return {}
         if self.proxy_url:
             return {"http": self.proxy_url, "https": self.proxy_url}
-        return _proxy_map_from_env()
+        return effective_global_proxy_map()
 
     def inference_eligible(self):
         """能否接推理流量：启用 + 有凭证 + 代理配置合法（非法代理 fail-closed 拒选）。"""

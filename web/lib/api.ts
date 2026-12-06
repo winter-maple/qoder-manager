@@ -901,10 +901,12 @@ export const proxyApi = {
   savePool: (body: {enabled?: boolean; strategy?: string; interval_seconds?: number}) =>
     put<ProxyPool>('/api/settings/proxy-pool', body),
   settings: () => get<ProxySettings>('/api/settings/proxy'),
-  saveSettings: (body: {http_proxy?: string; update_proxy?: string;
+  saveSettings: (body: {mode?: 'env' | 'direct' | 'system' | 'custom'; url?: string;
+                           http_proxy?: string; update_proxy?: string;
                            global_proxy_enabled?: boolean}) =>
     put<ProxySettings>('/api/settings/proxy', body),
-  probeGlobal: () => post<ProxyProbe>('/api/settings/proxy/probe', {}),
+  probeGlobal: (body?: {mode?: 'env' | 'direct' | 'system' | 'custom'; url?: string}) =>
+    post<ProxyProbe>('/api/settings/proxy/probe', body ?? {}),
 };
 
 export const settingsApi = {

@@ -319,9 +319,16 @@ export interface ProxyRouteList {
   pool: ProxyPool;
 }
 
+export type OutboundProxyMode = 'env' | 'direct' | 'system' | 'custom';
+
 export interface ProxyProbe {
   ok: boolean;
   ms: number;
+  latency_ms?: number;
+  status?: number;
+  target?: string;
+  mode?: OutboundProxyMode;
+  effective?: string;
   exit_ip?: string;
   exit_info?: string;
   error?: string;
@@ -330,6 +337,11 @@ export interface ProxyProbe {
 }
 
 export interface ProxySettings {
+  mode?: OutboundProxyMode;
+  url?: string;
+  has_auth?: boolean;
+  effective_enabled?: boolean;
+  system_proxy_detected?: string;
   http_proxy: string;
   update_proxy: string;
   http_configured: boolean;
@@ -337,7 +349,7 @@ export interface ProxySettings {
   env_http_proxy: string;
   env_update_proxy: string;
   effective: string;
-  source: 'panel' | 'env' | 'none' | 'off';
+  source: 'panel' | 'env' | 'none' | 'off' | 'direct' | 'system' | 'custom';
   probe_url: string;
   global_proxy_enabled: boolean;
 }

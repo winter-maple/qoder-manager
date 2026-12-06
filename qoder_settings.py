@@ -979,3 +979,99 @@ def ensure_machine_salt(accounts_dir):
         data[MACHINE_SALT_KEY] = generated
         save(accounts_dir, data)
         return generated
+
+
+# ---------------------------------------------------------------------------
+# 全局出站代理配置（支持直连 / 跟随系统代理 / 自定义 HTTP(S) 代理 / 继承环境变量）
+# ---------------------------------------------------------------------------
+OUTBOUND_PROXY_KEY = "outbound_proxy"
+OUTBOUND_PROXY_MODES = ("env", "direct", "system", "custom")
+
+
+def _validate_http_proxy_url(raw):
+    """校验全局出站代理 URL（仅允许 http:// 与 https://，拒绝控制字符与越界端口）。"""
+    import urllib.parse
+    text = str(raw or "").strip()
+    if not text:
+        return "", ""
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
+        return text, "代理地址不能包含空格或控制字符"
+    if "://" not in text:
+        text = "http://" + text
+    parsed = urllib.parse.urlsplit(text)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return text, "不支持的代理协议 %r（仅支持 http:// 或 https://）" % (scheme or "")
+    if not parsed.hostname:
+        return text, "代理地址缺少主机名"
+    try:
+        port = parsed.port
+    except ValueError:
+        return text, "代理地址端口格式非法"
+    if port is not None and not (1 <= port <= 65535):
+        return text, "代理端口必须在 1-65535 之间"
+    return text, ""
+
+
+def _mask_proxy_url(raw):
+    """脱敏代理 URL（隐藏凭据与路径），供前端显示与比对是否保留原密码。"""
+    import urllib.parse
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        p = urllib.parse.urlsplit(text)
+        if not p.scheme or not p.hostname:
+            return ""
+        host = ("[%s]" % p.hostname) if ":" in p.hostname else p.hostname
+        port_part = (":%d" % p.port) if p.port else ""
+        auth = "***@" if (p.username is not None or p.password is not None) else ""
+        return "%s://%s%s%s" % (p.scheme.lower(), auth, host, port_part)
+    except Exception:
+        return ""
+
+
+def outbound_proxy(accounts_dir):
+    """读取持久化的全局出站代理配置；未配置时返回 mode='env'（保持 #27 环境变量语义）。"""
+    raw = load(accounts_dir).get(OUTBOUND_PROXY_KEY)
+    if not isinstance(raw, dict):
+        return {"mode": "env", "url": ""}
+    mode = str(raw.get("mode") or "env").strip().lower()
+    if mode not in OUTBOUND_PROXY_MODES:
+        mode = "env"
+    url = str(raw.get("url") or "").strip()
+    if url:
+        norm, err = _validate_http_proxy_url(url)
+        url = "" if err else norm
+    if mode == "custom" and not url:
+        mode = "env"
+    return {"mode": mode, "url": url}
+
+
+def set_outbound_proxy(accounts_dir, mode, url=None):
+    """持久化全局出站代理配置；url 传入带 ***@ 的脱敏串时保留已存凭据。"""
+    m = str(mode or "env").strip().lower()
+    if m not in OUTBOUND_PROXY_MODES:
+        raise ValueError("不支持的代理模式: %s（仅支持 env/direct/system/custom）" % m)
+    with _lock:
+        data = _load_for_update(accounts_dir)
+        prev = data.get(OUTBOUND_PROXY_KEY)
+        prev_url = str(prev.get("url") or "").strip() if isinstance(prev, dict) else ""
+        if url is None:
+            final_url = prev_url
+        else:
+            cand = str(url or "").strip()
+            if cand and prev_url and cand == _mask_proxy_url(prev_url):
+                final_url = prev_url
+            elif cand:
+                norm, err = _validate_http_proxy_url(cand)
+                if err:
+                    raise ValueError(err)
+                final_url = norm
+            else:
+                final_url = ""
+        if m == "custom" and not final_url:
+            raise ValueError("自定义代理模式下必须填写代理地址（例如 http://127.0.0.1:7890）")
+        data[OUTBOUND_PROXY_KEY] = {"mode": m, "url": final_url}
+        save(accounts_dir, data)
+    return {"mode": m, "url": final_url}

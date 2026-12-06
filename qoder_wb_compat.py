@@ -19,7 +19,9 @@ import re
 import secrets
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import zlib
 
 
@@ -4119,13 +4121,146 @@ def _handle_api_inner(px, handler, method, path, query):
             handler._json(200, _build_pricing_info(px))
             return True
 
-    if path == "/api/settings/proxy" and method == "GET":
-        env_p = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or os.environ.get("ALL_PROXY") or ""
+    if path == "/api/settings/proxy":
+        def _build_proxy_settings_view():
+            stored = px.qoder_settings.outbound_proxy(px.ACCOUNTS_DIR)
+            mode = stored.get("mode") or "env"
+            raw_url = stored.get("url") or ""
+            sanitized_url = px.qoder_accounts.sanitize_proxy_url(raw_url) if raw_url else ""
+            has_auth = "***@" in sanitized_url
+            env_map = px.qoder_accounts._proxy_map_from_env()
+            env_p = env_map.get("https") or env_map.get("http") or ""
+            env_sanitized = px.qoder_accounts.sanitize_proxy_url(env_p) if env_p else ""
+            sys_map = px.qoder_accounts.read_system_proxy_map(force=True)
+            sys_p = sys_map.get("https") or sys_map.get("http") or ""
+            sys_sanitized = px.qoder_accounts.sanitize_proxy_url(sys_p) if sys_p else ""
+            eff_map = px.qoder_accounts.effective_global_proxy_map(mode=mode, url=raw_url, force_system=True)
+            eff_p = eff_map.get("https") or eff_map.get("http") or ""
+            eff_sanitized = px.qoder_accounts.sanitize_proxy_url(eff_p) if eff_p else ""
+            if mode == "direct":
+                source = "direct"
+            elif mode == "custom" and eff_sanitized:
+                source = "custom"
+            elif mode == "system":
+                source = "system" if sys_sanitized else ("env" if env_sanitized else "none")
+            else:
+                source = "env" if env_sanitized else "none"
+            probe_target = ("https://api.qoder.sh"
+                            if px.CURRENT_REALM == "intl"
+                            else "https://gateway.qoder.com.cn")
+            return {
+                "mode": mode,
+                "url": sanitized_url,
+                "has_auth": has_auth,
+                "effective": eff_sanitized,
+                "effective_enabled": bool(eff_sanitized),
+                "source": source,
+                "system_proxy_detected": sys_sanitized,
+                "env_http_proxy": env_sanitized,
+                "env_update_proxy": "",
+                "http_proxy": sanitized_url or eff_sanitized,
+                "update_proxy": "",
+                "http_configured": bool(raw_url),
+                "update_configured": False,
+                "probe_url": probe_target,
+                "global_proxy_enabled": bool(eff_sanitized),
+            }
+
+        if method == "GET":
+            handler._json(200, _build_proxy_settings_view())
+            return True
+        if method in ("PUT", "POST"):
+            body = _read_json_body(handler)
+            if body is None:
+                return True
+            try:
+                if "mode" in body:
+                    mode = str(body.get("mode") or "env").strip().lower()
+                    url_arg = body.get("url") if "url" in body else body.get("http_proxy")
+                else:
+                    enabled = body.get("global_proxy_enabled")
+                    url_arg = body.get("http_proxy")
+                    if enabled is False:
+                        mode = "direct"
+                    elif url_arg:
+                        mode = "custom"
+                    else:
+                        mode = "env"
+                px.qoder_settings.set_outbound_proxy(px.ACCOUNTS_DIR, mode, url_arg)
+                px.load_persisted_outbound_proxy()
+            except ValueError as exc:
+                _detail_error(handler, 400, str(exc))
+                return True
+            except Exception as exc:
+                _detail_error(handler, 500, str(exc))
+                return True
+            handler._json(200, _build_proxy_settings_view())
+            return True
+
+    if path == "/api/settings/proxy/probe" and method == "POST":
+        body = _read_json_body(handler, allow_empty=True)
+        if body is None:
+            return True
+        stored = px.qoder_settings.outbound_proxy(px.ACCOUNTS_DIR)
+        cand_mode = str(body.get("mode") or stored.get("mode") or "env").strip().lower()
+        if cand_mode not in px.qoder_settings.OUTBOUND_PROXY_MODES:
+            _detail_error(handler, 400, "不支持的代理模式: %s" % cand_mode)
+            return True
+        cand_url_raw = body.get("url") if "url" in body else stored.get("url", "")
+        cand_url = str(cand_url_raw or "").strip()
+        stored_url = str(stored.get("url") or "").strip()
+        if cand_url and stored_url and cand_url == px.qoder_accounts.sanitize_proxy_url(stored_url):
+            cand_url = stored_url
+        if cand_mode == "custom":
+            if not cand_url:
+                _detail_error(handler, 400, "请先填写代理地址再测试连通性")
+                return True
+            norm_u, err_u = px.qoder_settings._validate_http_proxy_url(cand_url)
+            if err_u:
+                _detail_error(handler, 400, err_u)
+                return True
+            cand_url = norm_u
+        eff_map = px.qoder_accounts.effective_global_proxy_map(
+            mode=cand_mode, url=cand_url, force_system=True)
+        eff_raw = eff_map.get("https") or eff_map.get("http") or ""
+        eff_sanitized = px.qoder_accounts.sanitize_proxy_url(eff_raw) if eff_raw else ""
+        target = ("https://api.qoder.sh/"
+                  if px.CURRENT_REALM == "intl"
+                  else "https://gateway.qoder.com.cn/")
+        t0 = time.perf_counter()
+        ok = False
+        status_code = 0
+        err_msg = ""
+        try:
+            req = urllib.request.Request(target, method="HEAD", headers={"User-Agent": "QoderManager/Probe"})
+            opener = px.qoder_accounts._opener_for_request(follow_redirects=False, proxy_map=eff_map)
+            with opener.open(req, timeout=6) as resp:
+                status_code = int(getattr(resp, "status", 200) or 200)
+                ok = True
+        except urllib.error.HTTPError as exc:
+            status_code = int(getattr(exc, "code", 0) or 0)
+            # 407 = 代理鉴权失败；其余来自上游 TLS 服务器的 HTTP 响应（含 404/405/403）说明代理隧道已打通
+            if status_code == 407:
+                ok = False
+                err_msg = "代理需要身份验证（HTTP 407），请检查用户名和密码"
+            elif 100 <= status_code < 500:
+                ok = True
+            else:
+                ok = False
+                err_msg = "上游返回 HTTP %d" % status_code
+        except Exception as exc:
+            ok = False
+            err_msg = px._friendly_net_error(exc, eff_sanitized or target)
+        latency_ms = int(round((time.perf_counter() - t0) * 1000))
         handler._json(200, {
-            "http_proxy": env_p, "update_proxy": "", "http_configured": bool(env_p),
-            "update_configured": False, "env_http_proxy": env_p, "env_update_proxy": "",
-            "effective": env_p, "source": "env" if env_p else "none",
-            "probe_url": "https://openapi.qoder.com.cn", "global_proxy_enabled": bool(env_p),
+            "ok": ok,
+            "ms": latency_ms,
+            "latency_ms": latency_ms,
+            "status": status_code,
+            "target": target.rstrip("/"),
+            "mode": cand_mode,
+            "effective": eff_sanitized,
+            "error": err_msg,
         })
         return True
 

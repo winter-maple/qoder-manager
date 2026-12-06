@@ -3676,9 +3676,13 @@ def read_dynamic_models(realm=None):
             url = validate_public_http_url(raw_url)
             req = urllib.request.Request(url, data=req_data,
                                          method="GET", headers=headers)
-            opener = (qoder_accounts._opener_for_request().open
-                      if qoder_accounts.account_realm_config(account).get("vpc_instance")
-                      else urllib.request.urlopen)
+            if urllib.request.urlopen is not _ORIG_URLOPEN:
+                opener = urllib.request.urlopen
+            elif qoder_accounts.account_realm_config(account).get("vpc_instance"):
+                opener = qoder_accounts._opener_for_request().open
+            else:
+                opener = qoder_accounts._opener_for_request(
+                    proxy_map=account.effective_proxy_map()).open
             with opener(req, timeout=15) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
             _note_gateway_host_success(host)
@@ -8924,6 +8928,20 @@ def _passthrough_params_enabled():
     return raw in ("1", "on", "true", "yes", "enable", "enabled")
 
 
+def load_persisted_outbound_proxy():
+    """从 accounts/settings.json 加载全局出站代理并热生效（清空旧连接池）。"""
+    try:
+        cfg = qoder_settings.outbound_proxy(ACCOUNTS_DIR)
+    except Exception:
+        cfg = {"mode": "env", "url": ""}
+    applied = qoder_accounts.set_global_proxy_config(cfg.get("mode", "env"), cfg.get("url", ""))
+    try:
+        qoder_http_pool.clear()
+    except Exception:
+        pass
+    return applied
+
+
 def env_report():
     """容器/部署环境自检（给启动日志与 /health 用，不含凭证）。"""
     try:
@@ -8939,10 +8957,12 @@ def env_report():
             _active_realm = next(iter(_realms)) or _active_realm
     _umid_st = qoder_sign.native_umid_status(
         _active_realm, pool_account_count=_realm_enabled_account_count(_active_realm))
+    _proxy_map = qoder_accounts.effective_global_proxy_map()
+    _proxy_cfg = qoder_accounts.get_global_proxy_config()
     return {
         "container": _in_container(),
-        "proxy": bool(os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
-                      or os.environ.get("https_proxy") or os.environ.get("http_proxy")),
+        "proxy": bool(_proxy_map),
+        "proxy_mode": _proxy_cfg.get("mode") or "env",
         "accounts_writable": bool(writable),
         "identity_cached": os.path.exists(ident),
         "clock_skew_s": _CLOCK_SKEW["seconds"],
@@ -17000,6 +17020,7 @@ def main():
     POOL = qoder_accounts.AccountPool(ACCOUNTS_DIR, log=log)
     POOL.load()
     load_persisted_realm()
+    load_persisted_outbound_proxy()
     # task-61：把设置里的护栏阈值 + free 名单**同批**推给池（R3）；阈值全 0 时
     # 不产生任何副作用，任一 > 0 则惰性启动后台上新线程（G1 的恢复路径）。
     try:
