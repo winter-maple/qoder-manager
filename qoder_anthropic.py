@@ -657,6 +657,7 @@ def stream_anthropic_events(inner_lines, model="", holder=None, thinking_mode_ov
                   "cache_read_input_tokens": start_usage["cache_read_input_tokens"],
                   "cache_creation_input_tokens": 0,
                   "output_tokens": 0}}})
+    last_tool_ci = None
     for raw in inner_lines:
         line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
         stripped = line.strip()
@@ -709,11 +710,17 @@ def stream_anthropic_events(inner_lines, model="", holder=None, thinking_mode_ov
             for tc in delta.get("tool_calls") or []:
                 if not isinstance(tc, dict):
                     continue
-                ci = tc.get("index")
-                if not isinstance(ci, int):
-                    ci = len(pending_tools)
                 fn = tc.get("function")
                 fn = fn if isinstance(fn, dict) else {}
+                ci = tc.get("index")
+                if not isinstance(ci, int):
+                    if tc.get("id") or fn.get("name"):
+                        ci = len(pending_tools)
+                    elif last_tool_ci is not None:
+                        ci = last_tool_ci
+                    else:
+                        ci = len(pending_tools)
+                last_tool_ci = ci
                 args = fn.get("arguments")
                 slot = pending_tools.setdefault(ci, {"index": None, "id": "", "name": "",
                                                      "args": [], "args_object": None})

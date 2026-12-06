@@ -65,6 +65,14 @@ jobs:
           if ($csContent -match 'AssemblyVersion\("([^"]+)"\)' -and $Matches[1] -ne "$srcVer.0") {
             throw "QoderManager.cs AssemblyVersion ($($Matches[1])) does not match $srcVer.0"
           }
+          $manifestContent = Get-Content -Raw -Encoding UTF8 "windows\desktop\QoderManager.manifest"
+          if ($manifestContent -match 'assemblyIdentity\s+version="([^"]+)"' -and $Matches[1] -ne "$srcVer.0") {
+            throw "QoderManager.manifest version ($($Matches[1])) does not match $srcVer.0"
+          }
+          $webPkg = Get-Content -Raw -Encoding UTF8 "web\package.json" | ConvertFrom-Json
+          if ($webPkg.version -ne $srcVer) {
+            throw "web/package.json version ($($webPkg.version)) does not match $srcVer"
+          }
 
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "version=$srcVer" >> $env:GITHUB_OUTPUT
@@ -91,7 +99,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           python -m pip install --upgrade pip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install pywebview
+          python -m pip install "pywebview>=5.3,<6"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build QoderManager.exe desktop shell

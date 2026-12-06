@@ -30,6 +30,8 @@ _STALE_EXC = (
     http.client.BadStatusLine,
     http.client.CannotSendRequest,
     http.client.ResponseNotReady,
+    ssl.SSLEOFError,
+    TimeoutError,
     BrokenPipeError,
     ConnectionResetError,
     ConnectionAbortedError,
@@ -254,6 +256,8 @@ class UpstreamHTTPPool(object):
             bucket = self._idle.get(key)
             while bucket:
                 conn, ts = bucket.pop()
+                if not bucket:
+                    self._idle.pop(key, None)
                 if now - ts <= self.idle_ttl and getattr(conn, "sock", None) is not None:
                     self._stats["hits"] += 1
                     return conn, True
@@ -262,6 +266,8 @@ class UpstreamHTTPPool(object):
                 except Exception:
                     pass
                 self._stats["discarded"] += 1
+            if bucket is not None and not bucket:
+                self._idle.pop(key, None)
             self._stats["misses"] += 1
             return None, False
 
@@ -325,12 +331,9 @@ class UpstreamHTTPPool(object):
                 raise urllib.error.URLError("invalid proxy url (missing host)")
             auth_hdrs = _proxy_auth_header(p)
             if scheme == "https":
-                if pscheme == "https":
-                    conn = http.client.HTTPSConnection(
-                        phost, pport, timeout=timeout, context=self._ssl_ctx)
-                else:
-                    conn = http.client.HTTPSConnection(
-                        phost, pport, timeout=timeout, context=self._ssl_ctx)
+                # stdlib HTTPSConnection.set_tunnel issues HTTP CONNECT before TLS wrap
+                conn = http.client.HTTPSConnection(
+                    phost, pport, timeout=timeout, context=self._ssl_ctx)
                 conn.set_tunnel(host, port, headers=auth_hdrs or None)
                 return conn, False, auth_hdrs
             # HTTP target via HTTP/HTTPS proxy: use absolute-form request target

@@ -40,6 +40,12 @@ import socket
 import signal
 import ssl
 import sys
+# Prevent __main__ double-import split-brain when launched via `python qoder_proxy.py`
+# (otherwise `import qoder_proxy` in submodules loads a duplicate module with its own
+# LOG_BUFFER / _usage / _ACTIVE_SERVER).
+if __name__ == "__main__":
+    sys.modules.setdefault("qoder_proxy", sys.modules[__name__])
+import tempfile
 import threading
 import fnmatch
 import time
@@ -366,7 +372,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 
-def install_console_close_handler():
+def install_console_close_handler(on_close=None):
     """Release the port when the console window is closed by the user.
 
     Windows does not kill child processes when a console window closes, so
@@ -387,6 +393,11 @@ def install_console_close_handler():
 
         def _handler(event):
             if event in (CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT):
+                if on_close is not None:
+                    try:
+                        on_close()
+                    except Exception:
+                        pass
                 try:
                     sys.stdout.flush()
                 except Exception:
@@ -428,12 +439,47 @@ class _ExclusiveHTTPServer(ThreadingHTTPServer):
     SO_EXCLUSIVEADDRUSE，抢绑直接 WSAEADDRINUSE。
     """
     allow_reuse_address = not IS_WINDOWS
+    daemon_threads = True
+    request_queue_size = 64
 
     if IS_WINDOWS:  # pragma: no cover - 平台分支
         def server_bind(self):
             self.socket.setsockopt(socket.SOL_SOCKET,
                                    socket.SO_EXCLUSIVEADDRUSE, 1)
             super().server_bind()
+
+
+def _register_pid_file(pid_file):
+    """Write current PID to pid_file and register an owner-checked cleanup.
+
+    Returns the cleanup callable (or None on write error) so both atexit and
+    Windows CTRL_CLOSE_EVENT only remove the file if this process still owns it.
+    """
+    owner_pid = str(os.getpid())
+    try:
+        parent = os.path.dirname(os.path.abspath(pid_file))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(pid_file, "w", encoding="utf-8") as pf:
+            pf.write(owner_pid)
+    except Exception as exc:
+        log("pid file write failed (%s): %s" % (pid_file, exc), level="WARN")
+        return None
+
+    def _drop_pid_file(path=pid_file, expected=owner_pid):
+        try:
+            with open(path, "r", encoding="utf-8") as pf:
+                if pf.read().strip() != expected:
+                    return
+        except OSError:
+            return
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    atexit.register(_drop_pid_file)
+    return _drop_pid_file
 
 
 def serve_http_server(server):
@@ -444,7 +490,9 @@ def serve_http_server(server):
     thread's serve_forever loop and deadlocks. Repeated TERM during close is ignored.
     """
     previous = None
+    previous_break = None
     installed = False
+    installed_break = False
     stopping = False
 
     def terminate(signum, frame):
@@ -457,6 +505,9 @@ def serve_http_server(server):
         if threading.current_thread() is threading.main_thread():
             previous = signal.signal(signal.SIGTERM, terminate)
             installed = True
+            if hasattr(signal, "SIGBREAK"):
+                previous_break = signal.signal(signal.SIGBREAK, terminate)
+                installed_break = True
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -468,6 +519,8 @@ def serve_http_server(server):
         finally:
             if installed:
                 signal.signal(signal.SIGTERM, previous)
+            if installed_break:
+                signal.signal(signal.SIGBREAK, previous_break)
 
 
 CHAT_PATH = ("/algo/api/v2/service/pro/sse/agent_chat_generation"
@@ -525,6 +578,105 @@ def cors_origin_allowed(path):
     if path.startswith(MANAGEMENT_PATH_PREFIXES):
         return False
     return path.startswith(CORS_PATH_PREFIXES)
+
+
+def _normalize_origin(origin):
+    """Return canonical scheme://host[:port] for an HTTP(S) Origin header, or ''."""
+    raw = str(origin or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return ""
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host_fmt = ("[%s]" % host) if ":" in host else host
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return "%s://%s" % (scheme, host_fmt)
+    return "%s://%s:%d" % (scheme, host_fmt, port)
+
+
+def _is_loopback_origin(origin):
+    norm = _normalize_origin(origin)
+    if not norm:
+        return False
+    host = (urlparse(norm).hostname or "").lower()
+    return _is_loopback(host)
+
+
+def cors_allowed_origin(path, origin=""):
+    """Resolve Access-Control-Allow-Origin for an API path (fail-closed against untrusted web origins).
+
+    - Management/panel paths never emit CORS headers.
+    - Explicit QD_CORS_ORIGINS (comma-separated origins, or '*') takes precedence.
+    - By default (QD_CORS_ORIGINS unset), never emit wildcard '*' on unauthenticated
+      localhost: only loopback browser origins (http(s)://127.0.0.1 / localhost / [::1])
+      are echoed back, blocking arbitrary internet pages from reading local inference APIs.
+    """
+    if not cors_origin_allowed(path):
+        return ""
+    raw_cfg = str(os.environ.get("QD_CORS_ORIGINS") or "").strip()
+    req_origin = str(origin or "").strip()
+    if raw_cfg:
+        entries = [item.strip() for item in raw_cfg.split(",") if item.strip()]
+        if "*" in entries:
+            return "*"
+        norm_req = _normalize_origin(req_origin)
+        if not norm_req:
+            return ""
+        allowed_set = {_normalize_origin(e) for e in entries if _normalize_origin(e)}
+        return req_origin if norm_req in allowed_set else ""
+    if req_origin and _is_loopback_origin(req_origin):
+        return req_origin
+    return ""
+
+
+def _same_origin_request_ok(headers):
+    """Defense-in-depth CSRF check for cookie-authenticated mutations.
+
+    Allows requests without browser Origin/Sec-Fetch-Site headers (CLI/curl/tests),
+    but rejects explicit cross-site Sec-Fetch-Site or mismatched Origin vs Host.
+    """
+    if not headers:
+        return True
+    sfs = str(headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sfs == "cross-site":
+        return False
+    origin = str(headers.get("Origin") or "").strip()
+    if not origin:
+        return True
+    if origin.lower() == "null":
+        return False
+    norm_origin = _normalize_origin(origin)
+    if not norm_origin:
+        return False
+    host_hdr = str(headers.get("Host") or "").strip()
+    if not host_hdr:
+        return _is_loopback_origin(norm_origin)
+    try:
+        o_parsed = urlparse(norm_origin)
+        h_parsed = urlparse("http://" + host_hdr)
+        o_host = (o_parsed.hostname or "").lower()
+        h_host = (h_parsed.hostname or "").lower()
+        o_port = o_parsed.port or (443 if o_parsed.scheme == "https" else 80)
+        h_port = h_parsed.port or (443 if o_parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    if o_port != h_port:
+        return False
+    if o_host == h_host:
+        return True
+    # Treat 127.0.0.1 / localhost / ::1 on the same port as same local gateway
+    return _is_loopback(o_host) and _is_loopback(h_host)
 
 
 _lock = threading.Lock()
@@ -809,7 +961,13 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
         for k in USAGE_FIELDS:
             if k in fields:
                 per[k] += fields[k]
-        summary = json.loads(json.dumps(_usage))
+        now_flush = time.time()
+        summary = None
+        if (_USAGE_SUMMARY_FLUSH_INTERVAL > 0
+                and (now_flush - _USAGE_SUMMARY_LAST_FLUSH) >= _USAGE_SUMMARY_FLUSH_INTERVAL):
+            summary = copy.deepcopy(_usage)
+        else:
+            _mark_usage_summary_dirty()
     _persist_usage(row, summary, "usage persist failed")
     # issue #43：把「这个号刚被用过」告诉余额刷新器（**只打标，不联网**）。
     # 打标失败绝不能影响记账/响应，所以整段吞异常。
@@ -838,13 +996,89 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
     return row
 
 
-def _persist_usage(row, summary, fail_label):
-    """Append one JSONL row and atomically rewrite the summary.
+_USAGE_IO_LOCK = threading.Lock()
+_USAGE_SUMMARY_LAST_FLUSH = 0.0
+_USAGE_SUMMARY_DIRTY = False
+try:
+    _USAGE_SUMMARY_FLUSH_INTERVAL = max(
+        0.0, float(os.environ.get("QD_USAGE_SUMMARY_INTERVAL", "30") or "30"))
+except (TypeError, ValueError):
+    _USAGE_SUMMARY_FLUSH_INTERVAL = 30.0
 
-    The temp file carries a unique suffix: two threads writing the same
-    "<summary>.tmp" race, and the loser's os.replace() fails with ENOENT
-    because the winner already renamed the file away.
+
+def _mark_usage_summary_dirty():
+    global _USAGE_SUMMARY_DIRTY
+    _USAGE_SUMMARY_DIRTY = True
+
+
+def _atomic_write_text(path, text, encoding="utf-8"):
+    """Write text atomically via a unique mkstemp temp file + os.replace."""
+    target = Path(path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix="." + target.name + ".", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as fh:
+            fh.write(text)
+        os.replace(tmp_path, str(target))
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _bounded_cache_put(cache, key, value, max_entries=64):
+    """Insert into a plain dict/OrderedDict cache with bounded oldest-first eviction."""
+    if len(cache) >= max_entries and key not in cache:
+        try:
+            oldest = next(iter(cache))
+            cache.pop(oldest, None)
+        except StopIteration:
+            pass
+    cache[key] = value
+
+
+def flush_usage_summary(force=False):
+    """Flush usage-summary.json atomically if dirty (or when force=True)."""
+    global _USAGE_SUMMARY_LAST_FLUSH, _USAGE_SUMMARY_DIRTY
+    if _USAGE_SUMMARY_FLUSH_INTERVAL <= 0 and not force:
+        return False
+    with _lock:
+        if not force and not _USAGE_SUMMARY_DIRTY:
+            return False
+        summary = copy.deepcopy(_usage)
+    try:
+        usage_dir = Path(USAGE_DIR).resolve()
+        if not force and not usage_dir.exists():
+            return False
+        usage_dir.mkdir(parents=True, exist_ok=True)
+        summary_path = usage_dir / os.path.basename(USAGE_SUMMARY)
+        if not summary_path.is_relative_to(usage_dir):
+            raise ValueError("usage path escapes base directory")
+        with _USAGE_IO_LOCK:
+            _atomic_write_text(
+                summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
+            _USAGE_SUMMARY_LAST_FLUSH = time.time()
+            _USAGE_SUMMARY_DIRTY = False
+        return True
+    except Exception:
+        return False
+
+
+atexit.register(flush_usage_summary)
+
+
+def _persist_usage(row, summary, fail_label):
+    """Append one JSONL row under _USAGE_IO_LOCK and debounce usage-summary.json.
+
+    Serializing appends and summary replaces under _USAGE_IO_LOCK prevents Windows
+    WinError 5/32 replace races and stale-snapshot overwrites, while debouncing
+    usage-summary.json eliminates a full deep-copy + temp-file + os.replace on
+    every single hot-path request.
     """
+    global _USAGE_SUMMARY_LAST_FLUSH, _USAGE_SUMMARY_DIRTY
     try:
         usage_dir = Path(USAGE_DIR).resolve()
         usage_dir.mkdir(parents=True, exist_ok=True)
@@ -853,23 +1087,16 @@ def _persist_usage(row, summary, fail_label):
         if not (log_path.is_relative_to(usage_dir)
                 and summary_path.is_relative_to(usage_dir)):
             raise ValueError("usage path escapes base directory")
-        with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-        tmp_summary = usage_dir / (
-            os.path.basename(USAGE_SUMMARY)
-            + ".%d.%d.tmp" % (os.getpid(), threading.get_ident()))
-        if not tmp_summary.is_relative_to(usage_dir):
-            raise ValueError("usage path escapes base directory")
-        try:
-            tmp_summary.write_text(json.dumps(summary, ensure_ascii=False,
-                                              indent=2), encoding="utf-8")
-            os.replace(tmp_summary, summary_path)
-        except Exception:
-            try:
-                os.unlink(tmp_summary)
-            except Exception:
-                pass
-            raise
+        line = json.dumps(row, ensure_ascii=False) + "\n"
+        with _USAGE_IO_LOCK:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+            if (summary is not None and _USAGE_SUMMARY_FLUSH_INTERVAL > 0
+                    and (time.time() - _USAGE_SUMMARY_LAST_FLUSH) >= _USAGE_SUMMARY_FLUSH_INTERVAL):
+                _atomic_write_text(
+                    summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
+                _USAGE_SUMMARY_LAST_FLUSH = time.time()
+                _USAGE_SUMMARY_DIRTY = False
     except Exception as exc:
         log("%s: %s" % (fail_label, exc))
 
@@ -925,7 +1152,13 @@ def record_error(model, status, message, elapsed_ms=None,
         if elapsed_ms is not None:
             _usage["wall_ms_sum"] += elapsed_ms
             _usage["wall_samples"] += 1
-        summary = json.loads(json.dumps(_usage))
+        now_flush = time.time()
+        summary = None
+        if (_USAGE_SUMMARY_FLUSH_INTERVAL > 0
+                and (now_flush - _USAGE_SUMMARY_LAST_FLUSH) >= _USAGE_SUMMARY_FLUSH_INTERVAL):
+            summary = copy.deepcopy(_usage)
+        else:
+            _mark_usage_summary_dirty()
     _persist_usage(row, summary, "error persist failed")
     dur = " %dms" % elapsed_ms if elapsed_ms is not None else ""
     log("request error: model=%s%s status=%s msg=%s"
@@ -1034,7 +1267,7 @@ def perf_stats(sample=5000, realm=None, ttl=10, range=None, since=None, until=No
             return hit[1]
     data = _perf_stats_uncached(sample, realm, since=lo, until=hi)
     with _perf_lock:
-        _perf_cache[key] = (time.time(), data)
+        _bounded_cache_put(_perf_cache, key, (time.time(), data), max_entries=64)
     return data
 
 
@@ -1150,20 +1383,25 @@ def usage_snapshot(realm=None, ttl=10):
             return hit[1]
     data = _usage_snapshot_uncached(r)
     with _snap_lock:
-        _snap_cache[r] = (time.time(), data)
+        _bounded_cache_put(_snap_cache, r, (time.time(), data), max_entries=32)
     return data
 
 
+_PRICING_LOCK = threading.Lock()
 _PRICING_CACHE = {"at": 0.0, "data": {}}
 
 
 def _PRICING_OVERRIDES():
     """usage/pricing-overrides.json，30 秒缓存（改完不用重启）。"""
     now = time.time()
-    if now - _PRICING_CACHE["at"] > 30:
-        _PRICING_CACHE["data"] = qoder_pricing.load_overrides(USAGE_DIR)
-        _PRICING_CACHE["at"] = now
-    return _PRICING_CACHE["data"]
+    with _PRICING_LOCK:
+        if now - _PRICING_CACHE["at"] <= 30:
+            return _PRICING_CACHE["data"]
+    loaded = qoder_pricing.load_overrides(USAGE_DIR)
+    with _PRICING_LOCK:
+        _PRICING_CACHE["data"] = loaded
+        _PRICING_CACHE["at"] = time.time()
+        return _PRICING_CACHE["data"]
 
 
 def _usage_snapshot_uncached(realm=None):
@@ -1422,11 +1660,11 @@ def save_persisted_realm(realm):
             state_file = state_dir / os.path.basename(REALM_STATE_FILE)
             if not state_file.is_relative_to(state_dir):
                 raise ValueError("realm state path escapes base directory")
-            state_file.write_text(
+            _atomic_write_text(
+                state_file,
                 json.dumps({"realm": realm, "updated_at": time.time(),
                             "updated_iso": time.strftime("%Y-%m-%d %H:%M:%S")},
-                           indent=2),
-                encoding="utf-8")
+                           indent=2))
             log("persisted active realm '%s' to disk" % realm)
         except Exception as exc:
             log("failed to persist active realm: %s" % exc)
@@ -1573,7 +1811,7 @@ def usage_by_account(ttl=10, range=None, since=None, until=None):
             return hit[1]
     data = _usage_by_account_uncached(since=lo, until=hi)
     with _byacct_lock:
-        _byacct_cache[key] = (time.time(), data)
+        _bounded_cache_put(_byacct_cache, key, (time.time(), data), max_entries=64)
     return data
 
 
@@ -1628,7 +1866,7 @@ def usage_by_key(ttl=10, range=None, since=None, until=None):
             return hit[1]
     data = _usage_by_key_uncached(since=lo, until=hi)
     with _bykey_lock:
-        _bykey_cache[key] = (time.time(), data)
+        _bounded_cache_put(_bykey_cache, key, (time.time(), data), max_entries=64)
     return data
 
 
@@ -1740,7 +1978,7 @@ def usage_timeseries(realm=None, range=None, since=None, until=None,
             return hit[1]
     data = _usage_timeseries_uncached(r, lo, hi, step)
     with _series_lock:
-        _series_cache[key] = (time.time(), data)
+        _bounded_cache_put(_series_cache, key, (time.time(), data), max_entries=64)
     return data
 
 
@@ -1964,6 +2202,19 @@ def _usage_log_head_ts(probe_bytes=4096):
             return None
         return at if isinstance(at, (int, float)) else None
     return None
+
+
+def _iter_usage_rows_window(since):
+    """Tail-first window scan (O(tail)) with automatic fallback if file timestamps are out of order."""
+    yielded = False
+    for row in _iter_usage_rows_since(since):
+        yielded = True
+        yield row
+    if not yielded:
+        head_ts = _usage_log_head_ts()
+        if head_ts is not None and head_ts >= since:
+            for row in _iter_usage_rows_forward(since):
+                yield row
 
 
 def _usage_daily_uncached(days, group, realm, since):
@@ -3108,10 +3359,7 @@ def _save_models_cache(realm, live):
         rows = [{"key": mid, "meta": meta} for mid, meta in live]
         blob = {"at": time.time(), "realm": realm or "cn", "models": rows}
         path = _models_cache_path(realm)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(blob, fh, ensure_ascii=False)
-        os.replace(tmp, path)
+        _atomic_write_text(path, json.dumps(blob, ensure_ascii=False))
     except Exception as exc:
         log("models cache write failed: %s" % exc, level="WARN")
 
@@ -4131,6 +4379,40 @@ def requested_effort(payload):
     return reasoning_request(payload)[0]
 
 
+def reasoning_extra_params(payload):
+    """Extract qodercli 1.1.106 thinking extras (budget_tokens, preserve_thinking).
+
+    Keeps reasoning_request(payload)'s (effort, intent) contract intact while
+    surfacing explicit numeric budget tokens and preserve_thinking booleans for
+    build_qoder_body().
+    """
+    out = {"budget": None, "preserve": None}
+    if not isinstance(payload, dict):
+        return out
+    extra = payload.get("extra_body")
+    for source in (payload, extra if isinstance(extra, dict) else {}):
+        reasoning = source.get("reasoning")
+        thinking = source.get("thinking")
+        r = reasoning if isinstance(reasoning, dict) else {}
+        t = thinking if isinstance(thinking, dict) else {}
+        if out["budget"] is None:
+            for val in (source.get("reasoning_budget_tokens"),
+                        source.get("thinking_budget"),
+                        t.get("budget_tokens"),
+                        r.get("max_tokens")):
+                if type(val) is int and val > 0:
+                    out["budget"] = val
+                    break
+        if out["preserve"] is None:
+            for val in (source.get("preserve_thinking"),
+                        r.get("preserve"),
+                        t.get("preserve")):
+                if isinstance(val, bool):
+                    out["preserve"] = val
+                    break
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 一键更新（面板按钮 -> 下载 release -> 校验 -> 备份 -> 替换 -> 自动重启）
 # ---------------------------------------------------------------------------
@@ -4298,6 +4580,40 @@ def _pid_alive(pid):
         return False
     if pid <= 0:
         return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        # Windows 上 signal.CTRL_C_EVENT == 0，os.kill(pid, 0) 会向共享控制台
+        # 广播 Ctrl+C 而不是探测存活，必须改用 Win32 OpenProcess + GetExitCodeProcess。
+        if pid > 0xFFFFFFFF:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            ERROR_ACCESS_DENIED = 5
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return True
+                return exit_code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -4336,6 +4652,7 @@ def classify_existing_instance(existing, pid_alive=None):
 UPDATE_CHECK_URL = ("https://api.github.com/repos/winter-maple/"
                     "qoder-manager/releases/latest")
 UPDATE_CHECK_TTL = 6 * 3600
+_UPDATE_CACHE_LOCK = threading.Lock()
 _update_cache = {"at": 0.0, "data": None}
 
 
@@ -4362,9 +4679,10 @@ def check_for_update(force=False):
     网络不可用/被墙时 ok=False + error，看板据此显示"检查失败"而不是误报。
     """
     now = time.time()
-    cached = _update_cache.get("data")
-    if cached and not force and now - _update_cache.get("at", 0) < UPDATE_CHECK_TTL:
-        return cached
+    with _UPDATE_CACHE_LOCK:
+        cached = _update_cache.get("data")
+        if cached and not force and now - _update_cache.get("at", 0) < UPDATE_CHECK_TTL:
+            return cached
     info = {"ok": False, "current": VERSION, "latest": "", "has_update": False,
             "url": "", "published_at": "", "name": "", "checked_at": int(now),
             "error": ""}
@@ -4387,7 +4705,8 @@ def check_for_update(force=False):
         })
     except Exception as exc:
         info["error"] = str(exc)[:160]
-    _update_cache.update({"at": now, "data": info})
+    with _UPDATE_CACHE_LOCK:
+        _update_cache.update({"at": now, "data": info})
     return info
 
 
@@ -6721,6 +7040,37 @@ def _tool_tag_tail_hold(text):
     return ""
 
 
+def _strip_content_for_finish(payload):
+    """Return a shallow copy of payload with delta.content removed while keeping finish_reason."""
+    out = dict(payload)
+    choices = list(payload.get("choices") or [])
+    if choices and isinstance(choices[0], dict):
+        first = dict(choices[0])
+        delta = dict(first.get("delta") or {})
+        delta.pop("content", None)
+        first["delta"] = delta
+        choices[0] = first
+        out["choices"] = choices
+    return out
+
+
+def _strip_content_and_finish(payload):
+    """Return a copy of payload carrying only non-content delta fields (e.g. reasoning_content)."""
+    out = dict(payload)
+    choices = list(payload.get("choices") or [])
+    if not choices or not isinstance(choices[0], dict):
+        return None
+    first = dict(choices[0])
+    delta = {k: v for k, v in (first.get("delta") or {}).items() if k != "content"}
+    if not delta:
+        return None
+    first["delta"] = delta
+    first["finish_reason"] = None
+    choices[0] = first
+    out["choices"] = choices
+    return out
+
+
 def _sse_recover_tool_tags(frames, allowed_names=None):
     """把流式正文里的 `<tool_call> Name {json} </tool_call>` 还原为 tool_calls。
 
@@ -6802,21 +7152,46 @@ def _sse_recover_tool_tags(frames, allowed_names=None):
                 # 里贴的格式），绝不能转成真实调用 —— 误报会真的执行命令。
                 if ("".join(emitted_text) + body).count("```") % 2 == 1:
                     payload2 = _chunk_with_content(payload, body)
+                    if hold and fin:
+                        payload2["choices"][0]["finish_reason"] = None
+                        finish = (_strip_content_for_finish(payload), fin)
                     emitted_text.append(body)
                     yield ("data: " + json.dumps(payload2, ensure_ascii=False)
                            + "\n\n").encode("utf-8")
                     tail = hold
                     continue
+                extra_frame = _strip_content_and_finish(payload)
+                if extra_frame is not None:
+                    yield ("data: " + json.dumps(extra_frame, ensure_ascii=False)
+                           + "\n\n").encode("utf-8")
+                if fin:
+                    finish = (_strip_content_for_finish(payload), fin)
                 buf = body
                 tail = hold
                 continue
             if body:
                 payload2 = _chunk_with_content(payload, body)
+                if hold and fin:
+                    payload2["choices"][0]["finish_reason"] = None
+                    finish = (_strip_content_for_finish(payload), fin)
                 emitted_text.append(body)
                 yield ("data: " + json.dumps(payload2, ensure_ascii=False)
                        + "\n\n").encode("utf-8")
+            else:
+                extra_frame = _strip_content_and_finish(payload)
+                if extra_frame is not None:
+                    yield ("data: " + json.dumps(extra_frame, ensure_ascii=False)
+                           + "\n\n").encode("utf-8")
+                if fin:
+                    finish = (_strip_content_for_finish(payload), fin)
             tail = hold
             continue
+        extra_frame = _strip_content_and_finish(payload)
+        if extra_frame is not None:
+            yield ("data: " + json.dumps(extra_frame, ensure_ascii=False)
+                   + "\n\n").encode("utf-8")
+        if fin:
+            finish = (_strip_content_for_finish(payload), fin)
         buf += piece
 
     if buf:
@@ -7330,6 +7705,10 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
                         "tool_calls": calls}
                 if keep_reasoning and m.get("reasoning_content") is not None:
                     item["reasoning_content"] = m.get("reasoning_content") or ""
+                if (keep_reasoning or structured) \
+                        and isinstance(m.get("reasoning_content_signature"), str) \
+                        and m["reasoning_content_signature"]:
+                    item["reasoning_content_signature"] = m["reasoning_content_signature"]
                 flat.append(item)
                 continue
             calls = []
@@ -7343,15 +7722,22 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
             item = {"role": "assistant", "content": text or ""}
             if keep_reasoning and m.get("reasoning_content") is not None:
                 item["reasoning_content"] = m.get("reasoning_content") or ""
+            if keep_reasoning and isinstance(m.get("reasoning_content_signature"), str) \
+                    and m["reasoning_content_signature"]:
+                item["reasoning_content_signature"] = m["reasoning_content_signature"]
             flat.append(item)
             continue
         if role in ("user", "assistant"):
-            if imgs:
-                # 上游只读消息 content 里的结构化 image_url parts，**不读**
-                # 顶层 image_urls / chat_context.imageUrls（实测：image_urls
-                # 填了模型仍回「我没有收到图片」，改 parts 后正确识别颜色）。
-                # 带图消息保留 parts 形态；顶层 image_urls 仍照填（兼容无害）。
-                _parts = _flatten_content(m.get("content"))
+            _raw_content = m.get("content")
+            if imgs or _content_has_cache_control(_raw_content):
+                # 上游只读消息 content 里的结构化 image_url parts（以及 qodercli
+                # 1.1.106 的 cache_control 块标记），保留 parts 形态。
+                _parts = _flatten_content(_raw_content)
+                if isinstance(_parts, list):
+                    for _p in _parts:
+                        if isinstance(_p, dict) and _p.get("type") == "text" \
+                                and isinstance(_p.get("text"), str):
+                            _p["text"] = sanitize_text(_p["text"])
                 item = {"role": role,
                         "content": _parts if isinstance(_parts, list)
                         else (text or "")}
@@ -7360,6 +7746,10 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
             if role == "assistant" and keep_reasoning \
                     and m.get("reasoning_content") is not None:
                 item["reasoning_content"] = m.get("reasoning_content") or ""
+            if role == "assistant" and (keep_reasoning or structured) \
+                    and isinstance(m.get("reasoning_content_signature"), str) \
+                    and m["reasoning_content_signature"]:
+                item["reasoning_content_signature"] = m["reasoning_content_signature"]
             flat.append(item)
         elif role:  # 未知角色一律降级为 user，不静默丢弃
             flat.append({"role": "user", "content": text or ""})
@@ -7532,11 +7922,14 @@ def build_qoder_body(payload, account, model_key, realm=None, conversation=None)
     mc["url"] = ""
     mc["source"] = "system"
     mc["max_input_tokens"] = catalog_meta.get("max_input_tokens") or 180000
-    # issue #106：官方清单默认 ~200K，但模型实际支持 1M 档——允许按请求/设置抬窗。
+    # issue #106 + qodercli 1.1.106 sXs：同时同步 model_config.max_input_tokens
+    # （向后兼容）与 parameters.context_length（1.1.106 实际下发字段）。
+    _ctx_override = None
     try:
         _ctx = model_context_override(payload, model_key, model, r)
         if _ctx:
-            mc["max_input_tokens"] = _ctx
+            _ctx_override = int(_ctx)
+            mc["max_input_tokens"] = _ctx_override
     except Exception as _exc:
         log("context override failed: %s" % _exc, level="WARN", tag="chat")
     body["model_config"] = mc
@@ -7561,8 +7954,10 @@ def build_qoder_body(payload, account, model_key, realm=None, conversation=None)
         body["image_urls"] = images
     body["chat_context"] = cc
 
-    # parameters：max_tokens / reasoning_effort
+    # parameters：max_tokens / context_length / reasoning_effort / enable_thinking
     params = body.get("parameters") or {}
+    if _ctx_override:
+        params["context_length"] = _ctx_override
     max_tokens = payload.get("max_tokens") or payload.get("max_completion_tokens")
     # issue #101：已知该模型的上游输出上限时先 clamp（学到的或 catalog 带的）
     if max_tokens:
@@ -7575,8 +7970,10 @@ def build_qoder_body(payload, account, model_key, realm=None, conversation=None)
             params["max_tokens"] = int(max_tokens)
         except (TypeError, ValueError):
             pass
-    # 提取与 usage 记账共用同一实现（requested_effort），避免两处口径漂移
-    effort = requested_effort(payload)
+    # 提取与 usage 记账共用同一实现（reasoning_request），对齐 qodercli 1.1.106 sXs：
+    # 显式思考意图同步下发 enable_thinking / reasoning_budget_tokens / preserve_thinking。
+    effort, r_intent = reasoning_request(payload)
+    r_extra = reasoning_extra_params(payload)
     if effort:
         norm, note = normalize_reasoning_effort(effort, catalog_meta)
         if note:
@@ -7584,6 +7981,17 @@ def build_qoder_body(payload, account, model_key, realm=None, conversation=None)
                 % (note, model_key or model, supported_efforts(catalog_meta)), tag="chat")
         if norm:
             params["reasoning_effort"] = norm
+            params["enable_thinking"] = (norm != "none")
+            if norm != "none" and r_extra["budget"] is not None:
+                params["reasoning_budget_tokens"] = r_extra["budget"]
+    elif r_intent == "enabled_default":
+        params["enable_thinking"] = True
+    elif r_intent == "budget_unsupported":
+        params["enable_thinking"] = True
+        if r_extra["budget"] is not None:
+            params["reasoning_budget_tokens"] = r_extra["budget"]
+    if r_extra["preserve"] is not None:
+        params["preserve_thinking"] = r_extra["preserve"]
     # 对齐 qodercli 1.1.104 dk()：将已归一化的 tool_choice 透传进 parameters.tool_choice
     # （绝不修改入参 payload；与 normalize_tool_choice 保持同口径）。
     _tc_raw = payload.get("tool_choice")
@@ -8151,23 +8559,24 @@ class UpstreamQueued(UpstreamStatus):
 
 
 
+_QUALITY_LOCK = threading.Lock()
 _QUALITY_CACHE = {"at": 0.0, "data": None}
 
 
 def quality_snapshot(limit=500, ttl=30.0):
     """面板质量指标（issue #87）：TTFT p50/p90、输出速度、排队率、回读命中。
 
-    数据来自 usage/usage.jsonl 尾部（跳过没有 account 的测试夹具行），
-    30 秒缓存，避免面板轮询把 JSON 解析做满。
+    数据来自 usage/usage.jsonl 尾部（通过 _tail_lines O(tail) 读取，避免全文件
+    readlines() 爆内存），30 秒缓存，避免面板轮询把 JSON 解析做满。
     """
     now = time.time()
-    if _QUALITY_CACHE["data"] and now - _QUALITY_CACHE["at"] < ttl:
-        return _QUALITY_CACHE["data"]
+    with _QUALITY_LOCK:
+        if _QUALITY_CACHE["data"] and now - _QUALITY_CACHE["at"] < ttl:
+            return _QUALITY_CACHE["data"]
     ttfts, tps = [], []
     rows = 0
     try:
-        with open(USAGE_LOG, encoding="utf-8", errors="ignore") as fh:
-            tail = fh.readlines()[-limit:]
+        tail = _tail_lines(USAGE_LOG, limit)
         for line in tail:
             try:
                 r = json.loads(line)
@@ -8190,19 +8599,22 @@ def quality_snapshot(limit=500, ttl=30.0):
         values = sorted(values)
         return round(values[min(len(values) - 1, int(len(values) * p))], 1)
 
+    with _RISK_LOCK:
+        q_total = int(RISK_STATS.get("queue") or 0)
+        rec_leak = int(RECOVERY_STATS.get("leak") or 0)
+        rec_dsml = int(RECOVERY_STATS.get("dsml") or 0)
     data = {
         "requests": rows,
         "ttft_p50_ms": _pct(ttfts, 0.5),
         "ttft_p90_ms": _pct(ttfts, 0.9),
         "tps_p50": round(tps and sorted(tps)[len(tps) // 2], 1) if tps else None,
-        "queue_total": int(RISK_STATS.get("queue") or 0),
-        "queue_rate": (round((RISK_STATS.get("queue") or 0) / rows, 4)
-                       if rows else None),
-        "recovery": {"leak": int(RECOVERY_STATS.get("leak") or 0),
-                     "dsml": int(RECOVERY_STATS.get("dsml") or 0)},
+        "queue_total": q_total,
+        "queue_rate": (round(q_total / rows, 4) if rows else None),
+        "recovery": {"leak": rec_leak, "dsml": rec_dsml},
         "queue_mode": queue_mode(),
     }
-    _QUALITY_CACHE.update({"at": now, "data": data})
+    with _QUALITY_LOCK:
+        _QUALITY_CACHE.update({"at": now, "data": data})
     return data
 
 
@@ -8372,21 +8784,24 @@ def _is_transient_transport(exc):
 
 # issue #64：容器运行时的自检项。COSY 签名带时间戳，容器时钟漂移会直接 401，
 # 这是「容器里莫名失效」的常见原因之一，必须在启动时看得见。
+_CLOCK_SKEW_LOCK = threading.Lock()
 _CLOCK_SKEW = {"seconds": None, "checked_at": 0.0}
 
 
 def _measure_clock_skew(timeout=4.0):
     """用上游 Date 头测时钟漂移（无鉴权、只发 HEAD，结果缓存 10 分钟）。"""
     now = time.time()
-    if _CLOCK_SKEW["seconds"] is not None and now - _CLOCK_SKEW["checked_at"] < 600:
-        return _CLOCK_SKEW["seconds"]
+    with _CLOCK_SKEW_LOCK:
+        if _CLOCK_SKEW["seconds"] is not None and now - _CLOCK_SKEW["checked_at"] < 600:
+            return _CLOCK_SKEW["seconds"]
     # 走 qoder_accounts 的代理感知 opener（#27：代理只认环境变量，且每请求现建），
     # 不在这里直连——否则容器里设了 HTTPS_PROXY 也测不准、还破坏出站基线。
     try:
         skew = qoder_accounts.upstream_clock_skew(timeout=timeout)
         if skew is None:
             return None
-        _CLOCK_SKEW.update({"seconds": skew, "checked_at": now})
+        with _CLOCK_SKEW_LOCK:
+            _CLOCK_SKEW.update({"seconds": skew, "checked_at": now})
         return skew
     except Exception:
         return None
@@ -8715,9 +9130,10 @@ def _note_quota_cooldown(account, status, detail, where, model=None):
 
 def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None):
     """信封层非 200（如 403 队列满/Token被拒、429 等）冷却该账号并解绑会话，触发下次选号轮换。"""
-    if isinstance(exc, InvalidToolArguments):
-        # issue #37：坏参数是模型生成内容的问题，**不是账号不可用**——
-        # 记录成账号冷却会让一个健康账号被无辜停用（还会解绑会话）。
+    if isinstance(exc, (InvalidToolArguments, UpstreamStreamError)):
+        # issue #37 / mid-stream transport hiccup: neither malformed model tool
+        # arguments nor an after-establishment stream read/idle error indicates
+        # an unhealthy account, so avoid cooling the account or breaking affinity.
         return
     if not account or not hasattr(account, "note_error"):
         return
@@ -8843,6 +9259,7 @@ def _envelope_queue_action(exc, realm, model, state):
 # 这里从错误文本里解析 N，按 (realm, model) 记住并持久化，之后请求直接 clamp
 # （并在 /v1/models 暴露 max_output_tokens），客户端不必再猜。
 # ---------------------------------------------------------------------------
+_MAX_OUT_LIMITS_LOCK = threading.RLock()
 _MAX_OUT_LIMITS = {}          # (realm, model) -> (limit, ts)
 _MAX_OUT_LIMIT_TTL = 7 * 86400
 _MAX_TOKENS_RANGE_RE = re.compile(
@@ -8855,30 +9272,37 @@ def _max_out_limits_path():
 
 def _load_max_out_limits():
     path = _max_out_limits_path()
-    if _MAX_OUT_LIMITS or not os.path.exists(path):
-        return
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        for key, val in (data or {}).items():
-            if not isinstance(val, dict):
-                continue
-            realm, _, model = key.partition("|")
-            lim = int(val.get("limit") or 0)
-            if lim > 0:
-                _MAX_OUT_LIMITS[(realm, model)] = (lim, float(val.get("at") or 0))
-    except Exception as exc:
-        log("load max-output-limits failed: %s" % exc, level="WARN", tag="chat")
+    with _MAX_OUT_LIMITS_LOCK:
+        if _MAX_OUT_LIMITS or not os.path.exists(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            for key, val in (data or {}).items():
+                if not isinstance(val, dict):
+                    continue
+                realm, _, model = key.partition("|")
+                lim = int(val.get("limit") or 0)
+                if lim > 0:
+                    _MAX_OUT_LIMITS[(realm, model)] = (lim, float(val.get("at") or 0))
+        except Exception as exc:
+            log("load max-output-limits failed: %s" % exc, level="WARN", tag="chat")
 
 
 def _save_max_out_limits():
     try:
-        os.makedirs(USAGE_DIR, exist_ok=True)
-        data = {}
-        for (realm, model), (lim, ts) in _MAX_OUT_LIMITS.items():
-            data["%s|%s" % (realm, model)] = {"limit": int(lim), "at": ts}
-        with open(_max_out_limits_path(), "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
+        now = time.time()
+        with _MAX_OUT_LIMITS_LOCK:
+            expired = [k for k, (_lim, ts) in _MAX_OUT_LIMITS.items()
+                       if ts and (now - ts) >= _MAX_OUT_LIMIT_TTL]
+            for k in expired:
+                _MAX_OUT_LIMITS.pop(k, None)
+            data = {
+                "%s|%s" % (realm, model): {"limit": int(lim), "at": ts}
+                for (realm, model), (lim, ts) in _MAX_OUT_LIMITS.items()
+            }
+        _atomic_write_text(
+            _max_out_limits_path(), json.dumps(data, ensure_ascii=False, indent=2))
     except Exception as exc:
         log("save max-output-limits failed: %s" % exc, level="WARN", tag="chat")
 
@@ -8903,11 +9327,13 @@ def learn_max_output_limit(detail, model="", realm=None):
             keys.append((realm, up))
     except Exception:
         pass
-    prev = _MAX_OUT_LIMITS.get(keys[0])
-    if prev and prev[0] == limit:
-        return limit
-    for key in keys:
-        _MAX_OUT_LIMITS[key] = (limit, time.time())
+    with _MAX_OUT_LIMITS_LOCK:
+        prev = _MAX_OUT_LIMITS.get(keys[0])
+        if prev and prev[0] == limit:
+            return limit
+        now = time.time()
+        for key in keys:
+            _MAX_OUT_LIMITS[key] = (limit, now)
     _save_max_out_limits()
     log("learned max_tokens limit for %s/%s = %d (clamping from now on)"
         % (realm, model or "?", limit), level="WARN", tag="chat")
@@ -8925,10 +9351,13 @@ def max_output_limit(model, realm=None):
     """已学到的输出上限（含 catalog 自带的 maxOutputTokens），没有则 None。"""
     realm = realm or CURRENT_REALM
     _load_max_out_limits()
-    for cand in (model or "", _resolve_upstream_key_safe(model, realm)):
-        hit = _MAX_OUT_LIMITS.get((realm, cand))
-        if hit and time.time() - hit[1] < _MAX_OUT_LIMIT_TTL:
-            return hit[0]
+    now = time.time()
+    cands = (model or "", _resolve_upstream_key_safe(model, realm))
+    with _MAX_OUT_LIMITS_LOCK:
+        for cand in cands:
+            hit = _MAX_OUT_LIMITS.get((realm, cand))
+            if hit and now - hit[1] < _MAX_OUT_LIMIT_TTL:
+                return hit[0]
     try:
         meta = catalog_meta_for(model, realm) if model else {}
     except Exception:
@@ -9225,6 +9654,7 @@ class PayloadTooLarge(UpstreamStatus):
 # ---------------------------------------------------------------------------
 _CLIENT_CTX = threading.local()
 _ADMIN_JOBS = qoder_admin.JobRegistry()
+_TEAM_GUARD_LOG_LOCK = threading.Lock()
 _TEAM_GUARD_LOG = {"warned_wait": False, "ips": {}}
 
 
@@ -9344,8 +9774,12 @@ def _team_acquire(account, model=""):
 
     def _on_warn(kind, eff_limit, active, hard_cap):
         if kind == "soft":
-            if not _TEAM_GUARD_LOG["warned_wait"]:
-                _TEAM_GUARD_LOG["warned_wait"] = True
+            should_log = False
+            with _TEAM_GUARD_LOG_LOCK:
+                if not _TEAM_GUARD_LOG["warned_wait"]:
+                    _TEAM_GUARD_LOG["warned_wait"] = True
+                    should_log = True
+            if should_log:
                 log("team guard: concurrency limit %d reached for %s - "
                     "using bounded soft lease (%d/%d)"
                     % (eff_limit, account.uid[:8], active, hard_cap),
@@ -9398,9 +9832,20 @@ def _team_note_client(account):
         limit = int(os.environ.get("QD_TEAM_MAX_CLIENTS") or 3)
         if n > limit:
             key = account.uid[:8]
-            last = _TEAM_GUARD_LOG["ips"].get(key, 0)
-            if now - last > 1800:
-                _TEAM_GUARD_LOG["ips"][key] = now
+            should_log = False
+            with _TEAM_GUARD_LOG_LOCK:
+                ips_map = _TEAM_GUARD_LOG["ips"]
+                if len(ips_map) > 512:
+                    stale_keys = [k for k, ts in ips_map.items() if now - ts > 3600]
+                    for k in stale_keys:
+                        ips_map.pop(k, None)
+                    if len(ips_map) > 512:
+                        ips_map.clear()
+                last = ips_map.get(key, 0)
+                if now - last > 1800:
+                    ips_map[key] = now
+                    should_log = True
+            if should_log:
                 log("team guard: account %s used from %d distinct clients in "
                     "the last hour - if this is a shared key, the org audit "
                     "will see it (issue #56)" % (account.uid[:8], n),
@@ -9745,203 +10190,205 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         _team_lease = _team_acquire(account, model)
         if _team_lease is None:
             _team_lease = _pop_pending_soft_lease(account)
-        _team_note_client(account)
+        _lease_transferred = False
+        try:
+            _team_note_client(account)
 
-        # ---- 发起请求（瞬时上游故障同账号快速重试） ----
-        resp = None
-        last_exc = None
-        detail = ""
-        tries = 0                 # 瞬时故障重试计数（1s/2s 退避）
-        while True:
-            try:
-                sess = _get_cosy_session(account)
-                headers = sess.headers(encoded, raw_url, model_key=model_key,
-                                       sse=True)
-                chat_url = validate_public_http_url(raw_url)
-                req = urllib.request.Request(chat_url,
-                                             data=encoded.encode("utf-8"),
-                                             method="POST", headers=headers)
-                _ADAPTIVE_THROTTLE.note_request()
-                _acct_proxy_map = account.effective_proxy_map()
-                if qoder_accounts.is_configured_vpc_host(
-                        urllib.parse.urlsplit(chat_url).hostname):
-                    with qoder_accounts.account_proxy_scope(account):
-                        resp = qoder_accounts._opener_for_request().open(req, timeout=600)
-                elif urllib.request.urlopen is not _ORIG_URLOPEN:
-                    # 单元测试打桩 urllib.request.urlopen 时保持兼容
-                    resp = urllib.request.urlopen(req, timeout=600)
-                elif qoder_http_pool.pool_enabled():
-                    resp = qoder_http_pool.open_request(
-                        req, timeout=600, proxy_map=_acct_proxy_map)
-                else:
-                    resp = qoder_accounts._opener_for_request(
-                        proxy_map=_acct_proxy_map).open(req, timeout=600)
-                break
-            except urllib.error.HTTPError as exc:
+            # ---- 发起请求（瞬时上游故障同账号快速重试） ----
+            resp = None
+            last_exc = None
+            detail = ""
+            tries = 0                 # 瞬时故障重试计数（1s/2s 退避）
+            while True:
                 try:
-                    detail = exc.read(600).decode("utf-8", "replace")
-                except Exception:
-                    detail = ""
-                # 错误体只能读一次：把已读详情挂到异常上，处理器二次 read
-                # 会拿到残缺/空内容，统一从 qoder_detail 取。
-                try:
-                    exc.qoder_detail = detail
-                except Exception:
-                    pass
-                last_exc = exc
-                if _is_upstream_model_rejection(exc.code, detail):
-                    detail = exc.qoder_detail = _MODEL_REJECTION_DETAIL
-                    exc.close()
-                    # Keep request text and raw provider data out of this diagnostic.
-                    log("upstream model rejected: status=%s realm=%s messages=%d tools=%d images=%d"
-                        % (exc.code, realm, len(body_obj.get("messages") or []),
-                           len(body_obj.get("tools") or []),
-                           sum(1 for msg in body_obj.get("messages") or []
-                               for part in (msg.get("content") if isinstance(msg.get("content"), list) else [])
-                               if isinstance(part, dict) and part.get("type") == "image_url")),
-                        level="WARN", tag="chat")
-                    # Break to the common lease release and request-fault path.
+                    sess = _get_cosy_session(account)
+                    headers = sess.headers(encoded, raw_url, model_key=model_key,
+                                           sse=True)
+                    chat_url = validate_public_http_url(raw_url)
+                    req = urllib.request.Request(chat_url,
+                                                 data=encoded.encode("utf-8"),
+                                                 method="POST", headers=headers)
+                    _ADAPTIVE_THROTTLE.note_request()
+                    _acct_proxy_map = account.effective_proxy_map()
+                    if qoder_accounts.is_configured_vpc_host(
+                            urllib.parse.urlsplit(chat_url).hostname):
+                        with qoder_accounts.account_proxy_scope(account):
+                            resp = qoder_accounts._opener_for_request().open(req, timeout=600)
+                    elif urllib.request.urlopen is not _ORIG_URLOPEN:
+                        # 单元测试打桩 urllib.request.urlopen 时保持兼容
+                        resp = urllib.request.urlopen(req, timeout=600)
+                    elif qoder_http_pool.pool_enabled():
+                        resp = qoder_http_pool.open_request(
+                            req, timeout=600, proxy_map=_acct_proxy_map)
+                    else:
+                        resp = qoder_accounts._opener_for_request(
+                            proxy_map=_acct_proxy_map).open(req, timeout=600)
                     break
-                # issue #38：上游排队 -> 等放行后重试同一账号（不把排队 JSON
-                # 交给客户端）。仅在预算与单轮上限内等待；超出即按原错误走
-                # 既有分类（fail-open 语义不变）。
-                note_queue_observation(_queue_scope(account, model_key, raw_url), detail)
-                if usage_ctx.get("_queue_probe_once"):
-                    usage_ctx["_queue_probe_account"] = account
-                qwait = _queue_wait_seconds(detail)
-                if usage_ctx.get("_queue_probe_once"):
-                    _team_release(account, _team_lease)
-                    _team_lease = None
-                    if qwait > 0:
-                        raise UpstreamQueued(qwait, detail)
-                    raise UpstreamStatus(exc.code, detail)
-                _can_wait = (qwait > 0 and queue_tries < QUEUE_MAX_ROUNDS
-                             and qwait <= QUEUE_WAIT_MAX_SECS
-                             and (time.time() - queue_start) + qwait
-                             <= QUEUE_WAIT_BUDGET_SECS)
-                # issue #87：visible 模式由调用方（流式 handler）提供 on_queue，
-                # 它在**流内**发心跳+排队提示；fast 模式直接抛给 handler 返回 503。
-                if _can_wait and on_queue is not None:
-                    queue_tries += 1
-                    log("upstream queued on '%s' model '%s' - waiting %ds "
-                        "(round %d/%d, visible)"
-                        % (account.uid[:8], model, qwait, queue_tries,
-                           QUEUE_MAX_ROUNDS), level="WARN", tag="chat")
+                except urllib.error.HTTPError as exc:
                     try:
-                        on_queue(qwait, detail, queue_tries, QUEUE_MAX_ROUNDS)
+                        detail = exc.read(600).decode("utf-8", "replace")
+                    except Exception:
+                        detail = ""
+                    # 错误体只能读一次：把已读详情挂到异常上，处理器二次 read
+                    # 会拿到残缺/空内容，统一从 qoder_detail 取。
+                    try:
+                        exc.qoder_detail = detail
                     except Exception:
                         pass
-                    time.sleep(qwait + 1 + random.uniform(0, QUEUE_WAIT_JITTER_SECS))
-                    continue
-                if qwait > 0 and queue_mode() != "wait":
-                    raise UpstreamQueued(qwait, detail,
-                                         int(time.time() - queue_start))
-                if _can_wait:
-                    queue_tries += 1
-                    log("upstream queued on '%s' model '%s' - waiting %ds "
-                        "(round %d/%d)"
-                        % (account.uid[:8], model, qwait, queue_tries,
-                           QUEUE_MAX_ROUNDS), level="WARN", tag="chat")
-                    # 抖动 0~2s：多客户端同时被唤醒会一起打同一队列
-                    time.sleep(qwait + 1 + random.uniform(0, QUEUE_WAIT_JITTER_SECS))
-                    continue
-                # 429/401/403 与客户端参数错：立即进入分类，不重试
-                if exc.code in (429, 401, 403):
-                    break
-                # 图片转换超时与首字超时不同：保留输入，只允许同账号重试一次。
-                # 重试耗尽后在外层直接上抛，不把整个账号池都拖入转换/冷却。
-                if _is_image_conversion_timeout(detail):
-                    if _take_image_retry(usage_ctx):
+                    last_exc = exc
+                    if _is_upstream_model_rejection(exc.code, detail):
+                        detail = exc.qoder_detail = _MODEL_REJECTION_DETAIL
+                        exc.close()
+                        # Keep request text and raw provider data out of this diagnostic.
+                        log("upstream model rejected: status=%s realm=%s messages=%d tools=%d images=%d"
+                            % (exc.code, realm, len(body_obj.get("messages") or []),
+                               len(body_obj.get("tools") or []),
+                               sum(1 for msg in body_obj.get("messages") or []
+                                   for part in (msg.get("content") if isinstance(msg.get("content"), list) else [])
+                                   if isinstance(part, dict) and part.get("type") == "image_url")),
+                            level="WARN", tag="chat")
+                        # Break to the common lease release and request-fault path.
+                        break
+                    # issue #38：上游排队 -> 等放行后重试同一账号（不把排队 JSON
+                    # 交给客户端）。仅在预算与单轮上限内等待；超出即按原错误走
+                    # 既有分类（fail-open 语义不变）。
+                    note_queue_observation(_queue_scope(account, model_key, raw_url), detail)
+                    if usage_ctx.get("_queue_probe_once"):
+                        usage_ctx["_queue_probe_account"] = account
+                    qwait = _queue_wait_seconds(detail)
+                    if usage_ctx.get("_queue_probe_once"):
+                        if qwait > 0:
+                            raise UpstreamQueued(qwait, detail)
+                        raise UpstreamStatus(exc.code, detail)
+                    _can_wait = (qwait > 0 and queue_tries < QUEUE_MAX_ROUNDS
+                                 and qwait <= QUEUE_WAIT_MAX_SECS
+                                 and (time.time() - queue_start) + qwait
+                                 <= QUEUE_WAIT_BUDGET_SECS)
+                    # issue #87：visible 模式由调用方（流式 handler）提供 on_queue，
+                    # 它在**流内**发心跳+排队提示；fast 模式直接抛给 handler 返回 503。
+                    if _can_wait and on_queue is not None:
+                        queue_tries += 1
+                        log("upstream queued on '%s' model '%s' - waiting %ds "
+                            "(round %d/%d, visible)"
+                            % (account.uid[:8], model, qwait, queue_tries,
+                               QUEUE_MAX_ROUNDS), level="WARN", tag="chat")
+                        try:
+                            on_queue(qwait, detail, queue_tries, QUEUE_MAX_ROUNDS)
+                        except Exception:
+                            pass
+                        time.sleep(qwait + 1 + random.uniform(0, QUEUE_WAIT_JITTER_SECS))
+                        continue
+                    if qwait > 0 and queue_mode() != "wait":
+                        raise UpstreamQueued(qwait, detail,
+                                             int(time.time() - queue_start))
+                    if _can_wait:
+                        queue_tries += 1
+                        log("upstream queued on '%s' model '%s' - waiting %ds "
+                            "(round %d/%d)"
+                            % (account.uid[:8], model, qwait, queue_tries,
+                               QUEUE_MAX_ROUNDS), level="WARN", tag="chat")
+                        # 抖动 0~2s：多客户端同时被唤醒会一起打同一队列
+                        time.sleep(qwait + 1 + random.uniform(0, QUEUE_WAIT_JITTER_SECS))
+                        continue
+                    # 429/401/403 与客户端参数错：立即进入分类，不重试
+                    if exc.code in (429, 401, 403):
+                        break
+                    # 图片转换超时与首字超时不同：保留输入，只允许同账号重试一次。
+                    # 重试耗尽后在外层直接上抛，不把整个账号池都拖入转换/冷却。
+                    if _is_image_conversion_timeout(detail):
+                        if _take_image_retry(usage_ctx):
+                            tries += 1
+                            log("image conversion timeout: one bounded retry, images retained",
+                                level="WARN", tag="image")
+                            time.sleep(1)
+                            continue
+                        break
+                    # 首字超时：同账号重试几乎必然再超时（会拖到客户端 idle timeout），
+                    # 直接 break 让外层换账号——换 worker 才有意义。
+                    if _is_first_token_timeout(detail):
+                        log("upstream first-token timeout on '%s' model '%s' - "
+                            "rotating to another account instead of retrying"
+                            % (account.uid[:8], model), level="WARN", tag="chat")
+                        note_risk("timeout", detail)
+                        break
+                    if _is_transient_upstream(exc.code, detail) \
+                            and tries < TRANSIENT_MAX_RETRIES:
+                        backoff = tries + 1      # 1s, 2s（tries 从 0 计）
+                        log("transient upstream HTTP %d on '%s' model '%s' "
+                            "(try %d/%d), retry in %ds"
+                            % (exc.code, account.uid[:8], model, tries + 1,
+                               TRANSIENT_MAX_RETRIES + 1, backoff),
+                            level="WARN", tag="chat")
                         tries += 1
-                        log("image conversion timeout: one bounded retry, images retained",
-                            level="WARN", tag="image")
-                        time.sleep(1)
+                        time.sleep(backoff)
                         continue
                     break
-                # 首字超时：同账号重试几乎必然再超时（会拖到客户端 idle timeout），
-                # 直接 break 让外层换账号——换 worker 才有意义。
-                if _is_first_token_timeout(detail):
-                    log("upstream first-token timeout on '%s' model '%s' - "
-                        "rotating to another account instead of retrying"
-                        % (account.uid[:8], model), level="WARN", tag="chat")
-                    note_risk("timeout", detail)
+                except Exception as exc:
+                    if usage_ctx.get("_queue_probe_once"):
+                        raise
+                    last_exc = exc
+                    detail = ""
+                    # 传输层瞬时故障（TLS EOF / 连接重置 / 超时）同样原地重试；
+                    # 若还有官方备用推理域名，优先换域名（对整域故障更有效）。
+                    if _is_transient_transport(exc) \
+                            and tries < TRANSIENT_MAX_RETRIES:
+                        if host_i + 1 < len(hosts):
+                            host_i += 1
+                            raw_url = hosts[host_i] + CHAT_PATH
+                            log("transient transport error on '%s' model '%s' "
+                                "(try %d/%d): %s - switching gateway host to %s"
+                                % (account.uid[:8], model, tries + 1,
+                                   TRANSIENT_MAX_RETRIES + 1, str(exc)[:120],
+                                   hosts[host_i]),
+                                level="WARN", tag="chat")
+                        else:
+                            log("transient transport error on '%s' model '%s' "
+                                "(try %d/%d): %s - retry in %ds"
+                                % (account.uid[:8], model, tries + 1,
+                                   TRANSIENT_MAX_RETRIES + 1,
+                                   str(exc)[:120], tries + 1),
+                                level="WARN", tag="chat")
+                        tries += 1
+                        time.sleep(tries)
+                        continue
                     break
-                if _is_transient_upstream(exc.code, detail) \
-                        and tries < TRANSIENT_MAX_RETRIES:
-                    backoff = tries + 1      # 1s, 2s（tries 从 0 计）
-                    log("transient upstream HTTP %d on '%s' model '%s' "
-                        "(try %d/%d), retry in %ds"
-                        % (exc.code, account.uid[:8], model, tries + 1,
-                           TRANSIENT_MAX_RETRIES + 1, backoff),
-                        level="WARN", tag="chat")
-                    tries += 1
-                    time.sleep(backoff)
-                    continue
-                break
-            except Exception as exc:
-                if usage_ctx.get("_queue_probe_once"):
-                    _team_release(account, _team_lease)
-                    _team_lease = None
-                    raise
-                last_exc = exc
-                detail = ""
-                # 传输层瞬时故障（TLS EOF / 连接重置 / 超时）同样原地重试；
-                # 若还有官方备用推理域名，优先换域名（对整域故障更有效）。
-                if _is_transient_transport(exc) \
-                        and tries < TRANSIENT_MAX_RETRIES:
-                    if host_i + 1 < len(hosts):
-                        host_i += 1
-                        raw_url = hosts[host_i] + CHAT_PATH
-                        log("transient transport error on '%s' model '%s' "
-                            "(try %d/%d): %s - switching gateway host to %s"
-                            % (account.uid[:8], model, tries + 1,
-                               TRANSIENT_MAX_RETRIES + 1, str(exc)[:120],
-                               hosts[host_i]),
-                            level="WARN", tag="chat")
-                    else:
-                        log("transient transport error on '%s' model '%s' "
-                            "(try %d/%d): %s - retry in %ds"
-                            % (account.uid[:8], model, tries + 1,
-                               TRANSIENT_MAX_RETRIES + 1,
-                               str(exc)[:120], tries + 1),
-                            level="WARN", tag="chat")
-                    tries += 1
-                    time.sleep(tries)
-                    continue
-                break
 
-        if resp is not None:
-            # 同一请求换号后成功了：先前失败的账号确实有问题，此刻才落三族账
-            # （喂熔断/降权）。随后统一复位本账号；note_success 是
-            # clear_error(model) 的超集，刻意不动 balance_until。
-            for note, msg in blame:
-                note(msg)
-            account.note_success(model=model)
-            if qoder_keepalive.enabled() and only_account is None:
-                # 缓存保温：登记这条刚成功的真实对话（默认关闭，见
-                # qoder_keepalive 模块说明）。配套 issue：上游隐式前缀缓存
-                # 实测 ~5 分钟闲置过期，闲置后首发全量重写（0% 命中全价）。
-                # 只登记真实客户端流量：only_account 路径是账号测试/诊断探测。
+            if resp is not None:
+                # 同一请求换号后成功了：先前失败的账号确实有问题，此刻才落三族账
+                # （喂熔断/降权）。随后统一复位本账号；note_success 是
+                # clear_error(model) 的超集，刻意不动 balance_until。
+                for note, msg in blame:
+                    note(msg)
+                account.note_success(model=model)
+                if qoder_keepalive.enabled() and only_account is None:
+                    # 缓存保温：登记这条刚成功的真实对话（默认关闭，见
+                    # qoder_keepalive 模块说明）。配套 issue：上游隐式前缀缓存
+                    # 实测 ~5 分钟闲置过期，闲置后首发全量重写（0% 命中全价）。
+                    # 只登记真实客户端流量：only_account 路径是账号测试/诊断探测。
+                    try:
+                        qoder_keepalive.observe(
+                            payload, session_id=body_obj.get("session_id"),
+                            account_uid=account.uid, realm=realm,
+                            model=str(payload.get("model") or ""))
+                    except Exception:
+                        pass
                 try:
-                    qoder_keepalive.observe(
-                        payload, session_id=body_obj.get("session_id"),
-                        account_uid=account.uid, realm=realm,
-                        model=str(payload.get("model") or ""))
-                except Exception:
+                    resp._qd_model_audit = usage_ctx
+                    resp._qd_queue_scope = _queue_scope(account, model_key, raw_url)
+                except (AttributeError, TypeError):
                     pass
-            try:
-                resp._qd_model_audit = usage_ctx
-                resp._qd_queue_scope = _queue_scope(account, model_key, raw_url)
-            except (AttributeError, TypeError):
-                pass
-            if _team_lease:
-                # 关闭/退出时自动释放租约（handler 都走 with resp / resp.close）
-                return _TeamLeaseResp(resp, account, _team_lease), account, encoded
-            return resp, account, encoded
-
-        # 本次尝试失败：先还租约，再做错误分类（分类里可能 continue/raise）
-        _team_release(account, _team_lease)
-        _team_lease = None
+                if _team_lease:
+                    # 关闭/退出时自动释放租约（handler 都走 with resp / resp.close）
+                    wrapped = _TeamLeaseResp(resp, account, _team_lease)
+                    _lease_transferred = True
+                    return wrapped, account, encoded
+                return resp, account, encoded
+        finally:
+            # 无论异常上抛（含 UpstreamQueued / _queue_probe_once）还是本轮失败，
+            # 只要租约未移交给 _TeamLeaseResp，就必须归还，避免重试自锁。
+            if _team_lease is not None and not _lease_transferred:
+                _team_release(account, _team_lease)
+                _team_lease = None
 
         exc = last_exc
         # 重试多轮时同一个异常的 body 可能已被读空：detail 为空就走挂在异常上的
@@ -10696,8 +11143,32 @@ def _new_id(prefix):
     return prefix + uuid.uuid4().hex
 
 
+def _clean_cache_control(piece):
+    """Extract a valid cache_control marker ({type, optional ttl}) from a content block."""
+    if not isinstance(piece, dict):
+        return None
+    cc = piece.get("cache_control")
+    if not isinstance(cc, dict):
+        return None
+    ctype = str(cc.get("type") or "").strip()
+    if not ctype:
+        return None
+    out = {"type": ctype}
+    if cc.get("ttl") is not None:
+        out["ttl"] = cc["ttl"]
+    return out
+
+
+def _content_has_cache_control(content):
+    if isinstance(content, dict):
+        return _clean_cache_control(content) is not None
+    if isinstance(content, list):
+        return any(_clean_cache_control(p) is not None for p in content)
+    return False
+
+
 def _flatten_content(content):
-    """Flatten Responses-style content into text, or OpenAI vision parts."""
+    """Flatten Responses-style content into text, or OpenAI vision/cache_control parts."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -10716,10 +11187,14 @@ def _flatten_content(content):
         if not isinstance(piece, dict):
             continue
         ptype = piece.get("type") or ""
+        cc = _clean_cache_control(piece)
         if ptype in ("input_text", "output_text", "text", "summary_text"):
             t = piece.get("text") or ""
             texts.append(t)
-            parts.append({"type": "text", "text": t})
+            part = {"type": "text", "text": t}
+            if cc:
+                part["cache_control"] = cc
+            parts.append(part)
         elif ptype in ("input_image", "image_url", "image") or "image_url" in piece:
             url = piece.get("image_url") or piece.get("url")
             if isinstance(url, dict):
@@ -10728,9 +11203,12 @@ def _flatten_content(content):
                 mime = piece.get("mimeType") or piece.get("mime_type") or "image/png"
                 url = "data:%s;base64,%s" % (mime, piece["data"])
             if url:
-                parts.append({"type": "image_url", "image_url": {"url": url}})
-    if any(p.get("type") == "image_url" for p in parts):
-        return parts          # multimodal: keep structured parts
+                part = {"type": "image_url", "image_url": {"url": url}}
+                if cc:
+                    part["cache_control"] = cc
+                parts.append(part)
+    if any(p.get("type") == "image_url" or "cache_control" in p for p in parts):
+        return parts          # multimodal or prompt-cache markers: keep structured parts
     return "\n".join(t for t in texts if t)
 
 
@@ -11156,7 +11634,9 @@ def responses_to_chat(payload, hosted_web=False):
             chat[key] = payload[key]
     if payload.get("max_output_tokens") is not None:
         chat["max_tokens"] = payload["max_output_tokens"]
-    for key in ("reasoning", "reasoning_effort", "thinking", "thinking_budget", "enable_thinking", "extra_body"):
+    for key in ("reasoning", "reasoning_effort", "thinking", "thinking_budget",
+                "reasoning_budget_tokens", "preserve_thinking", "enable_thinking",
+                "extra_body"):
         if key in payload:
             chat[key] = payload[key]
     # Responses historically gives reasoning.effort priority over its top-level alias.
@@ -11867,23 +12347,54 @@ def _responses_failed_frame(holder, code, message):
 # ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
+def _http_client_timeout():
+    raw = os.environ.get("QD_HTTP_CLIENT_TIMEOUT")
+    if raw is None or not str(raw).strip():
+        return 60.0
+    try:
+        val = float(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return 60.0
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Bound idle HTTP/1.1 keep-alive / stalled client sockets so they cannot pin
+    # OS worker threads indefinitely.
+    timeout = _http_client_timeout()
     # Which configured API key the caller used, set by _key_ok(). Its bound
     # realm decides the upstream exit for this request alone.
     key_entry = None
 
+    def parse_request(self):
+        self._idle_keepalive = False
+        return super(Handler, self).parse_request()
+
     def handle(self):
+        self._idle_keepalive = False
         try:
-            super(Handler, self).handle()
-        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            self.close_connection = True
+            self.handle_one_request()
+            while not self.close_connection:
+                self._idle_keepalive = True
+                self.handle_one_request()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError,
+                socket.timeout, TimeoutError):
             pass
 
     def finish(self):
         try:
             super(Handler, self).finish()
-        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError,
+                socket.timeout, TimeoutError):
             pass
+
+    def log_error(self, fmt, *args):
+        # Normal idle HTTP/1.1 keep-alive expiration should not spam gateway logs.
+        if fmt == "Request timed out: %r" and getattr(self, "_idle_keepalive", False):
+            return
+        super(Handler, self).log_error(fmt, *args)
 
     server_version = "qd-proxy/" + VERSION
 
@@ -11915,6 +12426,23 @@ class Handler(BaseHTTPRequestHandler):
                 args = (" ".join(first), *args[1:])
         log(fmt % args)
 
+    def _send_cors_headers(self, preflight=False):
+        origin = (self.headers.get("Origin") or "").strip() if getattr(self, "headers", None) else ""
+        allowed = cors_allowed_origin(self.path, origin)
+        if not allowed:
+            return
+        self.send_header("Access-Control-Allow-Origin", allowed)
+        if allowed != "*":
+            self.send_header("Vary", "Origin")
+        if preflight:
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type, X-API-Key, X-Realm, X-QD-Context, "
+                "anthropic-version, anthropic-beta",
+            )
+            self.send_header("Access-Control-Allow-Methods",
+                             "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+
     def _sse_begin(self):
         """开始一个 HTTP/1.1 SSE 流：用 chunked 编码，保持连接可复用。
 
@@ -11936,8 +12464,7 @@ class Handler(BaseHTTPRequestHandler):
             realm_reason = getattr(self, "realm_reason", "") or ""
             if realm_reason:
                 self.send_header("X-Qoder-Realm-Reason", realm_reason)
-        if cors_origin_allowed(self.path):
-            self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
         self.end_headers()
         self._chunked = True
 
@@ -12060,8 +12587,7 @@ class Handler(BaseHTTPRequestHandler):
             realm_reason = getattr(self, "realm_reason", "") or ""
             if realm_reason:
                 self.send_header("X-Qoder-Realm-Reason", realm_reason)
-        if cors_origin_allowed(self.path):
-            self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -12069,6 +12595,7 @@ class Handler(BaseHTTPRequestHandler):
         code = _client_error_status(code, err_type)   # issue #137
         extra = {"Retry-After": int(retry_after)} if retry_after else {}
         if close_connection:
+            self.close_connection = True
             extra["Connection"] = "close"
         self._json(code, {"error": {"message": message, "type": err_type,
                                     "code": code}}, extra_headers=extra or None)
@@ -12095,7 +12622,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         return self._error(404, "not found: %s%s" % (p, (" — " + hint) if hint else ""),
-                           "invalid_request_error")
+                           "invalid_request_error",
+                           close_connection=(getattr(self, "command", None) in ("POST", "PUT", "PATCH", "DELETE")))
 
     def _rate_limited(self, exc):
         """429 with Retry-After, so clients back off instead of hammering."""
@@ -12115,8 +12643,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Retry-After", str(wait))
-        if cors_origin_allowed(self.path):
-            self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -12136,8 +12663,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Disposition",
                          'attachment; filename="%s"' % safe)
         self.send_header("Cache-Control", "no-store")
-        if cors_origin_allowed(self.path):
-            self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -12361,11 +12887,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(204)
-        if cors_origin_allowed(self.path):
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "*")
-            self.send_header("Access-Control-Allow-Methods",
-                             "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        self._send_cors_headers(preflight=True)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -12445,8 +12967,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            if cors_origin_allowed(self.path):
-                self.send_header("Access-Control-Allow-Origin", "*")
+            self._send_cors_headers()
             self.end_headers()
             return self.wfile.write(body)
         if path == "/agents/cli":
@@ -12463,8 +12984,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/x-python; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            if cors_origin_allowed(self.path):
-                self.send_header("Access-Control-Allow-Origin", "*")
+            self._send_cors_headers()
             self.end_headers()
             return self.wfile.write(body)
         if path == "/agents":
@@ -12887,6 +13407,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/accounts/credits":
             if not self._authorized():
                 return
+            if not _same_origin_request_ok(self.headers):
+                return self._error(403, "cross-origin state-changing GET blocked", "permission_error")
             # #25：只强刷 enabled 且有凭证的号 —— 禁用号/坏凭证号打上游会被
             # 回一个空账本，把本地账本再零化一次；被跳过的号在 skipped 里可区分。
             targets, skipped = _refreshable_accounts(POOL.accounts if POOL else [])
@@ -13065,8 +13587,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition",
                              'attachment; filename="%s"' % filename)
             self.send_header("Content-Length", str(len(text_content)))
-            if cors_origin_allowed(self.path):
-                self.send_header("Access-Control-Allow-Origin", "*")
+            self._send_cors_headers()
             self.end_headers()
             self.wfile.write(text_content)
             return
@@ -13428,7 +13949,7 @@ class Handler(BaseHTTPRequestHandler):
             now = time.time()
             key = ("admin-overview", stamp, int(now//10), metadata)
             result = _USAGE_REPORT_CACHE.get(key, lambda: qoder_admin.build_overview(
-                _iter_usage_rows_forward(now-6*3600-600), accounts, now=now), ttl=10,
+                _iter_usage_rows_window(now-6*3600-600), accounts, now=now), ttl=10,
                 valid=lambda: _usage_log_fingerprint() == stamp)
             result.update(version=VERSION, realm=CURRENT_REALM,
                           keys=sum(k.get("enabled", True) is not False for k in configured_keys()),
@@ -13835,6 +14356,17 @@ class Handler(BaseHTTPRequestHandler):
             if not targets:
                 return self._json(200, {"ok": False, "msg": "未找到可用账号（账号已禁用或缺少凭证）"})
             res = qoder_tasks.run_batch_checkin(targets, gap=1.0)
+            for item in (res.get("results") or []):
+                qoder_activity.record(
+                    USAGE_DIR, "checkin", bool(item.get("ok")),
+                    uid=item.get("uid") or "",
+                    nickname=item.get("nickname") or "",
+                    realm=item.get("realm") or "",
+                    detail=item.get("detail") or "",
+                    amount=int(item.get("earned_credit") or 0),
+                    outcome=item.get("state") or "",
+                    source="manual",
+                )
             qoder_tasks.invalidate_panel_cache()   # 写操作后失效面板短缓存
             return self._json(200, {
                 "ok": res["ok"],
@@ -13953,7 +14485,8 @@ class Handler(BaseHTTPRequestHandler):
                     USAGE_DIR, "checkin", bool(res.get("ok")),
                     uid=account.uid, nickname=account.nickname,
                     realm=getattr(account, "realm", "") or "",
-                    detail=detail, amount=amount, outcome=outcome)
+                    detail=detail, amount=amount, outcome=outcome,
+                    source="manual")
                 return {
                     "uid": account.uid,
                     "nickname": account.nickname,
@@ -15160,7 +15693,13 @@ class Handler(BaseHTTPRequestHandler):
                                        min(attempts + 1, _queue_budget()),
                                        _queue_budget()),
                                     level="WARN", tag="chat")
-                                time.sleep(_envelope_retry_wait(exc, attempts))
+                                if not self._wait_for_upstream_retry(
+                                        _envelope_retry_wait(exc, attempts)):
+                                    record_error(model, 499, "client disconnected while waiting in queue",
+                                                 elapsed_ms=int((time.time() - t_start) * 1000),
+                                                 stream=True, account=account.uid if account else None,
+                                                 key_id=self._key_id_for_usage())
+                                    return
                                 if _is_image_conversion_timeout(exc.detail):
                                     cur.close()  # Release team concurrency before reopening.
                                 try:
@@ -15362,6 +15901,16 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             return qoder_wb_compat.handle_api(
                 sys.modules[__name__], self, "POST", path, parse_qs(parsed.query))
+        if self._is_panel_route(path) or path == "/credits/probe":
+            if not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error", close_connection=True)
+            if not _same_origin_request_ok(self.headers):
+                return self._error(403, "cross-origin panel mutation blocked", "permission_error", close_connection=True)
+        elif path in ("/panel/login", "/panel/logout", "/panel/password"):
+            if path != "/panel/login" and not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error", close_connection=True)
+            if not _same_origin_request_ok(self.headers):
+                return self._error(403, "cross-origin panel mutation blocked", "permission_error", close_connection=True)
         if path.startswith("/admin/"):
             if not self._panel_ok():
                 return self._error(401, "panel password required", "invalid_request_error")
@@ -15650,6 +16199,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "invalid_request_error")
             return self._handle_diag_checkin(payload)
         if is_account_route:
+            if not _same_origin_request_ok(self.headers):
+                return self._error(403, "cross-origin panel mutation blocked", "permission_error")
             return self._handle_accounts(path, payload)
         # 本地 web 工具：客户端声明了内置 web_search / web_fetch 时由网关代跑
         if path in ("/v1/chat/completions", "/chat/completions",
@@ -15959,16 +16510,19 @@ class Handler(BaseHTTPRequestHandler):
                     self._sse_end()
                     return
                 if not emitted:
+                    record_error(model, 502, "empty upstream stream",
+                                 elapsed_ms=int((time.time() - t_start) * 1000),
+                                 stream=True, account=account.uid if account else None,
+                                 key_id=self._key_id_for_usage())
                     if not committed:
-                        record_error(model, 502, "empty upstream stream",
-                                     elapsed_ms=int((time.time() - t_start) * 1000),
-                                     stream=True, account=account.uid if account else None,
-                                     key_id=self._key_id_for_usage())
                         return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
                     err = json.dumps({"error": {
                         "message": "empty upstream stream",
                         "type": "server_error"}})
                     self._sse_write(("data: %s\n\n" % err).encode("utf-8"))
+                    self._sse_write(b"data: [DONE]\n\n")
+                    self._sse_end()
+                    return
                 self._sse_write(b"data: [DONE]\n\n")
                 self._sse_end()
                 wall = int((time.time() - t_start) * 1000)
@@ -16233,24 +16787,6 @@ def main():
             log("legacy usage preserved: copied=%s conflicts=%s" %
                 (_migration["copied"], _migration["conflicts"]), tag="system")
 
-    # issue #50：把 PID 落盘，交给 stop.bat 精确停止（只认这个 PID + 命令行
-    # 校验，绝不做「杀掉所有 python」那种模糊匹配）。
-    if args.pid_file:
-        try:
-            with open(args.pid_file, "w", encoding="utf-8") as _pf:
-                _pf.write(str(os.getpid()))
-
-            def _drop_pid_file(path=args.pid_file):
-                try:
-                    os.remove(path)
-                except Exception:
-                    pass
-
-            atexit.register(_drop_pid_file)
-        except Exception as _exc:
-            log("pid file write failed (%s): %s" % (args.pid_file, _exc),
-                level="WARN")
-
     if args.lan and args.host == "127.0.0.1":
         args.host = "0.0.0.0"
     if args.usage_dir:
@@ -16399,7 +16935,7 @@ def main():
     except Exception:
         pass
     from qoder_scheduler import Scheduler
-    SCHEDULER = Scheduler(POOL)
+    SCHEDULER = Scheduler(POOL, usage_dir=USAGE_DIR)
     SCHEDULER.start()
 
     if not POOL.accounts:
@@ -16529,6 +17065,9 @@ def main():
     # schedule_shutdown() 才有对象可关（子进程/测试里会是 None）。
     global _ACTIVE_SERVER
     _ACTIVE_SERVER = server
+    # issue #50：端口独占绑定成功后再把 PID 落盘，避免重复启动/绑定失败覆盖或
+    # 误删正在运行实例的 PID 文件；退出时按 PID 归属校验后再删除。
+    _drop_pid = _register_pid_file(args.pid_file) if args.pid_file else None
 
     # 启动预热（后台线程，不阻塞监听）：拉一次动态模型清单并注册显示名，
     # 让「客户端跳过 /v1/models 直接发新模型名」的第一条请求也能解析对
@@ -16552,9 +17091,17 @@ def main():
         log("cache keepalive on: interval=%ss max_age=%ss max_convs=%s"
             % (qoder_keepalive.interval(), qoder_keepalive.max_age(),
                qoder_keepalive.max_convs()), tag="keepalive")
+    def _console_close_cleanup():
+        if _drop_pid is not None:
+            _drop_pid()
+        try:
+            server.socket.close()
+        except Exception:
+            pass
+
     # 进程生命周期内保持 handler 引用：SetConsoleCtrlHandler 存的是裸指针，
     # 回调被 GC 会在关窗时崩溃。
-    _ctrl_handler = install_console_close_handler()
+    _ctrl_handler = install_console_close_handler(on_close=_console_close_cleanup)
     serve_http_server(server)
 
 

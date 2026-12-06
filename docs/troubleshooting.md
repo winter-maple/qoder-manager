@@ -19,7 +19,7 @@
 
 大多数情况是网关根本没在运行，请求没有到达网关。先运行 `python _diag_gateway.py --chat` 确认。
 
-- **Windows**：`start-qoder-proxy.bat` 在后台运行。查看 `qoder-proxy.log` / `qoder-proxy.err.log`；再次运行启动脚本会提示服务是否已经在运行
+- **Windows**：`start-qoder-proxy.bat` 在后台运行。查看 `logs\gateway.log` / `logs\gateway.err.log`；再次运行启动脚本会提示服务是否已经在运行
 - **Linux / macOS / 局域网脚本**：在前台运行，关闭终端服务就停止了
 - 如果日志的时间戳停在某一时刻，之后再也没有出现 `POST /v1/chat/completions`，说明网关已经停止
 

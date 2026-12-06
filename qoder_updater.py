@@ -12,6 +12,7 @@
 5. 容器不自杀：Docker 里替换代码没有意义（镜像重建会覆盖），直接给指令。
 6. 单飞：同一时刻只允许一个更新任务。
 """
+import hashlib
 import io
 import json
 import os
@@ -34,7 +35,13 @@ PROTECTED_TOP = {
 }
 
 COPY_SUFFIXES = (".py", ".html", ".md", ".json", ".bat", ".sh", ".txt",
-                 ".yml", ".yaml", ".cfg", ".toml", ".ini", ".css", ".js")
+                 ".yml", ".yaml", ".cfg", ".toml", ".ini", ".css", ".js",
+                 ".mjs", ".ts", ".tsx", ".svg", ".png", ".ico", ".woff",
+                 ".woff2", ".webp")
+
+_TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CHECKSUM_ASSET_NAMES = ("sha256sums", "sha256sums.txt", "checksums.txt")
 
 _LOCK = threading.Lock()
 _STATE = {"running": False, "last": None}
@@ -73,8 +80,115 @@ def _in_container():
         return False
 
 
+def validate_tag(tag):
+    """Validate release tag format before embedding in GitHub tarball URL."""
+    val = str(tag or "").strip()
+    if not val or not _TAG_RE.fullmatch(val):
+        raise ValueError("invalid release tag: %r" % (val,))
+    return val
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(64 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _parse_sha256sums(text):
+    """Parse standard `<64-hex>  <filename>` SHA256SUMS lines -> {name: hex}."""
+    out = {}
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].strip().lower(), parts[1].strip().lstrip("*")
+        if _SHA256_RE.fullmatch(digest) and name:
+            out[name.replace("\\", "/").lstrip("./")] = digest
+    return out
+
+
+def verify_tarball_sha256(tar_path, expected_sha256):
+    """Verify downloaded release tarball against expected SHA-256 hex digest."""
+    want = str(expected_sha256 or "").strip().lower()
+    if not _SHA256_RE.fullmatch(want):
+        return "invalid expected SHA-256 digest"
+    got = _sha256_file(tar_path)
+    if got != want:
+        return "release tarball SHA-256 mismatch: expected=%s got=%s" % (want[:16], got[:16])
+    return ""
+
+
+def verify_release_manifest(release_root):
+    """If the extracted release ships a SHA256SUMS manifest, verify all entries fail-closed."""
+    manifest_path = None
+    for cand in ("SHA256SUMS", "SHA256SUMS.txt"):
+        p = os.path.join(release_root, cand)
+        if os.path.isfile(p):
+            manifest_path = p
+            break
+    if not manifest_path:
+        return ""
+    try:
+        with io.open(manifest_path, encoding="utf-8") as fh:
+            entries = _parse_sha256sums(fh.read())
+    except Exception as exc:
+        return "cannot read release SHA256SUMS: %s" % exc
+    if not entries:
+        return "release SHA256SUMS is empty or invalid"
+    root_abs = os.path.abspath(release_root)
+    for rel, expected in entries.items():
+        if rel.startswith("/") or ".." in rel.split("/"):
+            return "release SHA256SUMS contains invalid path: %s" % rel
+        full = os.path.abspath(os.path.join(release_root, rel))
+        if not (full == root_abs or full.startswith(root_abs + os.sep)):
+            return "release SHA256SUMS escapes release root: %s" % rel
+        if not os.path.isfile(full):
+            return "release SHA256SUMS missing file: %s" % rel
+        got = _sha256_file(full)
+        if got != expected:
+            return "release SHA256SUMS mismatch for %s" % rel
+    return ""
+
+
+def _resolve_release_tarball_sha256(rel, expected_sha256="", timeout=15):
+    """Resolve expected tarball SHA-256 from arg, env, or release SHA256SUMS asset."""
+    direct = str(expected_sha256 or os.environ.get("QD_UPDATE_SHA256") or "").strip()
+    if direct:
+        return direct
+    if rel.get("sha256"):
+        return str(rel["sha256"]).strip()
+    sums_url = str(rel.get("checksums_url") or "").strip()
+    if not sums_url:
+        return ""
+    req = urllib.request.Request(sums_url, headers={"User-Agent": "qoder-proxy-updater"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        text = resp.read(256 * 1024).decode("utf-8", "replace")
+    entries = _parse_sha256sums(text)
+    tag = str(rel.get("tag") or "")
+    for key in (
+        "%s.tar.gz" % tag,
+        "%s.tar.gz" % tag.lstrip("vV"),
+        "source.tar.gz",
+        "release.tar.gz",
+    ):
+        if key in entries:
+            return entries[key]
+    for name, digest in entries.items():
+        if name.endswith(".tar.gz") and (not tag or tag in name or tag.lstrip("vV") in name):
+            return digest
+    return ""
+
+
 def latest_release(timeout=8):
-    """读 GitHub 最新 release（tag / 页面地址 / tarball 地址）。"""
+    """读 GitHub 最新 release（tag / 页面地址 / tarball 地址 / 可选校验资产）。"""
     url = "https://api.github.com/repos/%s/releases/latest" % REPO
     req = urllib.request.Request(url, headers={
         "Accept": "application/vnd.github+json",
@@ -82,12 +196,20 @@ def latest_release(timeout=8):
     })
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    tag = str(data.get("tag_name") or "").strip()
-    if not tag:
-        raise RuntimeError("latest release has no tag_name")
+    tag = validate_tag(data.get("tag_name"))
+    checksums_url = ""
+    for asset in data.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        aname = str(asset.get("name") or "").strip().lower()
+        aurl = str(asset.get("browser_download_url") or "").strip()
+        if aname in _CHECKSUM_ASSET_NAMES and aurl.startswith("https://"):
+            checksums_url = aurl
+            break
     return {"tag": tag, "version": tag.lstrip("vV"),
             "url": str(data.get("html_url") or ""),
-            "tarball": TARBALL_URL % tag}
+            "tarball": TARBALL_URL % tag,
+            "checksums_url": checksums_url}
 
 
 def _download(url, dest, timeout=120):
@@ -202,16 +324,22 @@ def _verify_release(release_root, tag):
                                        str(exc)[:80]))
     if bad:
         return "release has broken python files: " + "; ".join(bad[:3])
+    manifest_err = verify_release_manifest(release_root)
+    if manifest_err:
+        return manifest_err
     return ""
 
 
-def apply_update(root, tag=None, progress=None):
-    """下载 -> 校验 -> 备份 -> 替换。返回 {ok, from, to, files, backup, error}。"""
+def apply_update(root, tag=None, progress=None, expected_sha256="", allow_unverified=None):
+    """下载 -> 强校验 -> 备份 -> 替换。返回 {ok, from, to, files, backup, error}。"""
     say = progress or (lambda *a, **k: None)
     if _in_container() and not os.environ.get("QD_UPDATE_ALLOW_CONTAINER"):
         return {"ok": False, "error":
                 "运行在容器里：镜像重建会覆盖本地改动，请在宿主机执行 "
                 "docker compose pull && docker compose up -d"}
+    if allow_unverified is None:
+        allow_unverified = str(os.environ.get("QD_UPDATE_ALLOW_UNVERIFIED") or "").strip().lower() \
+            in ("1", "on", "true", "yes")
     with _LOCK:
         if _STATE["running"]:
             return {"ok": False, "error": "another update is already running"}
@@ -221,16 +349,31 @@ def apply_update(root, tag=None, progress=None):
     replaced = []
     try:
         rel = latest_release()
-        if tag and str(tag).lstrip("vV") != rel["version"]:
-            rel = dict(rel, tag=tag, version=str(tag).lstrip("vV"),
-                       tarball=TARBALL_URL % tag)
+        if tag:
+            safe_tag = validate_tag(tag)
+            if safe_tag.lstrip("vV") != rel["version"]:
+                rel = dict(rel, tag=safe_tag, version=safe_tag.lstrip("vV"),
+                           tarball=TARBALL_URL % safe_tag, checksums_url="")
+        else:
+            validate_tag(rel.get("tag"))
         cur = _read_version(os.path.join(root, "qoder_proxy.py"))
         if _version_tuple(cur) >= _version_tuple(rel["version"]):
             return {"ok": True, "from": cur, "to": rel["version"],
                     "files": [], "backup": "", "noop": True,
                     "message": "already up to date"}
+        want_sha = _resolve_release_tarball_sha256(rel, expected_sha256=expected_sha256)
+        if not want_sha and not allow_unverified:
+            return {"ok": False, "error":
+                    "release lacks SHA-256 checksum verification (fail-closed); "
+                    "publish SHA256SUMS, set QD_UPDATE_SHA256=<sha256>, or set "
+                    "QD_UPDATE_ALLOW_UNVERIFIED=1 to override"}
         say("downloading %s" % rel["tarball"])
         tar_path = _download(rel["tarball"], os.path.join(tmp, "rel.tar.gz"))
+        if want_sha:
+            say("verifying sha256")
+            sha_err = verify_tarball_sha256(tar_path, want_sha)
+            if sha_err:
+                return {"ok": False, "error": sha_err}
         say("extracting")
         release_root = _extract(tar_path, os.path.join(tmp, "x"))
         say("verifying")

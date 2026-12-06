@@ -82,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File windows\desktop\build.ps1 -CreateDeskto
 | 平台 | 启动 | 停止 |
 |---|---|---|
 | Windows 桌面端 | 双击 `QoderManager.exe`（WebView2 窗口 + 系统托盘） | 托盘右键 → 退出 |
-| Windows 后台脚本 | 双击 `start-qoder-proxy.bat`（日志写入 `qoder-proxy.log`） | `stop-qoder-proxy.bat` |
+| Windows 后台脚本 | 双击 `start-qoder-proxy.bat`（日志写入 `logs\gateway.log`） | `stop-qoder-proxy.bat` |
 | Linux / macOS | `chmod +x *.sh && ./start-qoder-proxy.sh`（写 `qoder-proxy.pid`） | `Ctrl+C` 或 `./stop-qoder-proxy.sh` |
 | Docker | `docker compose up -d` | `docker compose down` |
 

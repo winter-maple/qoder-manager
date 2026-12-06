@@ -318,7 +318,18 @@ def track_inflight():
 # ---------------------------------------------------------------------------
 
 _USAGE_CACHE_LOCK = threading.Lock()
-_USAGE_CACHE = {"path": "", "mtime": 0.0, "size": -1, "realm": "", "rows": []}
+_USAGE_CACHE = {"path": "", "mtime": 0.0, "size": -1, "realm": "", "rows": [], "acct_counts": None}
+
+
+def _pool_accounts(px):
+    pool = getattr(px, "POOL", None)
+    if pool is None:
+        return []
+    lock = getattr(pool, "_lock", None)
+    if lock is not None:
+        with lock:
+            return list(getattr(pool, "accounts", None) or ())
+    return list(getattr(pool, "accounts", None) or ())
 
 _OAUTH_TARGETS_LOCK = threading.Lock()
 _OAUTH_TARGETS = {}  # state -> {"uid": str, "ts": float}
@@ -607,7 +618,10 @@ def _load_usage_rows(px):
         return []
 
     with _USAGE_CACHE_LOCK:
-        _USAGE_CACHE.update({"path": path, "mtime": mtime, "size": size, "realm": cur_realm, "rows": rows})
+        _USAGE_CACHE.update({
+            "path": path, "mtime": mtime, "size": size, "realm": cur_realm,
+            "rows": rows, "acct_counts": None,
+        })
     return rows
 
 
@@ -894,7 +908,10 @@ def _extract_expiries(cred):
 
 
 def _account_usage_counts(rows):
-    """Per-account success/error/last_used counters from parsed usage.jsonl."""
+    """Per-account success/error/last_used counters from parsed usage.jsonl (cached per snapshot)."""
+    with _USAGE_CACHE_LOCK:
+        if rows is _USAGE_CACHE.get("rows") and _USAGE_CACHE.get("acct_counts") is not None:
+            return _USAGE_CACHE["acct_counts"]
     stats = {}
     for r in rows:
         uid = r["account_uid"]
@@ -907,6 +924,9 @@ def _account_usage_counts(rows):
             slot["ok"] += 1
         if slot["last"] is None or r["ts"] > slot["last"]:
             slot["last"] = r["ts"]
+    with _USAGE_CACHE_LOCK:
+        if rows is _USAGE_CACHE.get("rows"):
+            _USAGE_CACHE["acct_counts"] = stats
     return stats
 
 
@@ -1155,7 +1175,7 @@ def _map_account(px, acc, usage_stats=None, checkin_map=None):
 
 
 def _pool_counts_for(px, realm_filter=None):
-    accs = list(px.POOL.accounts) if px.POOL else []
+    accs = _pool_accounts(px)
     want_ui = to_ui_realm(realm_filter) if realm_filter else None
     now = time.time()
     total = healthy = cooling = disabled = 0
@@ -2303,19 +2323,45 @@ def _build_pricing_info(px):
 # Main /api/* Request Dispatcher
 # ---------------------------------------------------------------------------
 
-def _read_json_body(handler, allow_empty=True):
-    length = int(handler.headers.get("Content-Length") or 0)
-    if length <= 0:
+class BadRequestBody(ValueError):
+    """Raised when an HTTP request body has invalid Content-Length or malformed JSON."""
+
+
+def _read_json_body(handler, allow_empty=True, expect_dict=True):
+    raw_len = handler.headers.get("Content-Length") if getattr(handler, "headers", None) else None
+    if raw_len is None or str(raw_len).strip() == "":
+        length = 0
+    else:
+        try:
+            length = int(str(raw_len).strip())
+        except ValueError:
+            raise BadRequestBody("invalid Content-Length header")
+    if length < 0:
+        raise BadRequestBody("negative Content-Length header")
+    if length > 10 * 1024 * 1024:
+        raise BadRequestBody("request body too large")
+    if length == 0:
         return {} if allow_empty else None
-    raw = handler.rfile.read(min(length, 10 * 1024 * 1024))
+    raw = handler.rfile.read(length)
     if not raw.strip():
         return {} if allow_empty else None
-    return json.loads(raw.decode("utf-8", "replace"))
+    try:
+        parsed = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError as exc:
+        raise BadRequestBody("invalid JSON body: %s" % exc)
+    if expect_dict and not isinstance(parsed, dict):
+        raise BadRequestBody("JSON body must be an object")
+    return parsed
 
 
-def _detail_error(handler, code, msg):
+def _detail_error(handler, code, msg, close_connection=False):
+    extra = {"Cache-Control": "no-store"}
+    if close_connection:
+        if hasattr(handler, "close_connection"):
+            handler.close_connection = True
+        extra["Connection"] = "close"
     handler._json(code, {"detail": msg, "error": {"message": msg, "code": code}},
-                  extra_headers={"Cache-Control": "no-store"})
+                  extra_headers=extra)
 
 
 _ACKED_RISKS_LOCK = threading.Lock()
@@ -2330,9 +2376,15 @@ def _parse_multipart_files(handler):
 
     Returns list of (filename, bytes_payload).
     """
-    ctype = handler.headers.get("Content-Type") or ""
-    length = int(handler.headers.get("Content-Length") or 0)
-    if length <= 0:
+    ctype = (handler.headers.get("Content-Type") or "") if getattr(handler, "headers", None) else ""
+    raw_len = handler.headers.get("Content-Length") if getattr(handler, "headers", None) else None
+    try:
+        length = int(str(raw_len).strip()) if raw_len is not None and str(raw_len).strip() else 0
+    except ValueError:
+        raise BadRequestBody("invalid Content-Length header")
+    if length < 0:
+        raise BadRequestBody("negative Content-Length header")
+    if length == 0:
         return []
     raw = handler.rfile.read(min(length, 20 * 1024 * 1024))
     if "multipart/form-data" in ctype.lower():
@@ -2368,7 +2420,22 @@ def handle_api(px, handler, method, path, query):
     """
     if not path.startswith("/api/"):
         return False
+    # Defense-in-depth CSRF check on browser-originated mutating requests:
+    # reject cross-site Sec-Fetch-Site or mismatched Origin vs Host.
+    if method in ("POST", "PUT", "PATCH", "DELETE"):
+        _hdrs = getattr(handler, "headers", None)
+        _checker = getattr(px, "_same_origin_request_ok", None)
+        if callable(_checker) and not _checker(_hdrs):
+            _detail_error(handler, 403, "跨站请求已被拦截（CSRF 保护）", close_connection=True)
+            return True
+    try:
+        return _handle_api_inner(px, handler, method, path, query)
+    except BadRequestBody as exc:
+        _detail_error(handler, 400, str(exc))
+        return True
 
+
+def _handle_api_inner(px, handler, method, path, query):
     # ── 1. Public Auth endpoints ──────────────────────────────────────────
     if path == "/api/me" and method == "GET":
         if not handler._panel_ok():
@@ -2525,7 +2592,7 @@ def handle_api(px, handler, method, path, query):
         rows = _load_usage_rows(px)
         ustats = _account_usage_counts(rows)
         cmap = _account_checkin_today_map(px)
-        accs = [_map_account(px, a, ustats, cmap) for a in (px.POOL.accounts if px.POOL else [])]
+        accs = [_map_account(px, a, ustats, cmap) for a in _pool_accounts(px)]
         tg_mode = "off"
         try:
             tg_mode = str(px._traffic_guard_mode())
@@ -2588,7 +2655,7 @@ def handle_api(px, handler, method, path, query):
         now = time.time()
         with _ACKED_RISKS_LOCK:
             acked_snap = dict(_ACKED_RISKS)
-        for a in (px.POOL.accounts if px.POOL else []):
+        for a in _pool_accounts(px):
             acc_ui_r = to_ui_realm(getattr(a, "realm", "cn"))
             if ui_r_filter and acc_ui_r != ui_r_filter:
                 continue
@@ -2674,7 +2741,7 @@ def handle_api(px, handler, method, path, query):
         rows = _load_usage_rows(px)
         ustats = _account_usage_counts(rows)
         cmap = _account_checkin_today_map(px)
-        accs = [_map_account(px, a, ustats, cmap) for a in (px.POOL.accounts if px.POOL else [])]
+        accs = [_map_account(px, a, ustats, cmap) for a in _pool_accounts(px)]
         handler._json(200, {
             "total": len(accs),
             "accounts": accs,
@@ -2994,7 +3061,7 @@ def handle_api(px, handler, method, path, query):
             px.qoder_activity.record(
                 px.USAGE_DIR, "checkin", ok_flag,
                 uid=a.uid, nickname=a.nickname, realm=getattr(a, "realm", "cn"),
-                detail=detail, amount=amt, outcome=state)
+                detail=detail, amount=amt, outcome=state, source="manual")
             if not ok_flag:
                 failed_cnt += 1
             elif is_claimed:
@@ -3201,6 +3268,30 @@ def handle_api(px, handler, method, path, query):
                 handler._json(200, {"ok": bool(ok), "message": "刷新成功" if ok else (acc.last_error or "刷新失败")})
                 return True
             if action == "credits" and method in ("GET", "POST"):
+                if method == "GET":
+                    # Read-only GET: never mutate account state or trigger upstream fetches
+                    # on HTTP GET (prevents SameSite=Lax top-level navigation side effects).
+                    cred = getattr(acc, "credits", None)
+                    rem, ded = _split_credits(px, cred)
+                    exps = _extract_expiries(cred)
+                    comp = _extract_composition(cred)
+                    upd = _parse_epoch(cred.get("updated_at")) if isinstance(cred, dict) else None
+                    age = max(0, int(time.time() - upd)) if upd else None
+                    handler._json(200, {
+                        "ok": isinstance(cred, dict),
+                        "credits": rem,
+                        "message": "OK" if isinstance(cred, dict) else "暂无缓存积分快照",
+                        "cached": True, "cache_age": age, "expiries": exps,
+                        "dedicated_credits": ded, "composition": comp,
+                        "meta": {
+                            "cached": True,
+                            "cache_age": age,
+                            "expiries": exps,
+                            "dedicated_credits": ded,
+                            "composition": comp,
+                        },
+                    })
+                    return True
                 try:
                     res = acc.fetch_credits()
                     if isinstance(res, dict) and res.get("ok") and px.CREDITS_USAGE_REFRESHER is not None:
@@ -3245,7 +3336,7 @@ def handle_api(px, handler, method, path, query):
                 px.qoder_activity.record(
                     px.USAGE_DIR, "checkin", ok_flag,
                     uid=acc.uid, nickname=acc.nickname, realm=getattr(acc, "realm", "cn"),
-                    detail=detail, amount=amt, outcome=outcome)
+                    detail=detail, amount=amt, outcome=outcome, source="manual")
                 qoder_tasks.invalidate_panel_cache()
                 cred = getattr(acc, "credits", None)
                 rem, _ = _split_credits(px, cred)
@@ -3294,6 +3385,7 @@ def handle_api(px, handler, method, path, query):
     # ── 5. Tasks, Checkin Logs & Scheduler ────────────────────────────────
     if path == "/api/tasks/qoder" and method == "GET":
         import qoder_tasks
+        qa = _checkin_accounts_mod(px)
         qr = to_qoder_realm((query.get("realm") or [""])[0])
         view = qoder_tasks.fetch_tasks_view(px.POOL, realm=qr)
         sched = _format_scheduler_status(px)
@@ -3301,7 +3393,16 @@ def handle_api(px, handler, method, path, query):
         if qr:
             acts = [a for a in acts if (to_qoder_realm(a.get("realm")) or "cn") == qr]
         acts = acts[:100]
-        handler._json(200, {"view": view, "scheduler": sched, "activity": acts})
+        c_start, c_end, c_date = qa.checkin_cycle_bounds()
+        next_at, next_note = qa.next_checkin_window()
+        cycle = {
+            "cycle_date": c_date,
+            "start_at": c_start,
+            "end_at": c_end,
+            "next_available_at": next_at,
+            "next_available_note": next_note,
+        }
+        handler._json(200, {"view": view, "scheduler": sched, "activity": acts, "cycle": cycle})
         return True
 
     if path == "/api/tasks/run-all" and method == "POST":
@@ -3333,7 +3434,7 @@ def handle_api(px, handler, method, path, query):
             px.qoder_activity.record(
                 px.USAGE_DIR, "checkin", ok_flag,
                 uid=a.uid, nickname=a.nickname, realm=getattr(a, "realm", "cn"),
-                detail=detail, amount=amt, outcome=state)
+                detail=detail, amount=amt, outcome=state, source="manual")
             if not ok_flag:
                 failed_cnt += 1
             elif is_claimed:
@@ -3389,7 +3490,7 @@ def handle_api(px, handler, method, path, query):
             px.qoder_activity.record(
                 px.USAGE_DIR, "pro_claim", ok_flag,
                 uid=a.uid, nickname=a.nickname, realm=getattr(a, "realm", "cn"),
-                detail=detail, amount=amt, outcome=state)
+                detail=detail, amount=amt, outcome=state, source="manual")
             if not ok_flag:
                 failed_cnt += 1
             elif is_claimed:
@@ -3453,15 +3554,23 @@ def handle_api(px, handler, method, path, query):
     if path == "/api/checkin-logs" and method == "GET":
         acts = px.qoder_activity.recent(px.USAGE_DIR, limit=500)
         items = []
+        auto_total = 0
         for i, a in enumerate(acts, 1):
             ts = _parse_epoch(a.get("at") or a.get("ts") or a.get("iso")) or time.time()
+            src = str(a.get("source") or "manual")
+            is_auto = src == "scheduler"
+            if is_auto:
+                auto_total += 1
             items.append({
                 "id": i, "ts": ts, "uid": a.get("uid") or "", "nickname": a.get("nickname") or "",
-                "source": "manual", "kind": a.get("kind") or "checkin",
+                "source": src, "kind": a.get("kind") or "checkin",
                 "success": bool(a.get("ok")), "code": 0 if a.get("ok") else 1,
-                "message": a.get("detail") or a.get("outcome") or "", "auto": False,
+                "message": a.get("detail") or a.get("outcome") or "", "auto": is_auto,
             })
-        handler._json(200, {"items": items, "total": len(items), "local_total": len(items), "auto_total": 0})
+        handler._json(200, {
+            "items": items, "total": len(items),
+            "local_total": len(items) - auto_total, "auto_total": auto_total,
+        })
         return True
 
     if path == "/api/task-logs" and method == "GET":
@@ -3496,8 +3605,14 @@ def handle_api(px, handler, method, path, query):
             handler._json(200, {"enabled": bool(sched.get("enabled")), "interval_days": 1, "hour": 22, "last_run": 0, "next_run": None})
             return True
         if path == "/api/accounts/daily-plan":
+            checkin_hour = 10
+            if px.SCHEDULER and getattr(px.SCHEDULER, "checkin_times", None):
+                try:
+                    checkin_hour = int(px.SCHEDULER.checkin_times[0][0])
+                except Exception:
+                    checkin_hour = 10
             handler._json(200, {
-                "checkin": {"enabled": bool(sched.get("enabled")), "hour": 9, "last_run": ""},
+                "checkin": {"enabled": bool(sched.get("enabled")), "hour": checkin_hour, "last_run": ""},
                 "compensation": {"enabled": False, "hour": 10, "last_run": ""},
                 "claim": {"enabled": False, "hour": 11, "last_run": ""},
                 "full": {"enabled": False, "hour": 12, "last_run": ""},
@@ -3962,7 +4077,7 @@ def handle_api(px, handler, method, path, query):
             handler._json(200, _build_pricing_info(px))
             return True
         if method == "PUT":
-            body = _read_json_body(handler, allow_empty=True)
+            body = _read_json_body(handler, allow_empty=True, expect_dict=False)
             ov_path = os.path.join(px.USAGE_DIR, "pricing-overrides.json")
             try:
                 if body is None or body == {}:

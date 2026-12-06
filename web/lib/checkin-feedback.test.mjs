@@ -1,6 +1,7 @@
 import {
   classifyCheckinAllResult,
   classifySingleCheckinResult,
+  summarizeActivityStats,
 } from './checkin-feedback.ts';
 
 let failed = 0;
@@ -163,6 +164,21 @@ function check(name, cond, detail = '') {
     ok: false, state: 'failed', earned_credit: 0, message: 'HTTP 403',
   });
   check('single failed -> err', errFb.level === 'err' && errFb.description === 'HTTP 403', JSON.stringify(errFb));
+}
+
+// 7. Activity summary splits claimed / already / noCredit / failed (never lumps already_claimed into claimed)
+{
+  const stats = summarizeActivityStats([
+    {ok: true, amount: 0, outcome: 'already_claimed'},
+    {ok: true, amount: 0, outcome: 'already_claimed'},
+    {ok: true, amount: 100, outcome: 'claimed'},
+    {ok: true, amount: 0, outcome: 'no_credit'},
+    {ok: false, amount: 0, outcome: 'failed'},
+  ]);
+  check('activity stats total=5', stats.total === 5, JSON.stringify(stats));
+  check('activity stats claimed=1, already=2, noCredit=1, failed=1, earned=100',
+    stats.claimed === 1 && stats.already === 2 && stats.noCredit === 1 && stats.failed === 1 && stats.earnedTotal === 100,
+    JSON.stringify(stats));
 }
 
 if (failed > 0) {

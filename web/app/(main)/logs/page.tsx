@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useRef, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {notify} from '@/lib/toast';
@@ -370,12 +370,16 @@ export default function LogsPage() {
    * 是为了不依赖那条推理。
    */
   const hasAccounts = accountValues.accounts !== undefined;
-  if (
-    hasAccounts && account !== 'all' && account !== ACCOUNT_NONE
-    && !accountOptions.some((o) => o.value === account)
-  ) {
-    setAccount('all');
-  }
+  const staleSelectedAccount =
+    hasAccounts
+    && account !== 'all'
+    && account !== ACCOUNT_NONE
+    && !accountOptions.some((o) => o.value === account);
+  useEffect(() => {
+    if (staleSelectedAccount) {
+      setAccount('all');
+    }
+  }, [staleSelectedAccount]);
 
   const failedCount = Object.keys(logErrors).length + Object.keys(keyErrors).length
     + Object.keys(accountErrors).length + Object.keys(backfillErrors).length;

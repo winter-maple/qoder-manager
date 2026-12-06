@@ -1759,15 +1759,20 @@ def format_model_id(key, realm=None):
 
 # 客户端友好名 / 官方显示名 -> 上游 model key（双区同名 key 按显示名归一）
 MODEL_ALIASES = {
-    # Qwen
+    # Qoder 路由 / 分级
     "auto": "auto", "qoder-auto": "auto",
+    "fast": "fast", "qoder-fast": "fast",
+    "lite": "lite", "qoder-lite": "lite",
+    # Qwen
     "qwen3.8-max": "qmodel_38max",
     "qwen3.8-max-preview": "qmodel_38max",
     "qmodel_preview": "qmodel_38max",          # 旧 key -> 新 key
     "qwen3.8-flash": "qfmodel",
     "qwen3.7-max": "qmodel_latest",
     "qwen4-max": "qmodel_latest",
+    "qwen4-max-preview": "qmodel_latest_preview",
     "qwen3.7-plus": "qmodel",
+    "qwen3.5-plus": "q35model",
     "qwen3.7-flash": "q37fmodel",
     "qwen3.6-flash": "q36fmodel",
     # DeepSeek
@@ -1775,6 +1780,7 @@ MODEL_ALIASES = {
     "deepseek-v4-flash": "dfmodel",
     "deepseek-flash": "dfmodel",
     # GLM
+    "glm-5.4": "gmodel_latest",
     "glm-5.3": "gmodel",
     "glm-5.3-flash": "gfmodel",
     "glm-5.2": "gm51model",
@@ -1785,9 +1791,13 @@ MODEL_ALIASES = {
     "kimi-k2.7": "kmodel",
     "kimi-k2.7-code": "kmodel",
     # MiniMax（双区同 key 不同型号，按区域清单解析）
+    "minimax-m4": "mmodel_latest",
+    "minimax-m3.1-flash": "mmodel",
     "minimax-m3": "mmodel",
     "minimax-m2.7": "mmodel",
     "minimax-m2.5": "mmodel",
+    # StepFun
+    "step-5": "jmodel",
 }
 
 
@@ -1927,7 +1937,7 @@ def resolve_upstream_key(model, realm=None):
         target = tail if tail != low else low
         for lk, lv in labels.items():
             if lk and (lv or "").strip().lower() == target:
-                if (not keys) or lk in keys or \
+                if (not keys) or lk in keys or lk in _ALIAS_TARGETS or \
                         lk in {x["key"] for x in STATIC_CN_MODELS + STATIC_INTL_MODELS}:
                     return lk
     except Exception:
@@ -1968,17 +1978,24 @@ def known_client_names():
 # 运行时优先实时读取客户端资源（客户端更新自动同步），失败回退内嵌快照。
 # ---------------------------------------------------------------------------
 _EMBEDDED_MODEL_TEXT = {
-    # issue #68：文案按 Qoder 现行文档对齐，**不再写死版本号**
-    # （旧快照里的 0731/0813 早已下线，只会误导 model picker）。
+    # issue #68：文案按 Qoder 现行文档与 qodercli 1.1.106 dynamic-texts 对齐，
+    # **不再写死版本号**（旧快照里的 0731/0813 早已下线，只会误导 model picker）。
     "descriptions": {
         "auto": "智能选择最适合的模型，平衡性能与成本",
+        "fast": "敏捷响应与高效生成能力，畅享快速输出体验，快速档位与智能体优化强相关",
         "lite": "基础推理能力，免费使用（高峰期可能响应较慢）",
         "cmodel": "尝鲜体验全球顶级模型，擅长超长自主任务执行",
+        "smodel": "尝鲜体验全球顶级模型，专为最艰巨的端到端任务而生",
         "dmodel": "复杂推理、代码生成与工程任务表现卓越",
         "gmodel": "智谱开源旗舰模型，代码能力对标国际顶尖水平，兼具安全审查与漏洞推理能力",
+        "gmodel_latest": "智谱旗舰模型，支持视觉理解与更强泛Coding，擅长复杂工程与长程任务",
+        "gm51model": "智谱旗舰模型，面向长程任务设计，可自主规划执行并持续进化，交付工程级成果",
         "kmodel": "专为长上下文编程打造：精准遵循指令，可靠执行长链路任务",
-        "mmodel": "原生多模态感知、前沿编码能力，以及 1M 上下文深度，适合高强度工作流",
+        "mmodel": "MiniMax 新一代 Flash 模型，原生多模态，编程、智能体与网络安全能力全面升级，驾驭复杂工作流",
+        "mmodel_latest": "MiniMax 迄今最强模型，2.74T 参数、原生多模态与 1M 上下文，擅长复杂编程、专业任务与 3D 创作",
+        "jmodel": "阶跃星辰新一代旗舰模型，高效完成复杂任务，擅长软件工程、专业办公与创意设计",
         "qmodel": "推理能力、效率与多模态体验的全面跃迁",
+        "q35model": "阿里巴巴最新模型，实现推理能力、效率与多模态体验全面跃迁",
         "dfmodel": "推理速度快且成本低廉，综合能力均衡",
         "gfmodel": "智谱全新原生多模态模型，深度理解图像与视频，自主完成研究分析、文档制作等复杂任务",
         "qfmodel": "千问开源权重的多模态 MoE 模型，在能力、延迟与成本间取得出色平衡",
@@ -1986,19 +2003,26 @@ _EMBEDDED_MODEL_TEXT = {
         "efficient": "标准推理能力，高性价比",
         "performance": "高级推理能力，高质量输出",
         "qmodel_38max": "Qwen 最新基座模型，拥有 2.4T 参数，在软件工程、办公与深度推理方面表现领先",
-        "kmodel_latest": "Kimi 最强模型，拥有 2.8T 参数，专为软件工程、知识工作与深度推理打造",
-        "qmodel_latest": "Agentic 能力的全面跃迁，可自主完成长程复杂任务",
+        "kmodel_latest": "Kimi 迄今最强模型，3 万亿级参数，擅长编程、3D 创作、金融研究与长程智能体任务",
+        "qmodel_latest": "千问迄今最强模型，2.4 万亿参数、原生视觉与百万上下文，擅长专业任务与创意制作，持续推进复杂项目直至交付",
+        "qmodel_latest_preview": "千问新一代基座模型，世界感知更立体，从复杂编程、专业办公到前端设计与专业软件操作全面进阶",
+        "qmodel_preview": "千问最新一代基座模型，参数量达 2.4 万亿，在代码工程、专业办公、深度推理等核心场景全面领先",
     },
     "labels": {
-        "auto": "Auto", "lite": "轻量", "cmodel": "Cantus",
+        "auto": "Auto", "fast": "快速", "lite": "轻量",
+        "cmodel": "Cantus", "smodel": "Sonus",
         "dmodel": "DeepSeek-V4-Pro", "gmodel": "GLM-5.3",
+        "gmodel_latest": "GLM-5.4", "gm51model": "GLM-5.2",
         # issue #68：上游清单已下发 Kimi-K2.8-Preview，旧 label 钉在 K2.7 会自相矛盾。
-        "kmodel": "Kimi-K2.8-Preview", "mmodel": "MiniMax-M3",
-        "qmodel": "Qwen3.7-Plus", "dfmodel": "DeepSeek-V4-Flash",
+        "kmodel": "Kimi-K2.8-Preview", "mmodel": "MiniMax-M3.1-Flash",
+        "mmodel_latest": "MiniMax-M4", "jmodel": "Step-5",
+        "qmodel": "Qwen3.7-Plus", "q35model": "Qwen3.5-Plus",
+        "dfmodel": "DeepSeek-Flash",
         "gfmodel": "GLM-5.3-Flash", "qfmodel": "Qwen3.8-Flash",
         "ultimate": "极致", "efficient": "经济", "performance": "性能",
-        "qmodel_38max": "Qwen3.8-Max", "kmodel_latest": "Kimi-K3",
-        "qmodel_latest": "Qwen3.7-Max",
+        "qmodel_38max": "Qwen3.8-Max", "kmodel_latest": "Kimi-K3.1-Pro",
+        "qmodel_latest": "Qwen4-Max", "qmodel_latest_preview": "Qwen4-Max-Preview",
+        "qmodel_preview": "Qwen3.8-Max-Preview",
     },
 }
 
@@ -2036,6 +2060,11 @@ def _official_text_candidates():
             out.extend(sorted(_glob.glob(os.path.join(base, "*.json"))))
     home = os.path.expanduser("~")
     basename = os.path.basename(home)
+    # qodercli 1.1.x 持续在线刷新的文案文件（优先于较旧的桌面安装器内置文案）
+    for auth_dir in (".qoder", ".qoder-cn", ".qoderworkcn"):
+        p = os.path.join(home, auth_dir, ".auth", "dynamic-texts.json")
+        if os.path.isfile(p):
+            out.append(p)
     for base in (os.path.join(home, ".config", "qoder", "dynamic-text"),
                  os.path.join(home, "Library", "Application Support",
                               "Qoder", "dynamic-text")):
@@ -2058,13 +2087,64 @@ def _official_text_candidates():
 _OFFICIAL_TEXT_LOGGED = {"embedded": False}
 
 
+def _parse_dynamic_texts_v3(raw):
+    """解析 qodercli 1.1.x ~/.qoder/.auth/dynamic-texts.json (schemaVersion>=3)。
+
+    结构：{"locales": {"zh-CN": {"modelSelector.item.<key>": label,
+                                  "modelSelector.item.<key>.description": desc, ...},
+                       "en": {...}}}。
+    """
+    if not isinstance(raw, dict):
+        return {}, {}
+    locales = raw.get("locales")
+    if not isinstance(locales, dict):
+        return {}, {}
+    d, l = {}, {}
+    prefix = "modelSelector.item."
+    # 先读 en 兜底，再用 zh-CN 覆盖（保证中文优先、缺失项有英文兜底）
+    for loc_key in ("en", "zh-CN", "zh_CN", "zh"):
+        loc = locales.get(loc_key)
+        if not isinstance(loc, dict):
+            continue
+        md_fallback = {}
+        for k, v in loc.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            if not k.startswith(prefix):
+                continue
+            rest = k[len(prefix):]
+            if not rest:
+                continue
+            if "." not in rest:
+                if v.strip():
+                    l[rest] = v.strip()
+            else:
+                model_key, suffix = rest.split(".", 1)
+                if not model_key:
+                    continue
+                if suffix == "description" and v.strip():
+                    d[model_key] = v.strip()
+                elif suffix == "markdownDescription" and v.strip():
+                    md_fallback[model_key] = v.strip()
+        for mk, mv in md_fallback.items():
+            if mk not in d:
+                d[mk] = mv
+    return d, l
+
+
 def load_official_text():
-    """读取官方客户端 dynamic-text 文案 -> {"descriptions","labels"}（zh）。"""
+    """读取官方客户端 dynamic-text / qodercli dynamic-texts.json 文案 -> {"descriptions","labels"}。"""
     global _official_text_cache
     if _official_text_cache:
         return _official_text_cache
     for p in _official_text_candidates():
         try:
+            with open(p, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            d, l = _parse_dynamic_texts_v3(raw)
+            if d:
+                _official_text_cache = {"descriptions": d, "labels": l}
+                return _official_text_cache
             flat = {}
 
             def _walk(node, prefix=""):
@@ -2074,8 +2154,7 @@ def load_official_text():
                 elif isinstance(node, str):
                     flat[prefix] = node
 
-            with open(p, encoding="utf-8") as fh:
-                _walk(json.load(fh))
+            _walk(raw)
             d, l = {}, {}
             for k, v in flat.items():
                 parts = k.split(".")

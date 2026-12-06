@@ -935,8 +935,9 @@ def _checkin_workers():
         return 3
 
 
-def run_batch_checkin(targets, gap=1.0, inter_gap=1.5, stagger_secs=0):
-    """批量签到（并发执行）。返回 {ok, logs, credit_added, accounts_count}。
+def run_batch_checkin(targets, gap=1.0, inter_gap=1.5, stagger_secs=0,
+                      activity_dir=None, source=None):
+    """批量签到（并发执行）。返回 {ok, logs, credit_added, accounts_count, results}。
 
     为什么并发：签到是「每账号一次上游往返」，串行时 5 个账号要等 5 个 RTT +
     5 次 inter_gap（旧默认 1.5s），面板上就是「点了半天没反应」。现在默认
@@ -946,15 +947,19 @@ def run_batch_checkin(targets, gap=1.0, inter_gap=1.5, stagger_secs=0):
     当 stagger_secs > 0 且多于 1 个账号（通常来自自动定时排程）时，按账号 UID
     SHA-256 哈希派生跨天稳定的错峰偏移，既打散多号节奏又不让单号画像逐日漂移。
 
+    当传入 activity_dir 时，自动把每个账号的签到结果写入 activity.jsonl（避免
+    后台定时调度领到积分后任务页流水看不到）。
+
     日志仍按**账号顺序**输出（与并发无关），保证可读。
     """
     accounts = [a for a in (targets or []) if a is not None]
     if not accounts:
         return {"ok": False, "logs": ["没有可签到的账号"],
-                "credit_added": 0, "accounts_count": 0}
+                "credit_added": 0, "accounts_count": 0, "results": []}
     total = 0
     done = 0
     blocks = [None] * len(accounts)
+    results = [None] * len(accounts)
 
     stagger_window = max(0, int(stagger_secs or 0))
     stagger_offsets = {}
@@ -997,13 +1002,46 @@ def run_batch_checkin(targets, gap=1.0, inter_gap=1.5, stagger_secs=0):
                    for i, acc in enumerate(accounts)}
         for fut in as_completed(futures):
             idx = futures[fut]
+            acc = accounts[idx]
             try:
                 res, lines = fut.result()
             except Exception as exc:
-                res, lines = ({"ok": False}, ["! 签到异常: %s" % exc])
+                res, lines = ({"ok": False, "error": str(exc)},
+                              ["! 签到异常: %s" % exc])
             blocks[idx] = lines
-            total += int(res.get("earned_credit") or 0)
-            done += 1 if res.get("ok") else 0
+            ok_flag = bool(res.get("ok"))
+            amt = int(res.get("earned_credit") or 0)
+            state = ("failed" if not ok_flag
+                     else str(res.get("state") or ("claimed" if amt > 0 else "no_credit")))
+            detail = (res.get("message") or res.get("error") or res.get("msg")
+                      or (res.get("logs") or [""])[-1])
+            results[idx] = {
+                "uid": acc.uid,
+                "nickname": acc.nickname or acc.uid[:8],
+                "realm": getattr(acc, "realm", "") or "",
+                "ok": ok_flag,
+                "state": state,
+                "earned_credit": amt,
+                "detail": str(detail or ""),
+            }
+            total += amt
+            done += 1 if ok_flag else 0
+
+    if activity_dir:
+        try:
+            import qoder_activity as _qa
+            for item in results:
+                if not item:
+                    continue
+                _qa.record(
+                    activity_dir, "checkin", item["ok"],
+                    uid=item["uid"], nickname=item["nickname"],
+                    realm=item["realm"], detail=item["detail"],
+                    amount=item["earned_credit"], outcome=item["state"],
+                    source=source,
+                )
+        except Exception:
+            pass
 
     combined = []
     for block in blocks:
@@ -1011,10 +1049,15 @@ def run_batch_checkin(targets, gap=1.0, inter_gap=1.5, stagger_secs=0):
             combined.extend(block)
     combined.append("====== 全部 %d 个账号签到完毕（并发 %d），累计新增积分: +%d ======"
                     % (len(accounts), workers, total))
-    for line in combined:
-        _log(line)
+    _batch_fn = getattr(getattr(_log, "__self__", None), "log_batch", None)
+    if callable(_batch_fn):
+        _batch_fn(combined)
+    else:
+        for line in combined:
+            _log(line)
     return {"ok": done > 0, "logs": combined, "credit_added": total,
-            "accounts_count": len(accounts)}
+            "accounts_count": len(accounts),
+            "results": [r for r in results if r is not None]}
 
 
 def run_batch_pro_claim(targets, gap=1.0, inter_gap=1.5):

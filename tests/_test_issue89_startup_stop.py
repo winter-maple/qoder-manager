@@ -60,19 +60,70 @@ check("stop.sh 先 TERM 再 KILL", "kill -TERM" in _stop and "kill -KILL" in _st
 check("stop.sh 拒绝杀非 qoder-proxy 进程", "refusing to stop" in _stop)
 check("stop.sh 无 pid 文件时按端口+进程名兜底",
       '--port $PORT' in _stop)
-_bash = shutil.which("bash")
+def _find_usable_bash():
+    candidates = []
+    seen = set()
+    if os.name == "nt":
+        for directory in (os.environ.get("PATH") or "").split(os.pathsep):
+            if not directory:
+                continue
+            for exe in ("bash.exe", "bash"):
+                cand = os.path.join(directory, exe)
+                norm = os.path.normcase(os.path.abspath(cand))
+                if norm in seen or not os.path.isfile(cand):
+                    continue
+                seen.add(norm)
+                # Windows System32\bash.exe is the WSL launcher stub: it rejects
+                # native Windows temp paths and emits UTF-16LE errors when no
+                # WSL distro is installed. Prefer Git Bash / MSYS2 bash.
+                if norm.endswith(os.path.normcase(r"\system32\bash.exe")):
+                    continue
+                candidates.append(cand)
+        git_exe = shutil.which("git")
+        if git_exe:
+            git_root = os.path.dirname(os.path.dirname(os.path.abspath(git_exe)))
+            for rel in (os.path.join("bin", "bash.exe"), os.path.join("usr", "bin", "bash.exe")):
+                cand = os.path.join(git_root, rel)
+                norm = os.path.normcase(os.path.abspath(cand))
+                if norm not in seen and os.path.isfile(cand):
+                    seen.add(norm)
+                    candidates.append(cand)
+    else:
+        found = shutil.which("bash")
+        if found:
+            candidates.append(found)
+    for cand in candidates:
+        try:
+            probe = subprocess.run(
+                [cand, "-c", "true"],
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=10,
+            )
+            if probe.returncode == 0:
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+_bash = _find_usable_bash()
 if not _bash:
-    print("  [skip] no bash - syntax check skipped")
+    skip("shell 语法检查", "no usable bash")
 else:
-    for _sh, _name in ((_start, "start"), (_stop, "stop")):
-        _f = os.path.join(tempfile.mkdtemp(prefix="shsyn-"), _name + ".sh")
-        io.open(_f, "w", encoding="utf-8").write(_sh)
-        _r = subprocess.run([_bash, "-n", _f], capture_output=True, text=True)
-        check("%s.sh syntax ok" % _name, _r.returncode == 0, (_r.stderr or "")[:160])
+    with tempfile.TemporaryDirectory(prefix="shsyn-") as _syn_dir:
+        for _sh, _name in ((_start, "start"), (_stop, "stop")):
+            _f = os.path.join(_syn_dir, _name + ".sh")
+            io.open(_f, "w", encoding="utf-8").write(_sh)
+            _r = subprocess.run(
+                [_bash, "-n", _f],
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=15,
+            )
+            check("%s.sh syntax ok" % _name, _r.returncode == 0, (_r.stderr or "")[:160])
 
 print("[#89] 端到端（仅 Linux：Windows 的 kill 与 Windows 进程不互通）")
 if not sys.platform.startswith("linux"):
-    print("  [skip] 非 Linux 环境跳过真实启停")
+    skip("Linux 真实启停", "非 Linux 环境跳过真实启停")
 else:
     import http.client
 

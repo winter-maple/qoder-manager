@@ -277,8 +277,9 @@ export function ManagementBar() {
     };
   }, []);
 
-  // 拉取受管账号数量；账号页增删后通过自定义事件刷新
+  // 仅在打开个人信息弹窗时按需拉取受管账号数量，避免全站每次切换页面多发一次 /api/accounts
   useEffect(() => {
+    if (!profileOpen) return;
     let alive = true;
     const fetchCount = async () => {
       try {
@@ -294,28 +295,7 @@ export function ManagementBar() {
       alive = false;
       window.removeEventListener('workbuddy-manager:accounts-changed', fetchCount);
     };
-  }, []);
-
-  // 每个浏览器会话检测一次新版本，有更新则弹出提醒（避免打扰不重复提示）
-  useEffect(() => {
-    if (!mounted || typeof window === 'undefined') return;
-    const KEY = 'workbuddy-manager:update-notified';
-    if (window.sessionStorage.getItem(KEY) === '1') return;
-    window.sessionStorage.setItem(KEY, '1');
-
-    (async () => {
-      try {
-        const c = await systemApi.checkUpdate();
-        if (!c.has_any) return;
-        const parts: string[] = [];
-        if (c.manager.has_update) parts.push(t('update.managerVersion', {v: c.manager.latest}));
-        if (c.upstream.has_update) parts.push(t('update.upstreamVersion', {v: c.upstream.latest}));
-        notify.warn(t('update.newVersion'), t('update.notice', {targets: parts.join(' · ')}));
-      } catch {
-        /* 检测失败静默：不打扰用户（如服务器访问 GitHub 受限） */
-      }
-    })();
-  }, [mounted, t]);
+  }, [profileOpen]);
 
   useEffect(() => {
     if (!mounted || typeof window === 'undefined') return;

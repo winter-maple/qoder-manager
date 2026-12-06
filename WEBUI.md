@@ -28,7 +28,7 @@ npm run build:export
 
 ### 2. 启动网关
 
-需要 Python 3.10+（无需 `pip install` 任何依赖）：
+需要 Python 3.9+（无需 `pip install` 任何依赖）：
 
 ```bash
 # 首次使用若未设置面板密码，先在终端初始化：

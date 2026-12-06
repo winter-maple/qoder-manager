@@ -7,7 +7,7 @@
 import {cn} from '@/lib/utils';
 import {withBasePath} from '@/lib/base-path';
 import {splitByGroup} from '@/lib/dock-groups';
-import {IconLayoutNavbarCollapse} from '@tabler/icons-react';
+import {ChevronUp} from 'lucide-react';
 import {
   AnimatePresence,
   MotionValue,
@@ -186,7 +186,7 @@ const FloatingDockMobile = memo(
               animate={{rotate: open ? 180 : 0}}
               transition={{duration: 0.3, ease: 'easeInOut'}}
             >
-              <IconLayoutNavbarCollapse className="h-4 w-4 text-neutral-500 dark:text-neutral-400" />
+              <ChevronUp className="h-4 w-4 text-neutral-500 dark:text-neutral-400" />
             </motion.div>
           </button>
         </div>

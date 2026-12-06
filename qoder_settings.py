@@ -7,6 +7,7 @@ password is never stored in clear text - only a PBKDF2-SHA256 digest.
 Only the Python standard library is required.
 """
 
+import copy
 import fnmatch
 import hashlib
 import hmac
@@ -24,6 +25,8 @@ PBKDF2_ROUNDS = 120_000
 SESSION_TTL = 7 * 24 * 3600
 
 _lock = threading.RLock()
+_LOAD_CACHE = {}
+_LOAD_CACHE_MAX = 32
 
 
 def settings_path(accounts_dir):
@@ -37,15 +40,52 @@ def _digest(password, salt_hex, rounds=PBKDF2_ROUNDS):
 
 
 def load(accounts_dir):
-    """Return the persisted settings, or an empty dict on a fresh install."""
+    """Return the persisted settings, or an empty dict on a fresh install.
+
+    Stat-keyed cache (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) avoids
+    re-opening and re-parsing settings.json 8-10x per inference request while
+    invalidating immediately on local saves or external edits.
+    """
     path = settings_path(accounts_dir)
+    cache_key = os.path.abspath(path)
     try:
-        with open(path, encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            return data
+        st = os.stat(path)
     except FileNotFoundError:
-        pass
+        with _lock:
+            _LOAD_CACHE.pop(cache_key, None)
+        return {}
+    except Exception:
+        return {}
+    stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    with _lock:
+        cached = _LOAD_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return copy.deepcopy(cached[1])
+    try:
+        with open(path, "rb") as fh:
+            fst = os.fstat(fh.fileno())
+            raw = fh.read()
+        latest = os.stat(path)
+        stable = (
+            latest.st_dev, latest.st_ino, latest.st_size, latest.st_mtime_ns
+        ) == (
+            fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns
+        )
+        new_stamp = (
+            latest.st_dev, latest.st_ino, latest.st_size,
+            latest.st_mtime_ns, latest.st_ctime_ns,
+        )
+        data = json.loads(raw.decode("utf-8-sig"))
+        if isinstance(data, dict):
+            if stable:
+                with _lock:
+                    if len(_LOAD_CACHE) >= _LOAD_CACHE_MAX and cache_key not in _LOAD_CACHE:
+                        _LOAD_CACHE.clear()
+                    _LOAD_CACHE[cache_key] = (new_stamp, data)
+            return copy.deepcopy(data)
+    except FileNotFoundError:
+        with _lock:
+            _LOAD_CACHE.pop(cache_key, None)
     except Exception:
         pass
     return {}
@@ -57,6 +97,7 @@ def save(accounts_dir, data):
         base = Path(accounts_dir).resolve()
         base.mkdir(parents=True, exist_ok=True)
         path = base / "settings.json"
+        cache_key = os.path.abspath(str(path))
         fd, tmp = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=str(base))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -67,6 +108,17 @@ def save(accounts_dir, data):
                 os.unlink(tmp)
             except FileNotFoundError:
                 pass
+        try:
+            st = os.stat(str(path))
+            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if isinstance(data, dict):
+                if len(_LOAD_CACHE) >= _LOAD_CACHE_MAX and cache_key not in _LOAD_CACHE:
+                    _LOAD_CACHE.clear()
+                _LOAD_CACHE[cache_key] = (stamp, copy.deepcopy(data))
+            else:
+                _LOAD_CACHE.pop(cache_key, None)
+        except OSError:
+            _LOAD_CACHE.pop(cache_key, None)
         return str(path)
 
 

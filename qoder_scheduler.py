@@ -1,7 +1,8 @@
 """qoder_scheduler.py —— 后台定时调度器 (Scheduler)
 
 负责常驻后台自动执行：
-1. 每日签到 (Daily Checkin)：每日 09:00 / 21:00 为所有账号自动签到领积分。
+1. 每日签到 (Daily Checkin)：默认每日 10:05 / 21:00（对齐官方 10:00 UTC+8 换轮）
+   为所有账号自动签到领积分，并写入动作流水 activity.jsonl。
 2. 福利包巡检：签到巡检时顺带刷新额度与套餐快照。
 3. Token 保活 (Keepalive)：每日 22:00 集中刷新；另对剩余寿命不足 4 小时的
    账号在任意巡检中提前刷新（drt- / jrt- 按 token 前缀路由，PAT 兜底）。
@@ -35,11 +36,18 @@ CYCLE_STARTUP = "startup"
 CYCLE_HOUR = "hour"
 CYCLE_MANUAL = "manual"
 
+# 默认排程：官方每日 10:00 (UTC+8) 换轮，10:05 首签避开换轮前白跑，21:00 兜底补签
+DEFAULT_CHECKIN_TIMES = [(10, 5), (21, 0)]
+DEFAULT_KEEPALIVE_TIMES = [(22, 0)]
+LEGACY_DEFAULT_CHECKIN_STR = "09:00,21:00"
+SCHEDULE_SCHEMA_VERSION = 2
+
 
 class Scheduler(object):
-    def __init__(self, pool, state_dir=None):
+    def __init__(self, pool, state_dir=None, usage_dir=None):
         self.pool = pool
-        # issue #70：排程可配置（默认仍是 09:00 / 21:00 签到、22:00 保活）。
+        self.usage_dir = usage_dir
+        # issue #70：排程可配置（默认 10:05 / 21:00 签到、22:00 保活）。
         # 旧实现靠「每分钟轮询 cur_min == 0」命中整点：容器时区与宿主机不同、
         # 或上一轮巡检跑过 1 分钟，就会**整点漏掉**——用户看到的就是「签到无效」。
         self.checkin_times = []          # [(hour, minute), ...]
@@ -50,6 +58,8 @@ class Scheduler(object):
         self._apply_schedule({})
         self._stop_event = threading.Event()
         self._thread = None
+        self._lifecycle_lock = threading.Lock()
+        self._gen = 0
         self._run_lock = threading.Lock()
         # 状态目录：优先显式传入（测试）→ 账号池目录 → 环境变量 → 脚本同级 accounts/
         self.state_dir = (state_dir or getattr(pool, "dir", None)
@@ -58,6 +68,19 @@ class Scheduler(object):
                                           "accounts"))
         self._state_lock = threading.Lock()
         st = self._load_state()
+        migrated_legacy_default = False
+        if st:
+            schema_ver = 0
+            try:
+                schema_ver = int(st.get("schedule_schema") or 0)
+            except (TypeError, ValueError):
+                schema_ver = 0
+            if (schema_ver < SCHEDULE_SCHEMA_VERSION
+                    and str(st.get("checkin_times") or "").strip() == LEGACY_DEFAULT_CHECKIN_STR
+                    and not str(st.get("cron") or "").strip()):
+                st = dict(st)
+                st["checkin_times"] = self._fmt_times(DEFAULT_CHECKIN_TIMES)
+                migrated_legacy_default = True
         self.enabled = bool(st.get("enabled", True))   # 看板开关重启后仍生效
         self._apply_schedule(st)                        # issue #70：排程配置持久化
         # issue #130：_apply_schedule 不再清空 _fired，但恢复仍放在其后——
@@ -77,6 +100,10 @@ class Scheduler(object):
             self.log("调度器状态已从 %s 恢复（enabled=%s，上次运行 %s）"
                      % (self._state_path(), self.enabled,
                         self.last_run_time or "-"))
+        if migrated_legacy_default:
+            self.log("默认签到排程已从 %s 自动迁移至 %s（对齐每日 10:00 UTC+8 刷新）"
+                     % (LEGACY_DEFAULT_CHECKIN_STR,
+                        self._fmt_times(DEFAULT_CHECKIN_TIMES)))
 
     # -- 排程解析（issue #70） ----------------------------------------------
     @staticmethod
@@ -209,9 +236,9 @@ class Scheduler(object):
 
     def _apply_schedule(self, st):
         self.checkin_times = self._parse_times(st.get("checkin_times"),
-                                              [(9, 0), (21, 0)])
+                                              DEFAULT_CHECKIN_TIMES)
         self.keepalive_times = self._parse_times(st.get("keepalive_times"),
-                                                [(22, 0)])
+                                                DEFAULT_KEEPALIVE_TIMES)
         self.cron = str(st.get("cron") or "").strip()
         if self.cron and not self._cron_fields():
             self.log("排程 cron 表达式无效，已忽略: %s" % self.cron)
@@ -296,6 +323,7 @@ class Scheduler(object):
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 tmp = path + ".tmp"
                 data = {
+                    "schedule_schema": SCHEDULE_SCHEMA_VERSION,
                     "enabled": bool(self.enabled),
                     "checkin_times": self._fmt_times(self.checkin_times),
                     "keepalive_times": self._fmt_times(self.keepalive_times),
@@ -322,35 +350,74 @@ class Scheduler(object):
                 except Exception:
                     pass
 
-    def log(self, msg):
-        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-        entry = "[%s] %s" % (ts, msg)
-        self.logs.append(entry)
-        if len(self.logs) > 60:
-            self.logs = self.logs[-60:]
-        # 日志即状态：顺带落盘，看板开关/上次运行时间在重启后仍然可见
-        self._save_state()
+    def _forward_log_to_proxy(self, msg):
         try:
-            import qoder_proxy
-            qoder_proxy.add_log_entry("[调度器] %s" % msg, tag="scheduler")
+            proxy_mod = sys.modules.get("qoder_proxy")
+            if proxy_mod is None:
+                main_mod = sys.modules.get("__main__")
+                if main_mod is not None and callable(getattr(main_mod, "add_log_entry", None)):
+                    proxy_mod = main_mod
+            if proxy_mod is not None:
+                proxy_mod.add_log_entry("[调度器] %s" % msg, tag="scheduler")
         except Exception:
             pass
 
-    def start(self):
-        if self._thread and self._thread.is_alive():
+    def log(self, msg, save=True):
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        entry = "[%s] %s" % (ts, msg)
+        with self._state_lock:
+            self.logs.append(entry)
+            if len(self.logs) > 60:
+                self.logs = self.logs[-60:]
+        # 日志即状态：顺带落盘，看板开关/上次运行时间在重启后仍然可见
+        if save:
+            self._save_state()
+        self._forward_log_to_proxy(msg)
+
+    def log_batch(self, messages):
+        """批量记日志并只写盘一次 state.json，消除批量签到逐行写盘风暴。"""
+        items = [str(m) for m in (messages or [])]
+        if not items:
             return
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run_loop, daemon=True)
-        self._thread.start()
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._state_lock:
+            for msg in items:
+                self.logs.append("[%s] %s" % (ts, msg))
+            if len(self.logs) > 60:
+                self.logs = self.logs[-60:]
+        self._save_state()
+        for msg in items:
+            self._forward_log_to_proxy(msg)
+
+    def start(self):
+        with self._lifecycle_lock:
+            if (self._thread and self._thread.is_alive()
+                    and not self._stop_event.is_set()):
+                return
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
+            self._gen += 1
+            gen = self._gen
+            self._thread = threading.Thread(
+                target=self._run_loop, args=(stop_ev, gen), daemon=True)
+            self._thread.start()
         self.log("后台定时调度器已启动")
 
-    def stop(self):
-        self._stop_event.set()
+    def stop(self, timeout=2.0):
+        with self._lifecycle_lock:
+            self._gen += 1
+            self._stop_event.set()
+            th = self._thread
+        if th and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=timeout)
         self.log("后台定时调度器已暂停")
 
-    def _run_loop(self):
+    def _run_loop(self, stop_ev=None, gen=None):
+        ev = stop_ev if stop_ev is not None else self._stop_event
         # Startup delay is cancellable; a saved pause must suppress automatic claims.
-        if self._stop_event.wait(10):
+        if ev.wait(10):
+            return
+        if gen is not None and gen != self._gen:
             return
         if self.enabled:
             try:
@@ -365,7 +432,7 @@ class Scheduler(object):
         #   2) 上一轮巡检跑超过 1 分钟 -> 整点那一分钟整个跳过，当天就没了。
         # 现在改成「到点即补」：每 15s 检查一次「有没有已过点但还没触发的排程」，
         # 最多回补 3 小时内的漏点（进程重启也接得上）。
-        while not self._stop_event.is_set():
+        while not ev.is_set() and (gen is None or gen == self._gen):
             if self.enabled:
                 due = self._next_target()
                 if due is not None:
@@ -376,7 +443,7 @@ class Scheduler(object):
                         self._execute_cycle("整点排程命中 (%s)" % label, kind)
                     except Exception as exc:
                         self.log("排程执行异常: %s" % exc)
-            self._stop_event.wait(15)
+            ev.wait(15)
 
     def _calc_next_fire(self):
         now = time.time()
@@ -450,6 +517,10 @@ class Scheduler(object):
             keepalive_due, checkin_due = True, False
         elif focus.startswith(("签到期", "cron")):
             keepalive_due, checkin_due = False, True
+        elif cycle_kind == CYCLE_STARTUP:
+            # 启动巡检只走补签闸门（allow_complement + can_checkin），
+            # 防止启动时刻恰好落在排程小时内时每次重启都绕过防重闸门重复打上游。
+            keepalive_due, checkin_due = False, False
         else:
             keepalive_due = cur_hour in {h for h, _m in self.keepalive_times}
             checkin_due = cur_hour in {h for h, _m in self.checkin_times}
@@ -485,14 +556,16 @@ class Scheduler(object):
         #    （能力运行时探测：接口不存在的区域由 run_checkin 给出原因并跳过）
         # issue #102：禁用账号只要开了「暂停期间仍签到」也进签到 targets；
         # stale_uids（凭证失效）始终排除——签了必然失败还会覆盖余额快照。
-        targets = [a for a in self.pool.accounts
+        targets = [a for a in qoder_accounts._pool_accounts_snapshot(self.pool)
                    if a.checkin_eligible() and a.uid not in stale_uids]
         if checkin_due:
-            pending = targets          # 09:00 / 21:00 窗口不受启动闸门影响
+            # 定时窗口不受启动闸门限制，但本轮 10:00 (UTC+8) 周期已签过的账号
+            # 不重复打上游，避免 21:00 兜底轮对已签账号刷无意义的 +0 流水。
+            pending = [a for a in targets if a.can_checkin()]
         elif allow_complement:
             pending = [a for a in targets if a.can_checkin()]
         else:
-            pending = []               # 当日已补签：不发起任何领取
+            pending = []               # 本周期已补签：不发起任何领取
         checkin_count = 0
         earned = 0
         if pending:
@@ -502,14 +575,25 @@ class Scheduler(object):
                 stagger = max(0, int(self.jitter_secs or 0))
             self.log("检测到 %d 个账号需要签到，执行自动签到%s..."
                      % (len(pending), ("（稳定错峰窗口 %ds）" % stagger) if stagger > 0 else ""))
-            res = run_batch_checkin(pending, gap=1.0, inter_gap=1.0, stagger_secs=stagger)
+            res = run_batch_checkin(
+                pending, gap=1.0, inter_gap=1.0, stagger_secs=stagger,
+                activity_dir=self.usage_dir, source="scheduler")
             checkin_count = res["accounts_count"]
             earned = res.get("credit_added") or 0
-            for line in res["logs"]:
-                if line.startswith("✓") or line.startswith("!"):
-                    self.log(line)
+            _important = [line for line in res["logs"]
+                          if line.startswith("✓") or line.startswith("!")]
+            if _important:
+                self.log_batch(_important)
+            try:
+                qoder_tasks.invalidate_panel_cache()
+            except Exception:
+                pass
         elif checkin_due:
-            self.log("没有符合本轮签到条件的账号")
+            if targets:
+                self.log("本轮 10:00 签到周期内全部 %d 个账号均已签到，无需重复执行"
+                         % len(targets))
+            else:
+                self.log("没有符合本轮签到条件的账号")
 
         # 3. 刷新额度快照（看板积分卡片依赖）
         for acc in targets:
@@ -524,6 +608,8 @@ class Scheduler(object):
         self._save_state()
 
     def status(self):
+        with self._state_lock:
+            logs_tail = list(self.logs[-20:])
         return {
             "enabled": self.enabled,
             "checkin_times": self._fmt_times(self.checkin_times),
@@ -546,5 +632,5 @@ class Scheduler(object):
             "startup_claim_date": self.startup_claim_date or "",
             "last_cycle_date": self.last_cycle_date or "",
             "state_file": self._state_path(),
-            "logs": self.logs[-20:],
+            "logs": logs_tail,
         }

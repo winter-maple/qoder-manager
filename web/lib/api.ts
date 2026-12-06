@@ -212,7 +212,7 @@ export interface AccountRiskEvent {
   pause_until: number; needs_review: boolean; failures: number;
   detail?: string; detail_cn?: string;
   /** `info` = 一键执行等低频任务 5xx，仪表盘默认不展示；账号页仍保留。 */
-  severity?: 'critical' | 'warning' | 'info';
+  severity?: 'critical' | 'error' | 'warning' | 'info';
 }
 
 export const accountRiskApi = {
@@ -397,17 +397,16 @@ export const accountApi = {
       next_available_at?: number | null;
       next_available_note?: string | null;
     }>(`/api/accounts/${encodeURIComponent(file)}/checkin${groupQs(upstreamId)}`),
-  /** 单个账号的实时积分（直接向腾讯查询） */
+  /** 单个账号的实时积分（POST 触发实时查询，避免 GET 产生副作用） */
   credits: (file: string, upstreamId?: number | null) =>
-    get<{
+    post<{
       ok: boolean;
       credits: number | null;
       message: string;
       cached: boolean;
       cache_age: number | null;
       expiries?: CreditExpiry[];
-    }>(`/api/accounts/${encodeURIComponent(file)}/credits`,
-       upstreamId == null ? undefined : {upstream_id: upstreamId}),
+    }>(`/api/accounts/${encodeURIComponent(file)}/credits${groupQs(upstreamId)}`),
   /** 并发刷新所有账号的实时积分 */
   /** 查询全部账号积分；force=false 时 60 秒内命中服务端缓存 */
   refreshCredits: (force = true, upstreamId?: number | null, file?: string, realm?: Realm) => {
@@ -1105,8 +1104,18 @@ export const qoderApi = {
   importDesktop: (body: {path?: string; realm?: Realm; all?: boolean}) =>
     post<{ok: boolean; imported: Record<string, unknown>[]}>('/api/accounts/import-desktop', body),
   tasksView: (realm?: Realm) =>
-    get<{view: Record<string, unknown>; scheduler: Record<string, unknown>; activity: Record<string, unknown>[]}>(
-      '/api/tasks/qoder', {realm}),
+    get<{
+      view: Record<string, unknown>;
+      scheduler: Record<string, unknown>;
+      activity: Record<string, unknown>[];
+      cycle?: {
+        cycle_date?: string;
+        start_at?: number;
+        end_at?: number;
+        next_available_at?: number;
+        next_available_note?: string;
+      };
+    }>('/api/tasks/qoder', {realm}),
   runAllTasks: (realm?: Realm) =>
     post<{
       ok: boolean;

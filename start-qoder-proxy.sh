@@ -110,6 +110,12 @@ echo
 # issue #89: write the pid file here too, so stop-qoder-proxy.sh can find us
 PIDFILE="$HERE/qoder-proxy.pid"
 
+# Align default runtime protection flags with start-qoder-proxy.bat (caller env always wins).
+export QD_IDENTITY_GUARD="${QD_IDENTITY_GUARD:-1}"
+export QD_TRAFFIC_GUARD="${QD_TRAFFIC_GUARD:-on}"
+export QD_ADAPTIVE_THROTTLE="${QD_ADAPTIVE_THROTTLE:-on}"
+export QD_SESSION_CACHE="${QD_SESSION_CACHE:-memory}"
+
 # issue #137 后续：INTL 出口也启用「结构化工具历史」。
 #
 # 不启用时，网关会把每次工具调用改写成一段文本塞进 assistant 历史

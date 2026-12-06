@@ -9,10 +9,6 @@
  */
 import {DEFAULT_LOCALE, type Locale} from './config';
 import zhCN from './locales/zh-CN.json';
-import zhTW from './locales/zh-TW.json';
-import en from './locales/en.json';
-import ja from './locales/ja.json';
-import ko from './locales/ko.json';
 
 /**
  * 短语表（gettext 风格）：键是**中文源文**，值是译文。
@@ -40,13 +36,43 @@ export interface Dict {
   [key: string]: MessageValue | Dict;
 }
 
-const DICTS: Record<Locale, Dict> = {
+const DICTS: Partial<Record<Locale, Dict>> = {
   'zh-CN': zhCN as Dict,
-  'zh-TW': zhTW as Dict,
-  en: en as Dict,
-  ja: ja as Dict,
-  ko: ko as Dict,
 };
+
+const LOCALE_LOADERS: Partial<Record<Locale, () => Promise<{default?: Dict} & Dict>>> = {
+  'zh-TW': () => import('./locales/zh-TW.json') as Promise<{default?: Dict} & Dict>,
+  en: () => import('./locales/en.json') as Promise<{default?: Dict} & Dict>,
+  ja: () => import('./locales/ja.json') as Promise<{default?: Dict} & Dict>,
+  ko: () => import('./locales/ko.json') as Promise<{default?: Dict} & Dict>,
+};
+
+const INFLIGHT_LOADS: Partial<Record<Locale, Promise<Dict>>> = {};
+
+export function isLocaleLoaded(locale: Locale): boolean {
+  return Boolean(DICTS[locale]);
+}
+
+/** 按需动态加载非默认语种字典，避免首屏打包全部 5 份语言 JSON（~840 KB）。 */
+export async function ensureLocaleLoaded(locale: Locale): Promise<Dict> {
+  const existing = DICTS[locale];
+  if (existing) return existing;
+  const pending = INFLIGHT_LOADS[locale];
+  if (pending) return pending;
+  const loader = LOCALE_LOADERS[locale];
+  if (!loader) return DICTS[DEFAULT_LOCALE] as Dict;
+  const promise = loader()
+    .then((mod) => {
+      const dict = (mod.default ?? mod) as Dict;
+      DICTS[locale] = dict;
+      return dict;
+    })
+    .finally(() => {
+      delete INFLIGHT_LOADS[locale];
+    });
+  INFLIGHT_LOADS[locale] = promise;
+  return promise;
+}
 
 export type TParams = Record<string, string | number>;
 
@@ -100,7 +126,8 @@ function interpolate(text: string, params?: TParams): string {
  * 漏翻时界面显示的是键名（如 accounts.title），一眼能看出问题所在。
  */
 export function translate(locale: Locale, key: string, params?: TParams): string {
-  const raw = lookup(DICTS[locale], key) ?? lookup(DICTS[DEFAULT_LOCALE], key);
+  const cur = DICTS[locale];
+  const raw = (cur ? lookup(cur, key) : undefined) ?? lookup(DICTS[DEFAULT_LOCALE] as Dict, key);
   if (raw === undefined) return key;
   const text = typeof raw === 'string' ? raw : pluralOf(raw, locale, numParam(params));
   return interpolate(text, params);
@@ -123,7 +150,7 @@ export function t(key: string, params?: TParams): string {
 
 /** 查短语表；当前语言没有该条时原样返回中文源文（不显示键、也不留空）。 */
 export function translatePhrase(locale: Locale, source: string): string {
-  const table = (DICTS[locale] as {phrases?: PhraseTable}).phrases;
+  const table = (DICTS[locale] as {phrases?: PhraseTable} | undefined)?.phrases;
   return table?.[source] ?? source;
 }
 

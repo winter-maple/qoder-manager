@@ -46,7 +46,7 @@ RUN apk add --no-cache tzdata ca-certificates gcompat libstdc++ libgcc && \
     echo "${TZ}" > /etc/timezone
 
 # Optional image codec is bundled in official images; native text-only use stays stdlib.
-RUN python -m pip install --no-cache-dir "Pillow>=12.1.1,<14"
+RUN python -m pip install --no-cache-dir "Pillow>=12.1.1,<13"
 
 # Copy application files (AES/RSA/COSY signing remain pure-stdlib implementations)
 COPY qoder_proxy.py qoder_accounts.py qoder_catalog.py qoder_fingerprint.py \
@@ -65,18 +65,18 @@ COPY --from=web-builder /build/web/out /app/web/out
 # POSIX 下按 <repo>/umid/runtime-info 查找）。builder 提取失败时这里是空目录。
 COPY --from=umid-builder /build/umid /app/umid
 
-# 验证 / 诊断脚本一并入镜像（容器内自检用；纯标准库，零 pip 依赖）：
-#   docker run --rm qoder-proxy:latest python _test_qoder.py
-#   docker run --rm qoder-proxy:latest python _diag_gateway.py --chat
-# 注：官方 fixture 不在镜像内，_test_qoder.py 的 [4.5] 组会打印 [SKIP]（不计失败）。
-COPY _test_qoder.py _diag_gateway.py _diag_campaign.py _verify_models.py \
-     _refresh_catalog.py _install_umid.py ./
-
-# Create data directories
-RUN mkdir -p /app/accounts /app/usage /app/logs/usage
+# Create non-root runtime user and data directories (least privilege)
+# Note: when mounting host volumes (/app/accounts, /app/logs), ensure UID 1000
+# (appuser) has read/write permission on the host directories.
+RUN addgroup -S -g 1000 appuser && \
+    adduser -S -u 1000 -G appuser -h /app appuser && \
+    mkdir -p /app/accounts /app/usage /app/logs/usage && \
+    chown -R appuser:appuser /app
 
 # Volume persistence for credentials and usage logs
 VOLUME ["/app/accounts", "/app/usage", "/app/logs"]
+
+USER appuser
 
 EXPOSE 8790
 

@@ -13,7 +13,7 @@
 
 | 脚本 | 平台 | 行为 |
 |---|---|---|
-| `start-qoder-proxy.bat [端口]` | Windows | 后台分离运行。可以关掉启动窗口，日志写入 `qoder-proxy.log` / `qoder-proxy.err.log` |
+| `start-qoder-proxy.bat [端口]` | Windows | 后台分离运行。可以关掉启动窗口，日志写入 `logs\gateway.log` / `logs\gateway.err.log` |
 | `stop-qoder-proxy.bat` | Windows | 按 `qoder-proxy.pid` 停止。只停命令行里含 `qoder_proxy.py` 的那个进程，不会误杀其他 Python |
 | `./start-qoder-proxy.sh [端口]` | Linux / macOS | 前台运行，终端就是进程的生命周期，`Ctrl+C` 或关闭终端即停止；同时写 `qoder-proxy.pid` |
 | `./stop-qoder-proxy.sh [端口]` | Linux / macOS | 按 `qoder-proxy.pid` 停止（先 TERM，10s 不退再 KILL）。只停命令行里含 `qoder_proxy.py` 的那个进程；pid 文件缺失时按「进程名 + --port」兜底，不会误杀编辑器或另一份检出 |
@@ -38,10 +38,10 @@ python qoder_proxy.py --port 8790
 
 | 平台 | 命令 |
 |---|---|
-| Windows | `start-qoder-proxy-lan.bat [端口] [API Key]` |
+| Windows | `python qoder_proxy.py --lan --port 8790`（可附带 `--api-key <Key>`） |
 | Linux / macOS | `./start-qoder-proxy-lan.sh [端口] [API Key]` |
 
-两个脚本都在**前台**运行，关闭窗口即停止。
+两者都在**前台**运行，关闭窗口即停止。
 
 - 监听所有网卡，Base URL 是 `http://<本机局域网 IP>:8790/v1`
 - 局域网模式必须使用 API Key。不指定时，首次启动会生成一个 `qd-` 开头的随机 Key，保存到 `accounts/settings.json`，之后重启继续使用同一个。Key 不写入启动日志
@@ -74,7 +74,7 @@ docker compose logs -f
 docker run -d --name qoder-proxy --restart unless-stopped \
   -p 127.0.0.1:8790:8790 \
   -v "$(pwd)/accounts:/app/accounts" \
-  -v "$(pwd)/usage:/app/usage" \
+  -v "$(pwd)/logs:/app/logs" \
   ghcr.io/winter-maple/qoder-manager:latest
 ```
 
@@ -83,17 +83,17 @@ docker run -d --name qoder-proxy --restart unless-stopped \
 | Tag | 含义 |
 |---|---|
 | `latest` | 最新发布版 |
-| `1.5` | 1.5.x 系列的最新版 |
-| `1.5.11` | 固定版本 |
+| `1.0` | 1.0.x 系列的最新版 |
+| `1.0.2` | 固定版本 |
 | `sha-<短提交>` | 固定到某次构建 |
 
 **容器配置：**
 
 - 默认只在宿主机 `127.0.0.1:8790` 发布端口；容器内仍监听 bridge 接口。需要局域网访问时，显式修改端口映射并限制防火墙或反向代理的访问来源。
 - 面板首设：`docker compose exec qoder-proxy python qoder_proxy.py --set-panel-password`；使用 `docker run` 时，将 `docker compose exec` 改为 `docker exec -it`。
-- 容器以 `--lan` 启动，会强制使用 API Key：要么通过 `API_KEY` 环境变量传入，要么在首次启动时自动生成并写入挂载的 `accounts/settings.json`。推理 Key 不写入日志，可登录面板后管理
+- 容器以 `--lan` 与非 root 用户 `appuser`（UID/GID 1000）启动，会强制使用 API Key：要么通过 `API_KEY` 环境变量传入，要么在首次启动时自动生成并写入挂载的 `accounts/settings.json`。宿主机绑定挂载目录需确保 UID 1000 可读写（如 `chown -R 1000:1000 accounts logs`）。推理 Key 不写入日志，可登录面板后管理
 - 环境变量：`HOST`（默认 `0.0.0.0`）、`PORT`（默认 `8790`）、`API_KEY`、`TZ`（默认 `Asia/Shanghai`）。改 `PORT` 时要同步修改 `ports:` 映射
-- 需要持久化的两个目录：`/app/accounts` 和 `/app/usage`。NAS 或长期部署建议挂载绝对路径
+- 需要持久化的目录：`/app/accounts`（账号与配置）和 `/app/logs`（网关日志与 `logs/usage/usage.jsonl` 用量流水；旧部署可只读挂载 `/app/usage` 自动迁移）。NAS 或长期部署建议挂载绝对路径
 - 镜像自带健康检查，探测的是 `/ping`
 
 ### Claude Code 连续工具调用

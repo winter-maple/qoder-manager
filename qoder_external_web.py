@@ -1,12 +1,65 @@
 """Admin-configured web APIs. Model input never selects endpoints or headers."""
 import copy
+import ipaddress
 import json
+import os
 import re
+import socket
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from qoder_web_response import clean_text, public_link
+
+_BYPASS_LOCK = threading.Lock()
+_BYPASS_CACHE = {}   # host -> (ts, is_private)
+_BYPASS_TTL = 60.0
+
+
+def _ip_is_public(ip):
+    try:
+        addr = ipaddress.ip_address(str(ip or "").strip().strip("[]"))
+    except ValueError:
+        return False
+    return bool(addr.is_global and not addr.is_multicast
+                and not addr.is_unspecified and not addr.is_reserved)
+
+
+def _bypass_proxy(host):
+    """Return True if host is local/private (including DNS-resolved private IPs)."""
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h:
+        return True
+    try:
+        ipaddress.ip_address(h.strip("[]"))
+        return not _ip_is_public(h)
+    except ValueError:
+        pass
+    if "." not in h or h in ("localhost", "localhost.localdomain") or h.endswith(
+            (".local", ".localhost", ".internal")):
+        return True
+    now = time.time()
+    with _BYPASS_LOCK:
+        hit = _BYPASS_CACHE.get(h)
+        if hit is not None and (now - hit[0]) < _BYPASS_TTL:
+            return hit[1]
+    is_private = False
+    try:
+        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+        for info in infos:
+            if not _ip_is_public(info[4][0]):
+                is_private = True
+                break
+    except Exception:
+        # Unresolvable locally (e.g. proxy-side DNS) -> let external proxy handle.
+        is_private = False
+    with _BYPASS_LOCK:
+        if len(_BYPASS_CACHE) >= 256:
+            _BYPASS_CACHE.clear()
+        _BYPASS_CACHE[h] = (now, is_private)
+    return is_private
 
 PROVIDERS = ("searxng", "tavily", "brave", "serper", "custom")
 _BASE = {"endpoint": "", "method": "GET", "query_field": "q", "limit_field": "",
@@ -163,15 +216,10 @@ def _json_request(endpoint, method, params, headers):
         data = json.dumps(params, ensure_ascii=False).encode("utf-8")
         headers = dict(headers, **{"Content-Type": "application/json"})
     request = urllib.request.Request(endpoint, data=data, headers=headers, method=method)
-    # Explicit tool proxy only. Local Docker services never inherit host proxies.
-    import os
+    # Explicit tool proxy only. Local/private services never leak through external proxy.
     proxy = (os.environ.get("QD_WEB_TOOLS_PROXY") or "").strip()
     host = urllib.parse.urlsplit(endpoint).hostname or ""
-    import ipaddress
-    try:
-        private = not ipaddress.ip_address(host).is_global
-    except ValueError:
-        private = "." not in host or host.endswith((".local", ".localhost"))
+    private = _bypass_proxy(host)
     proxies = {"http": proxy, "https": proxy} if proxy and not private else {}
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirect())
     with opener.open(request, timeout=15) as response:

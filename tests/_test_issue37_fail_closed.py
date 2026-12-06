@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""issue #37：工具协议回声「内层 arguments 非法」-> fail-closed 回归套件。
+r"""issue #37：工具协议回声「内层 arguments 非法」-> fail-closed 回归套件。
 
     & '.\python\python.exe' tests\_test_issue37_fail_closed.py
 

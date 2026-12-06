@@ -102,7 +102,8 @@ export function AccountRiskWarnings({
   async function acknowledge() {
     setBusy(true);
     try {
-      for (const item of items.filter((item) => !item.acknowledged)) await accountRiskApi.acknowledge(item.id);
+      const pending = items.filter((item) => !item.acknowledged);
+      await Promise.all(pending.map((item) => accountRiskApi.acknowledge(item.id)));
       await reload();
       notify.ok(t('risk.acknowledged'));
     } catch (e) { notify.err(errText(e)); }

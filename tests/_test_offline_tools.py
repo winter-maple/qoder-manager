@@ -310,10 +310,11 @@ try:
         _info30.size = len(_payload30)
         _tf30.addfile(_info30, _io_30.BytesIO(_payload30))
     _tgz30 = _buf30.getvalue()
+    _tgz30_sha = "sha512-" + _b64_30.b64encode(hashlib.sha512(_tgz30).digest()).decode()
     _e2e_calls30 = []
     _orig_rt30b, _orig_dl30b = U30.resolve_tarball, U30.download_tarball
     U30.resolve_tarball = lambda *a, **k: (_e2e_calls30.append("resolve")
-                                           or ("9.9.9", "http://invalid", None))
+                                           or ("9.9.9", "http://invalid", _tgz30_sha))
     U30.download_tarball = lambda *a, **k: (_e2e_calls30.append("download") or _tgz30)
     try:
         with _cl_30.redirect_stdout(_io_30.StringIO()):

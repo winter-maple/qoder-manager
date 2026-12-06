@@ -143,16 +143,21 @@ def tick(now=None):
 
     返回 {"sent", "failed", "stale"}。sender 异常视为该会话不可保温
     （账号下线/上游拒绝）——淘汰它，下一发真实请求会重新登记。
+    网络发送在释放 _LOCK 之后执行，避免保温请求阻塞正常流量的 observe()。
     """
     now = time.time() if now is None else now
     sent = failed = stale = 0
-    due = []
+    to_ping = []
     with _LOCK:
+        sender = _SENDER
+        iv = interval()
+        ma = max_age()
+        due = []
         for sid, e in _ENTRIES.items():
             age = now - e["at"]
-            if age >= max_age():
+            if age >= ma:
                 due.append((sid, "stale"))
-            elif age >= interval() and _SENDER is not None:
+            elif age >= iv and sender is not None:
                 due.append((sid, "ping"))
         for sid, action in due:
             e = _ENTRIES.pop(sid, None)   # 先摘下：成功放回，失败即淘汰
@@ -161,24 +166,38 @@ def tick(now=None):
             if action == "stale":
                 stale += 1
                 continue
-            # 快照与摘取之间 observe() 可能刚刷新过它：没到点就放回去
-            if now - e["at"] < interval():
+            if now - e["at"] < iv:
                 _ENTRIES[sid] = e
                 _ENTRIES.move_to_end(sid)
                 continue
-            try:
-                _SENDER(dict(e))
-            except Exception:
-                failed += 1
-                continue
-            e["at"] = now
-            e["pings"] += 1
-            _ENTRIES[sid] = e
-            _ENTRIES.move_to_end(sid)
-            sent += 1
-        _STATS["pings_sent"] += sent
-        _STATS["pings_failed"] += failed
-        _STATS["stale_drops"] += stale
+            to_ping.append((sid, e, dict(e)))
+        if stale:
+            _STATS["stale_drops"] += stale
+
+    succeeded = []
+    for sid, orig, snapshot in to_ping:
+        try:
+            sender(snapshot)
+        except Exception:
+            failed += 1
+            continue
+        succeeded.append((sid, orig))
+        sent += 1
+
+    if sent or failed:
+        with _LOCK:
+            mc = max_convs()
+            for sid, orig in succeeded:
+                # 若保温期间真实请求已重新登记更新版本，保留更新后的 entry
+                if sid not in _ENTRIES:
+                    orig["at"] = now
+                    orig["pings"] += 1
+                    _ENTRIES[sid] = orig
+                    _ENTRIES.move_to_end(sid)
+            while len(_ENTRIES) > mc:
+                _ENTRIES.popitem(last=False)
+            _STATS["pings_sent"] += sent
+            _STATS["pings_failed"] += failed
     return {"sent": sent, "failed": failed, "stale": stale}
 
 

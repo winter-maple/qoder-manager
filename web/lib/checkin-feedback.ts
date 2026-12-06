@@ -210,3 +210,51 @@ export function classifySingleCheckinResult(res: SingleCheckinPayload): CheckinF
     description: nextNote ? `${base}；下次可签到 ${nextNote}` : base,
   };
 }
+
+export interface ActivityStatRow {
+  ok?: boolean;
+  amount?: number;
+  outcome?: string;
+}
+
+export interface ActivityStats {
+  total: number;
+  claimed: number;
+  already: number;
+  noCredit: number;
+  failed: number;
+  earnedTotal: number;
+}
+
+/** 汇总动作流水：严格区分真实到账（claimed）、本轮已领（already）、无新增与失败。 */
+export function summarizeActivityStats(rows: readonly ActivityStatRow[]): ActivityStats {
+  let claimed = 0;
+  let already = 0;
+  let noCredit = 0;
+  let failed = 0;
+  let earnedTotal = 0;
+  for (const row of rows || []) {
+    if (!row.ok) {
+      failed += 1;
+      continue;
+    }
+    const amt = Math.max(0, Number(row.amount || 0));
+    const outcome = String(row.outcome || '').toLowerCase();
+    if (amt > 0 || outcome === 'claimed' || outcome === 'claimed_now') {
+      claimed += 1;
+      earnedTotal += amt;
+    } else if (outcome === 'already_claimed' || outcome === 'already' || outcome === 'blocked') {
+      already += 1;
+    } else {
+      noCredit += 1;
+    }
+  }
+  return {
+    total: (rows || []).length,
+    claimed,
+    already,
+    noCredit,
+    failed,
+    earnedTotal,
+  };
+}

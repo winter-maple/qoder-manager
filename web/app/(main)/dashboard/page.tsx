@@ -33,6 +33,7 @@ import {
 import {accountApi, statsApi, upstreamApi, upstreamsApi} from '@/lib/api';
 import {useRealm} from '@/lib/realm-context';
 import type {
+  Account,
   CreditsFlow,
   CreditsMeta,
   StatsSummary,
@@ -128,36 +129,71 @@ type CreditsResponse = Awaited<ReturnType<typeof accountApi.refreshCredits>>;
  *     记一笔失败；若把失败吞成空数组，「取不到」会被渲染成「暂无账号」——
  *     同一类坑在统计页已经踩过一次（见 `test_stats_keeps_upstream_out_of_the_main_group`）。
  */
+type UpstreamsListResult = Awaited<ReturnType<typeof upstreamsApi.list>>;
+let _upstreamsInflight: Promise<UpstreamsListResult> | null = null;
+let _upstreamsCache: {at: number; value: UpstreamsListResult} | null = null;
+
+/** 合并同帧/2s 内的重复 `/api/upstreams` 请求，避免 loadPoolSnapshot 与 loadGroupCredits 双倍拉取。 */
+function listUpstreamsCoalesced(): Promise<UpstreamsListResult> {
+  const now = Date.now();
+  if (_upstreamsCache && now - _upstreamsCache.at < 2000) {
+    return Promise.resolve(_upstreamsCache.value);
+  }
+  if (_upstreamsInflight) return _upstreamsInflight;
+  const req = upstreamsApi.list()
+    .then((value) => {
+      _upstreamsCache = {at: Date.now(), value};
+      return value;
+    })
+    .finally(() => {
+      if (_upstreamsInflight === req) _upstreamsInflight = null;
+    });
+  _upstreamsInflight = req;
+  return req;
+}
+
 async function loadPoolSnapshot(): Promise<GroupSlice[]> {
-  const {items} = await upstreamsApi.list();
+  const {items} = await listUpstreamsCoalesced();
   const targets = accountGroups(items ?? []);
   const settled = await Promise.allSettled(
     targets.map(async (g): Promise<GroupSlice> => {
       const gid = g.id ?? null;
-      // 账号与池状态一起取：两者必须来自**同一个分组**，否则会把别的组的账号
-      // 标成在线 / 未加载（见 account-status 的模块注释）。
-      const [acc, up] = await Promise.allSettled([
-        accountApi.list(gid),
-        upstreamApi.status(gid),
-      ]);
-      // 池状态取不到只让这一组的**状态**变成「未知」，账号数仍然算数——
-      // 所以只有账号取不到才算「这一组没取到」。
+      // 优先取 `/api/upstream/status`：Qoder Manager 后端已在该响应中返回完整的 Account
+      // 记录（与 `/api/accounts` 同源），可直接复用，避免首屏与 30s 心跳双倍触发服务端聚合。
+      const up = await upstreamApi.status(gid).then(
+        (value) => ({status: 'fulfilled' as const, value}),
+        (reason) => ({status: 'rejected' as const, reason}),
+      );
       const upstream = up.status === 'fulfilled' ? up.value : null;
-      if (acc.status === 'rejected') {
-        // 账号没取到 → 这一组不参与统计。但池状态**若取到了就留着**：面板照常
-        // 显示这一组的连接状态与池计数，比笼统的「未获取到上游状态」有用得多
-        // ——上游其实是好的，坏的是账号列表这一路。丢掉它会让用户跑去查上游
-        // 连接，方向是错的。（实测确认过：丢了之后面板会把「上游正常、账号接口
-        // 失败」说成「未获取到上游状态」。）
-        return {gid, name: g.name, accounts: [], upstream, error: acc.reason};
+      const upAccounts = upstream?.connected && Array.isArray(upstream.accounts)
+        ? (upstream.accounts as unknown as Account[])
+        : null;
+      const hasFullAccounts = upAccounts !== null && (
+        upAccounts.length === 0
+        || ('remaining_sec' in upAccounts[0] && 'file' in upAccounts[0])
+      );
+      if (hasFullAccounts) {
+        return {
+          gid,
+          name: g.name,
+          accounts: tagGroup(upAccounts, upstream, gid, g.name),
+          upstream,
+          error: null,
+        };
       }
-      return {
-        gid,
-        name: g.name,
-        accounts: tagGroup(acc.value.accounts ?? [], upstream, gid, g.name),
-        upstream,
-        error: null,
-      };
+      // 兼容旧上游或池状态失败时的兜底：单独拉取 `/api/accounts`
+      try {
+        const acc = await accountApi.list(gid);
+        return {
+          gid,
+          name: g.name,
+          accounts: tagGroup(acc.accounts ?? [], upstream, gid, g.name),
+          upstream,
+          error: null,
+        };
+      } catch (reason) {
+        return {gid, name: g.name, accounts: [], upstream, error: reason};
+      }
     }),
   );
   const slices: GroupSlice[] = settled.map((r, i) => (
@@ -177,16 +213,11 @@ async function loadPoolSnapshot(): Promise<GroupSlice[]> {
  * 取回**全部分组**的实时积分。
  *
  * 与 `loadPoolSnapshot` 同因按分组扇出：`refresh-credits` 是**分组接口**，
- * 后端按该分组的账号目录逐个查腾讯，只调一次就只能刷到默认分组。
- *
- * 积分按 **uid** 归并——uid 是腾讯侧的账号标识，跨分组唯一，不像文件名那样会撞。
- *
- * 分组清单在这里再取一次（与上面各取一次）。多一次请求是有意的：两个取数函数
- * 的失败域必须独立（useAsyncAll 逐项独立成败），共用一份清单会让「清单取不到」
- * 同时打掉账号与积分两块，而它们本来可以各自承担。代价是一次本地读库。
+ * 后端按该分组的账号目录逐个查上游。通过 `listUpstreamsCoalesced()` 复用同次分组清单，
+ * 避免与 `loadPoolSnapshot` 并发发出两次相同的 `/api/upstreams` 请求。
  */
 async function loadGroupCredits(): Promise<CreditsResponse> {
-  const {items} = await upstreamsApi.list();
+  const {items} = await listUpstreamsCoalesced();
   const targets = accountGroups(items ?? []);
   const settled = await Promise.allSettled(
     targets.map((g) => accountApi.refreshCredits(false, g.id ?? null)),

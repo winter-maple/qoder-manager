@@ -1,0 +1,184 @@
+# -*- coding: utf-8 -*-
+"""Batch 5 regressions: streaming/Anthropic/proxy-bypass protocol edges, Docker/scripts/CI/docs hardening."""
+import json
+import os
+import re
+import socket
+import sys
+import types
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _suite_head import ROOT, bootstrap, check, declare_suite, finish
+
+P, A = bootstrap()
+import qoder_anthropic as AN       # noqa: E402
+import qoder_external_web as EW    # noqa: E402
+
+declare_suite(__file__, [
+    "qoder_proxy.py",
+    "qoder_anthropic.py",
+    "qoder_external_web.py",
+    "Dockerfile",
+    "start-qoder-proxy.bat",
+    "stop-qoder-proxy.bat",
+    "start-qoder-proxy.sh",
+    ".github/workflows/tests.yml",
+    ".github/workflows/release.yml",
+    "docs/deployment.md",
+    "web/.env.example",
+    "WEBUI.md",
+])
+
+
+def _sse_frame(obj):
+    return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+
+# ---------------------------------------------------------------- 1) _sse_recover_tool_tags finish_reason & reasoning preservation
+print("[1] _sse_recover_tool_tags: preserve finish_reason and co-located reasoning_content")
+_single_failopen = _sse_frame({
+    "id": "c1", "model": "m1", "created": 1,
+    "choices": [{"index": 0, "delta": {
+        "reasoning_content": "thinking...",
+        "content": "<tool_call>not_declared {\"a\": 1}</tool_call>",
+    }, "finish_reason": "stop"}],
+})
+_out_fo = [json.loads(P.strip_data_prefix(f.decode("utf-8")))
+           for f in P._sse_recover_tool_tags([_single_failopen], allowed_names={"run_cmd"})]
+_has_reasoning = any((c.get("delta") or {}).get("reasoning_content") == "thinking..."
+                     for fr in _out_fo for c in (fr.get("choices") or []))
+_has_stop = any(c.get("finish_reason") == "stop"
+                for fr in _out_fo for c in (fr.get("choices") or []))
+_has_text = any("<tool_call>" in str((c.get("delta") or {}).get("content") or "")
+                for fr in _out_fo for c in (fr.get("choices") or []))
+check("fail-open single chunk with <tool_call>+finish_reason keeps reasoning, text, and finish_reason=stop",
+      _has_reasoning and _has_text and _has_stop, _out_fo)
+
+_single_rec = _sse_frame({
+    "id": "c2", "model": "m1", "created": 1,
+    "choices": [{"index": 0, "delta": {
+        "reasoning_content": "plan...",
+        "content": "<tool_call>run_cmd {\"cmd\": \"ls\"}</tool_call>",
+    }, "finish_reason": "stop"}],
+})
+_out_rec = [json.loads(P.strip_data_prefix(f.decode("utf-8")))
+            for f in P._sse_recover_tool_tags([_single_rec], allowed_names={"run_cmd"})]
+_rec_reasoning = any((c.get("delta") or {}).get("reasoning_content") == "plan..."
+                     for fr in _out_rec for c in (fr.get("choices") or []))
+_rec_tool = any((c.get("delta") or {}).get("tool_calls")
+                for fr in _out_rec for c in (fr.get("choices") or []))
+_rec_fin = any(c.get("finish_reason") == "tool_calls"
+               for fr in _out_rec for c in (fr.get("choices") or []))
+check("recovered single chunk with <tool_call>+finish_reason keeps reasoning, tool_calls, and finish_reason=tool_calls",
+      _rec_reasoning and _rec_tool and _rec_fin, _out_rec)
+
+
+# ---------------------------------------------------------------- 2) UpstreamStreamError does not penalize healthy account
+print("[2] UpstreamStreamError: mid-stream transport failure does not cool down healthy account")
+_acc = A.Account({"uid": "u-stream-ok", "realm": "cn", "accessToken": "dt-ok"})
+_orig_cool = _acc.cooldown_until
+P._handle_envelope_account_cooldown(_acc, P.UpstreamStreamError("read timeout"), model="qmodel")
+check("UpstreamStreamError skips account cooldown and leaves account enabled",
+      _acc.cooldown_until == _orig_cool and _acc.enabled is True and _acc.fails == 0,
+      (_acc.cooldown_until, _acc.enabled, _acc.fails))
+
+
+# ---------------------------------------------------------------- 3) qoder_anthropic missing-index tool_call deltas coalesce
+print("[3] qoder_anthropic: missing tool_call index coalesces onto active tool slot")
+_an_frames = [
+    _sse_frame({"choices": [{"delta": {"tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":'}}
+    ]}, "finish_reason": None}]}),
+    _sse_frame({"choices": [{"delta": {"tool_calls": [
+        {"type": "function", "function": {"arguments": ' "a.txt"}'}}
+    ]}, "finish_reason": None}]}),
+    _sse_frame({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+]
+_an_events = [f.decode("utf-8") for f in AN.stream_anthropic_events(_an_frames, model="m", holder={})]
+_tool_starts = [e for e in _an_events if '"type": "tool_use"' in e]
+_json_deltas = [e for e in _an_events if '"type": "input_json_delta"' in e]
+_joined_args = "".join(
+    json.loads(line.split("data:", 1)[1])["delta"]["partial_json"]
+    for ev in _json_deltas for line in ev.splitlines() if line.startswith("data:")
+)
+check("missing-index tool_call continuation chunks stay on single tool_use block with full JSON",
+      len(_tool_starts) == 1 and json.loads(_joined_args) == {"path": "a.txt"},
+      (len(_tool_starts), _joined_args))
+
+
+# ---------------------------------------------------------------- 4) qoder_external_web DNS-aware _bypass_proxy
+print("[4] qoder_external_web: _bypass_proxy detects private/internal DNS targets")
+with EW._BYPASS_LOCK:
+    EW._BYPASS_CACHE.clear()
+check("_bypass_proxy returns True for literal private/loopback IPs and .local/.internal",
+      EW._bypass_proxy("127.0.0.1") is True
+      and EW._bypass_proxy("10.0.0.8") is True
+      and EW._bypass_proxy("searxng") is True
+      and EW._bypass_proxy("search.local") is True
+      and EW._bypass_proxy("search.corp.internal") is True)
+check("_bypass_proxy returns False for literal public IP",
+      EW._bypass_proxy("93.184.216.34") is False)
+
+with mock.patch.object(socket, "getaddrinfo",
+                       return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.30.40", 0))]):
+    check("_bypass_proxy returns True when multi-label domain resolves to RFC1918 IP",
+          EW._bypass_proxy("search.corp.example") is True)
+
+with mock.patch.object(socket, "getaddrinfo",
+                       return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]):
+    check("_bypass_proxy returns False when domain resolves to public IP",
+          EW._bypass_proxy("api.tavily.com") is False)
+
+with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror("offline")):
+    check("_bypass_proxy returns False when local DNS cannot resolve (allows proxy-side DNS)",
+          EW._bypass_proxy("unresolvable.public.example") is False)
+
+
+# ---------------------------------------------------------------- 5) Dockerfile, scripts, CI & cross-file version sync
+print("[5] Dockerfile, launcher scripts, CI workflows & docs invariants")
+_docker = open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8").read()
+check("Dockerfile runs as non-root appuser and excludes _test_qoder.py",
+      "USER appuser" in _docker and "adduser" in _docker and "_test_qoder.py" not in _docker)
+
+_start_bat = open(os.path.join(ROOT, "start-qoder-proxy.bat"), encoding="ascii").read()
+_stop_bat = open(os.path.join(ROOT, "stop-qoder-proxy.bat"), encoding="ascii").read()
+_start_sh = open(os.path.join(ROOT, "start-qoder-proxy.sh"), encoding="utf-8").read()
+check("start-qoder-proxy.bat removes stale qoder-proxy.err.log hints and stays ASCII",
+      "qoder-proxy.err.log" not in _start_bat and "$env:QD_ERRFILE" in _start_bat and "%ERRFILE%" in _start_bat)
+check("stop-qoder-proxy.bat validates PID via TryParse from env var (no raw %PID% interpolation)",
+      "$id=%PID%" not in _stop_bat and "[int]::TryParse" in _stop_bat and "QD_STOP_PID" in _stop_bat)
+check("start-qoder-proxy.sh aligns default safety guards with start-qoder-proxy.bat",
+      "QD_IDENTITY_GUARD" in _start_sh and "QD_TRAFFIC_GUARD" in _start_sh and "QD_SESSION_CACHE" in _start_sh)
+
+_tests_yml = open(os.path.join(ROOT, ".github", "workflows", "tests.yml"), encoding="utf-8").read()
+_rel_yml = open(os.path.join(ROOT, ".github", "workflows", "release.yml"), encoding="utf-8").read()
+check("tests.yml includes tsc, eslint, desktop-compile, and manifest/package.json version-assert",
+      "tsc --noEmit" in _tests_yml and "npx eslint ." in _tests_yml
+      and "desktop-compile:" in _tests_yml and "QoderManager.manifest" in _tests_yml
+      and "web/package.json" in _tests_yml)
+check("release.yml pins pywebview range and validates manifest + web/package.json versions",
+      "pywebview>=5.3,<6" in _rel_yml and "QoderManager.manifest" in _rel_yml
+      and "web\\package.json" in _rel_yml)
+
+# Live cross-file version check across all 4 sources
+_cs = open(os.path.join(ROOT, "windows", "desktop", "QoderManager.cs"), encoding="utf-8").read()
+_man = open(os.path.join(ROOT, "windows", "desktop", "QoderManager.manifest"), encoding="utf-8").read()
+_wpkg = json.load(open(os.path.join(ROOT, "web", "package.json"), encoding="utf-8"))
+_m_cs = re.search(r'AssemblyVersion\("([^"]+)"\)', _cs)
+_m_man = re.search(r'assemblyIdentity\s+version="([^"]+)"', _man)
+check("all 4 version sources match (qoder_proxy.VERSION, QoderManager.cs, manifest, web/package.json)",
+      _m_cs and _m_man and _m_cs.group(1) == P.VERSION + ".0"
+      and _m_man.group(1) == P.VERSION + ".0" and _wpkg["version"] == P.VERSION,
+      (P.VERSION, _m_cs and _m_cs.group(1), _m_man and _m_man.group(1), _wpkg.get("version")))
+
+_deploy_doc = open(os.path.join(ROOT, "docs", "deployment.md"), encoding="utf-8").read()
+_env_ex = open(os.path.join(ROOT, "web", ".env.example"), encoding="utf-8").read()
+_webui_md = open(os.path.join(ROOT, "WEBUI.md"), encoding="utf-8").read()
+_desk_md = open(os.path.join(ROOT, "windows", "desktop", "README.md"), encoding="utf-8").read()
+check("documentation & template drift fixed (no start-qoder-proxy-lan.bat, port 8790, Python 3.9+, desktop icon/devtools)",
+      "start-qoder-proxy-lan.bat" not in _deploy_doc
+      and "8790" in _env_ex and "7864" not in _env_ex and "FastAPI" not in _env_ex
+      and "Python 3.9+" in _webui_md and "原创双环 Q 图标" in _desk_md and "--devtools" in _desk_md)
+
+finish()

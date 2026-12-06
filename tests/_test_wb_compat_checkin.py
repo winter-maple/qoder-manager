@@ -263,4 +263,100 @@ with tempfile.TemporaryDirectory(prefix="wb-sched-") as sdir:
           (g1, g1_dup, g2, g2_dup) == (True, False, True, False),
           (g1, g1_dup, g2, g2_dup))
 
+print("[6] 调度器自动签到写入 activity.jsonl 且 /api/checkin-logs 标注 auto=True")
+with tempfile.TemporaryDirectory(prefix="wb-sched-act-") as sdir:
+    acc_auto = A.Account({"uid": "55667788-1111-2222-3333-444455556666",
+                          "nickname": "auto-user", "realm": "intl", "accessToken": "tok"})
+    acc_auto.enabled = True
+    pool_auto = SimpleNamespace(dir=sdir, accounts=[acc_auto])
+    sched_auto = S.Scheduler(pool_auto, state_dir=sdir, usage_dir=sdir)
+    with patch.object(_time, "time", return_value=TS_DEC5_1345), \
+         patch.object(_time, "strftime", side_effect=fake_strftime(TS_DEC5_1345)), \
+         patch.object(_time, "sleep"), \
+         patch.object(S, "run_keepalive", return_value={"refreshed": 0, "failed": 0, "logs": []}), \
+         patch.object(A, "native_machine_identity", return_value={}), \
+         patch.object(acc_auto, "campaigns", return_value={"ok": True, "show_campaign": True, "claimable": True, "campaigns": [DAILY_DEC5_CLAIMABLE]}), \
+         patch.object(acc_auto, "claim_campaign", return_value={"ok": True, "status": "CLAIMED", "replayed": False, "amount": 100, "amount_reported": True}), \
+         patch.object(acc_auto, "fetch_credits", return_value={"ok": False}), \
+         patch.object(acc_auto, "fetch_plan", return_value=""):
+        sched_auto._run_cycle("自动巡检", S.CYCLE_STARTUP)
+    rows_auto = ACT.recent(sdir, limit=20)
+    check("调度器自动签到已写入 activity.jsonl（amount=100, outcome=claimed, source=scheduler）",
+          len(rows_auto) == 1
+          and rows_auto[0].get("amount") == 100
+          and rows_auto[0].get("outcome") == "claimed"
+          and rows_auto[0].get("source") == "scheduler",
+          rows_auto)
+    px_auto = make_px(sdir, [acc_auto])
+    px_auto.SCHEDULER = sched_auto
+    h_logs = FakeHandler("/api/checkin-logs", "GET")
+    WB.handle_api(px_auto, h_logs, "GET", "/api/checkin-logs", {})
+    check("/api/checkin-logs 正确区分调度自动流水 auto=True / auto_total=1",
+          h_logs.payload["auto_total"] == 1
+          and h_logs.payload["local_total"] == 0
+          and h_logs.payload["items"][0]["auto"] is True
+          and h_logs.payload["items"][0]["source"] == "scheduler",
+          h_logs.payload)
+
+print("[7] 旧默认排程 09:00,21:00 自动迁移至 10:05,21:00，用户显式配置不受覆盖")
+with tempfile.TemporaryDirectory(prefix="wb-sched-mig-") as mdir:
+    os.makedirs(os.path.join(mdir, "scheduler"), exist_ok=True)
+    with open(os.path.join(mdir, "scheduler", "state.json"), "w", encoding="utf-8") as fh:
+        json.dump({"enabled": True, "checkin_times": "09:00,21:00", "keepalive_times": "22:00"}, fh)
+    pool_m = SimpleNamespace(dir=mdir, accounts=[])
+    s_mig = S.Scheduler(pool_m, state_dir=mdir)
+    check("旧默认 09:00,21:00 自动迁移为 10:05,21:00",
+          s_mig.status()["checkin_times"] == "10:05,21:00",
+          s_mig.status()["checkin_times"])
+    # 用户显式改回 09:00,21:00 后重启不应再被覆盖
+    s_mig.set_schedule(checkin_times="09:00,21:00")
+    s_mig2 = S.Scheduler(pool_m, state_dir=mdir)
+    check("显式保存的 09:00,21:00 在重启后保留",
+          s_mig2.status()["checkin_times"] == "09:00,21:00",
+          s_mig2.status()["checkin_times"])
+
+print("[8] CYCLE_STARTUP 在排程小时内不绕过防重闸门，CYCLE_HOUR 跳过本轮已签账号")
+with tempfile.TemporaryDirectory(prefix="wb-sched-guard-") as gdir:
+    acc_g = A.Account({"uid": "77889900-1111-2222-3333-444455556666",
+                       "nickname": "guard-user", "realm": "intl", "accessToken": "tok"})
+    acc_g.enabled = True
+    # 已在 12-05 10:05 签过
+    acc_g.last_checkin = "2026-12-05 10:05:10"
+    pool_g = SimpleNamespace(dir=gdir, accounts=[acc_g])
+    s_g = S.Scheduler(pool_g, state_dir=gdir)
+    TS_DEC5_2100 = datetime.datetime(2026, 12, 5, 21, 0, 5, tzinfo=UTC8).timestamp()
+    with patch.object(_time, "time", return_value=TS_DEC5_2100), \
+         patch.object(_time, "strftime", side_effect=fake_strftime(TS_DEC5_2100)), \
+         patch.object(S.time, "localtime", return_value=SimpleNamespace(tm_hour=21)), \
+         patch.object(S, "run_keepalive", return_value={"refreshed": 0, "failed": 0, "logs": []}), \
+         patch.object(S, "run_batch_checkin", return_value={"accounts_count": 1, "credit_added": 0, "logs": []}) as m_batch, \
+         patch.object(acc_g, "fetch_credits"), \
+         patch.object(S.time, "sleep"):
+        # 21:00 启动巡检：尽管 tm_hour=21 命中排程小时，本轮已签账号不得再跑
+        s_g._run_cycle("启动初次初始化巡检", S.CYCLE_STARTUP)
+        check("CYCLE_STARTUP 在排程小时(21:xx)不绕过 can_checkin()",
+              m_batch.call_count == 0, m_batch.call_count)
+        # 21:00 定时排程命中：本轮已签账号同样跳过
+        s_g._pending_focus = "签到期 21:00"
+        s_g._run_cycle("整点排程命中 (签到期 21:00)", S.CYCLE_HOUR)
+        check("CYCLE_HOUR(21:00) 跳过本轮 10:00 周期内已签账号",
+              m_batch.call_count == 0, m_batch.call_count)
+
+print("[9] GET /api/tasks/qoder 返回 cycle 周期与下次 10:00 刷新信息")
+with tempfile.TemporaryDirectory(prefix="wb-tasks-cycle-") as tdir:
+    acc_t = A.Account({"uid": "12345678-1111-2222-3333-444455556666",
+                       "nickname": "t-user", "realm": "intl", "accessToken": "tok"})
+    acc_t.enabled = True
+    px_t = make_px(tdir, [acc_t])
+    with patch.object(_time, "time", return_value=TS_DEC5_0959), \
+         patch.object(_time, "strftime", side_effect=fake_strftime(TS_DEC5_0959)), \
+         patch.object(acc_t, "campaigns", return_value={"ok": True, "show_campaign": True, "claimable": False, "campaigns": [DAILY_DEC4_CLAIMED]}):
+        h_q = FakeHandler("/api/tasks/qoder", "GET")
+        WB.handle_api(px_t, h_q, "GET", "/api/tasks/qoder", {"realm": ["global"]})
+        cyc = (h_q.payload or {}).get("cycle") or {}
+        check("GET /api/tasks/qoder 携带 cycle（09:59 时 cycle_date=2026-12-04，下次 12-05 10:00）",
+              cyc.get("cycle_date") == "2026-12-04"
+              and "12-05 10:00" in str(cyc.get("next_available_note") or ""),
+              cyc)
+
 finish()

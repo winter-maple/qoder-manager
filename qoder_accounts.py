@@ -24,6 +24,7 @@ import re
 import socket
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -36,7 +37,7 @@ import weakref
 from qoder_fingerprint import (derive_id, generate_request_id,
                                derive_machine_token, derive_machine_type,
                                vm_status)
-from qoder_sign import COSY_MACHINE_OS
+from qoder_sign import COSY_MACHINE_OS, resolve_qoder_region
 
 # ---------------------------------------------------------------------------
 # 区域常量（逆向自官方桌面/CLI 客户端）
@@ -51,6 +52,7 @@ from qoder_sign import COSY_MACHINE_OS
 # 之后 fetch_credits 优先用它；探测失败再回退到默认 /api/v2/quota/usage。
 CREDITS_PATHS = (
     "/api/v2/quota/usage",
+    "/sash/api/v2/me/usage",
     "/api/v1/quota/usage",
     "/api/v2/quota",
     "/api/v2/user/quota",
@@ -231,8 +233,10 @@ def normalize_quota_payload(payload, realm=""):
                     queue.append((prefix, item))
     if not found:
         return None
-    # 顶层用量百分比 / 到期时间（有就带上，不做推断）
+    # 顶层用量百分比 / 到期时间（兼容 /sash/api/v2/me/usage 的 qoderUsage 包装层）
     top = payload if isinstance(payload, dict) else {}
+    if isinstance(top.get("qoderUsage"), dict):
+        top = top["qoderUsage"]
     out = {
         "composition": found,
         "remain": sum(b["remain"] for b in found
@@ -405,7 +409,7 @@ REALM_CONFIGS = {
         "vpc_instance": (_VPC_CN or {}).get("instance", ""),
         "client_id": "1c5e33e1-364d-4ce6-b02c-acaa81274a5c",
         "redirect_uri": "qoder-work-cn://",
-        "ua": "QoderWork/1.1.75",
+        "ua": "QoderWork/1.1.106",
         # has_checkin 只是"历史上该区域曾开放 sash 签到"的提示位，**不再作为
         # 门控**：能力改为运行时探测（见 Account.checkin_capability）。官方把
         # 每日领取活动搬到 campaign 平台后，任何区域都可能新增/下线接口。
@@ -419,20 +423,20 @@ REALM_CONFIGS = {
     "intl": {
         "name": "国际版 (Global)",
         "openapi": "https://openapi.qoder.sh",
-        # 推理主机取自 0.4.3 客户端的 endpoint 缓存/内置候选（api1 主选，
-        # api2/api3 为官方故障切换域名）：api1 连不上时按顺序切换。
-        # issue #64（逆向官方 0.4.8 的 endpoint 缓存）：国际版把推理与“安全推理”
-        # 拆成两个集群——inference=api3、securityInference=api2；api1 已不在官方
-        # 候选首位（本机实测也常年超时）。这里按官方顺序对齐：api3 主、api2/api1 备。
-        "gateway": os.environ.get("QD_INTL_GATEWAY") or "https://api3.qoder.sh",
-        "gateway_fallbacks": ("https://api2.qoder.sh", "https://api1.qoder.sh", "https://api3.qoder.sh"),
+        "openapi_fallbacks": ("https://api.qoder.sh",),
+        # 对齐 qodercli 1.1.106 (Tps/bps)：国际版统一推理与 OpenAPI 入口为
+        # https://api.qoder.sh（配 X-Qoder-Region: 2），同时保留 api3/api2/api1
+        # 故障切换候选以兜底特定网络对 api.qoder.sh 的连通性问题。
+        "gateway": os.environ.get("QD_INTL_GATEWAY") or "https://api.qoder.sh",
+        "gateway_fallbacks": ("https://api3.qoder.sh", "https://api2.qoder.sh",
+                              "https://api1.qoder.sh", "https://api.qoder.sh"),
         # 官方另有 securityInference 用途端点（intl=api2）；网关不主动调用，仅记录。
         "security_inference": "https://api2.qoder.sh",
         "website": "https://qoder.com",
         "client_id": "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
         "redirect_uri": "qoder://aicoding.aicoding-agent/login-success",
         "domain": "qoder.com",
-        "ua": "Qoder/1.1.75",
+        "ua": "Qoder/1.1.106",
         # 国际版目前 /sash/api/v1/me/daily-check-in/* 返回 404（实测），但活动
         # 页面同样挂着"每日领取 100 Credits"。该字段仅作提示，门控靠运行时探测。
         "has_checkin": False,
@@ -480,7 +484,7 @@ PATH_ACHIEVEMENTS = "/sash/api/v1/me/achievements"
 
 # 桌面端专用请求头（活动平台必需；CLI=5 / QoderWork=6 / 桌面端=10）
 DESKTOP_CLIENT_TYPE = "10"
-DESKTOP_CLIENT_VERSION = "0.4.8"      # 可用 QD_DESKTOP_VERSION 覆盖
+DESKTOP_CLIENT_VERSION = "0.6.2"      # 可用 QD_DESKTOP_VERSION 覆盖
 MACHINE_OS = COSY_MACHINE_OS          # 与推理链路共用同一取值
 
 # 主机名规整规则逐字复刻官方桌面端 / CLI：可打印 ASCII 原样用，否则先试 IDNA，
@@ -570,6 +574,7 @@ MACHINE_IDENTITY_NATIVE = "runtime-info"
 #                issue #10 修复前会发派生假头，实测会被服务端整条过滤活动）
 MACHINE_HEADERS_NATIVE = "native"
 MACHINE_HEADERS_OMITTED = "omitted"
+_NATIVE_IDENT_LOCK = threading.RLock()
 _native_exe_cache = {}
 _native_ident_cache = {}
 
@@ -600,7 +605,8 @@ def _read_ini(path, key):
 
 def desktop_install_dir(realm):
     """桌面端安装目录（Windows / macOS / Linux 全平台；找不到返回空串）。"""
-    names = ("Qoder CN", "QoderCN", "Qoder") if realm == "cn" else ("Qoder",)
+    # CN 与 INTL 严格隔离，避免 CN 账号误落到国际版 Programs\Qoder 调用跨区原生桥。
+    names = ("Qoder CN", "QoderCN") if realm == "cn" else ("Qoder",)
     if os.name == "nt":
         base = _localappdata()
         for name in names:
@@ -725,8 +731,9 @@ def runtime_info_exe(realm):
     """
     if (os.environ.get("QD_NATIVE_IDENTITY") or "1").strip() in ("0", "false", "no"):
         return ""
-    if realm in _native_exe_cache:
-        return _native_exe_cache[realm]
+    with _NATIVE_IDENT_LOCK:
+        if realm in _native_exe_cache:
+            return _native_exe_cache[realm]
     found = ""
     inst_dir = desktop_install_dir(realm)
     if inst_dir:
@@ -760,7 +767,8 @@ def runtime_info_exe(realm):
                 if os.path.isfile(cand):
                     found = cand
                     break
-    _native_exe_cache[realm] = found
+    with _NATIVE_IDENT_LOCK:
+        _native_exe_cache[realm] = found
     return found
 
 
@@ -850,6 +858,7 @@ def run_runtime_info(realm, account_id=""):
     return {}
 
 
+_VM_CACHE_LOCK = threading.Lock()
 _vm_cache = {}
 
 
@@ -861,15 +870,17 @@ def local_vm_status(realm=None, force=False):
     """
     r = realm if realm in ("cn", "intl") else "cn"
     now = time.time()
-    hit = _vm_cache.get(r)
-    if hit and not force and now - hit[0] < 300:
-        return hit[1]
+    with _VM_CACHE_LOCK:
+        hit = _vm_cache.get(r)
+        if hit and not force and now - hit[0] < 300:
+            return hit[1]
     data = run_runtime_info(r)
     vm_info = data.get("vmInfo") if isinstance(data.get("vmInfo"), dict) else {}
     st = vm_status(bridge_vm_info=vm_info, bridge_available=bool(runtime_info_exe(r)))
     st["realm"] = r
     st["bridge_available"] = bool(runtime_info_exe(r))
-    _vm_cache[r] = (now, st)
+    with _VM_CACHE_LOCK:
+        _vm_cache[r] = (now, st)
     return st
 
 
@@ -1025,21 +1036,34 @@ def _identity_cache_expired_entry_exists(realm, now):
 
 
 def _write_identity_cache_doc(doc):
-    """原子写缓存文档（临时文件 + os.replace、权限 0600）；失败静默返回 False。"""
+    """原子写缓存文档（mkstemp 0600 临时文件 + os.replace）；失败静默返回 False。"""
     path = machine_identity_cache_path()
-    tmp = path + ".tmp"
+    parent = os.path.dirname(path) or "."
+    tmp = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh, ensure_ascii=False, indent=2)
-        os.chmod(tmp, 0o600)
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".ident.", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh, ensure_ascii=False, indent=2)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, path)
         return True
     except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         return False
 
 
@@ -1252,64 +1276,65 @@ def native_machine_identity(realm, account_id, force=False):
     次数最多的完整样本）——组件的 VM 判定会抖到另一分支（实测 1.56%~10.29%），
     单次采样会把用户永久固定到少数派（QD_MACHINE_IDENTITY_VOTE=0 可关闭表决）。
     """
-    now = time.time()
-    cache_on = _identity_cache_enabled()
-    ttl_rotation = False
-    _consume_identity_reset()
-    if not force:
-        # ① 内存缓存（1800s，现状不变）
-        hit = _native_ident_cache.get(realm)
-        if hit and now - hit[0] < NATIVE_IDENTITY_TTL:
-            return hit[1]
-        # ② 落盘缓存：命中就**不调组件**（本设计的核心）
+    with _NATIVE_IDENT_LOCK:
+        now = time.time()
+        cache_on = _identity_cache_enabled()
+        ttl_rotation = False
+        _consume_identity_reset()
+        if not force:
+            # ① 内存缓存（1800s，现状不变）
+            hit = _native_ident_cache.get(realm)
+            if hit and now - hit[0] < NATIVE_IDENTITY_TTL:
+                return hit[1]
+            # ② 落盘缓存：命中就**不调组件**（本设计的核心）
+            if cache_on:
+                stored = _load_identity_cache(realm, now)
+                if stored is not None:
+                    _native_ident_cache[realm] = (now, stored)
+                    if realm not in _identity_cache_reuse_logged:
+                        _identity_cache_reuse_logged.add(realm)
+                        _identity_cache_log(
+                            "INFO",
+                            "machine identity cache: reusing cached identity for %s "
+                            "(rebuilds keep the same device)" % realm)
+                    return stored
+                # TTL 到期（有记录但已过期）＝"定期轮换"路径；与"首次无缓存"
+                # 区分开：只有它才在重取前清种子，让轮换真的换出**新身份**。
+                ttl_rotation = _identity_cache_expired_entry_exists(realm, now)
+        # 清种子的三条路径（后来人最容易漏第三条）：
+        #   ① force=True：服务端已不认当前身份 → 自愈必须换一个**新的**
+        #      （同种子下组件只会返回同一个被拒身份，不换种子等于自愈空转）；
+        #   ② QD_MACHINE_IDENTITY_RESET=1：用户主动换
+        #      （在 _consume_identity_reset 里处理：缓存与种子一起清）；
+        #   ③ TTL 到期后的这次调用：让"定期轮换"开关真的生效——不换种子它
+        #      只是重新调一次组件、拿回同一个身份，等于空开关。
+        # 不清种子的路径：缓存命中（根本不调组件）、组件失败回退缓存、首次无
+        # 缓存的正常获取（那时用户并没有要求换身份）。
+        if force or ttl_rotation:
+            _purge_identity_seed()
+        # ③ 调组件（首次落盘时做多数表决：组件的 VM 判定有 1~2% 概率抖到另一
+        #    分支，单次采样会把用户永久固定到少数派。表决只在"首次无可用缓存"
+        #    发生；force 自愈 / TTL 轮换 / 缓存关闭 保持单次调用不变。）
+        if cache_on and not force and not ttl_rotation and _identity_vote_enabled():
+            ident = _first_identity_with_vote(realm, account_id)
+        else:
+            ident = _sample_identity(realm, account_id)
+        if ident:
+            if cache_on:
+                kept = _save_identity_cache(realm, ident, force=force)
+                if kept is not None:
+                    ident = kept
+            _native_ident_cache[realm] = (now, ident)
+            return ident
+        # ④ 组件失败：回退落盘缓存（哪怕已过期）——alpine 缺兼容层/组件被删时
+        #    仍能用真身份，比 derived 好（设计 §3.2 第 3 行）。
         if cache_on:
-            stored = _load_identity_cache(realm, now)
+            stored = _load_identity_cache(realm, now, allow_expired=True)
             if stored is not None:
                 _native_ident_cache[realm] = (now, stored)
-                if realm not in _identity_cache_reuse_logged:
-                    _identity_cache_reuse_logged.add(realm)
-                    _identity_cache_log(
-                        "INFO",
-                        "machine identity cache: reusing cached identity for %s "
-                        "(rebuilds keep the same device)" % realm)
                 return stored
-            # TTL 到期（有记录但已过期）＝"定期轮换"路径；与"首次无缓存"
-            # 区分开：只有它才在重取前清种子，让轮换真的换出**新身份**。
-            ttl_rotation = _identity_cache_expired_entry_exists(realm, now)
-    # 清种子的三条路径（后来人最容易漏第三条）：
-    #   ① force=True：服务端已不认当前身份 → 自愈必须换一个**新的**
-    #      （同种子下组件只会返回同一个被拒身份，不换种子等于自愈空转）；
-    #   ② QD_MACHINE_IDENTITY_RESET=1：用户主动换
-    #      （在 _consume_identity_reset 里处理：缓存与种子一起清）；
-    #   ③ TTL 到期后的这次调用：让"定期轮换"开关真的生效——不换种子它
-    #      只是重新调一次组件、拿回同一个身份，等于空开关。
-    # 不清种子的路径：缓存命中（根本不调组件）、组件失败回退缓存、首次无
-    # 缓存的正常获取（那时用户并没有要求换身份）。
-    if force or ttl_rotation:
-        _purge_identity_seed()
-    # ③ 调组件（首次落盘时做多数表决：组件的 VM 判定有 1~2% 概率抖到另一
-    #    分支，单次采样会把用户永久固定到少数派。表决只在"首次无可用缓存"
-    #    发生；force 自愈 / TTL 轮换 / 缓存关闭 保持单次调用不变。）
-    if cache_on and not force and not ttl_rotation and _identity_vote_enabled():
-        ident = _first_identity_with_vote(realm, account_id)
-    else:
-        ident = _sample_identity(realm, account_id)
-    if ident:
-        if cache_on:
-            kept = _save_identity_cache(realm, ident, force=force)
-            if kept is not None:
-                ident = kept
-        _native_ident_cache[realm] = (now, ident)
-        return ident
-    # ④ 组件失败：回退落盘缓存（哪怕已过期）——alpine 缺兼容层/组件被删时
-    #    仍能用真身份，比 derived 好（设计 §3.2 第 3 行）。
-    if cache_on:
-        stored = _load_identity_cache(realm, now, allow_expired=True)
-        if stored is not None:
-            _native_ident_cache[realm] = (now, stored)
-            return stored
-    _native_ident_cache[realm] = (now, {})
-    return {}
+        _native_ident_cache[realm] = (now, {})
+        return {}
 
 # 签到能力探测缓存：404（接口不存在）后 N 秒内不再重复探测，避免每次巡检都
 # 打一个必然失败的请求；到期自动重探，官方上线即可自动恢复。
@@ -1395,18 +1420,37 @@ def session_dead(msg):
     return any(m in s for m in SESSION_DEAD_MARKERS)
 
 
+_OPENAPI_404_LOCK = threading.Lock()
 _OPENAPI_404 = {}          # (realm, path) -> ts；已知该端点在此区域不存在
 _OPENAPI_404_TTL = 6 * 3600
+_OPENAPI_404_MAX = 512
 
 
 def openapi_missing(realm, path):
     """该 (区域, 路径) 是否已被判定为 404（TTL 6h）。"""
-    ts = _OPENAPI_404.get((str(realm or "cn"), str(path or ""))) or 0
-    return (time.time() - ts) < _OPENAPI_404_TTL
+    key = (str(realm or "cn"), str(path or ""))
+    now = time.time()
+    with _OPENAPI_404_LOCK:
+        ts = _OPENAPI_404.get(key) or 0
+        if ts and (now - ts) < _OPENAPI_404_TTL:
+            return True
+        if ts:
+            _OPENAPI_404.pop(key, None)
+        return False
 
 
 def mark_openapi_missing(realm, path):
-    _OPENAPI_404[(str(realm or "cn"), str(path or ""))] = time.time()
+    key = (str(realm or "cn"), str(path or ""))
+    now = time.time()
+    with _OPENAPI_404_LOCK:
+        if len(_OPENAPI_404) >= _OPENAPI_404_MAX:
+            expired = [k for k, t in _OPENAPI_404.items() if (now - t) >= _OPENAPI_404_TTL]
+            for k in expired:
+                _OPENAPI_404.pop(k, None)
+            if len(_OPENAPI_404) >= _OPENAPI_404_MAX:
+                oldest = min(_OPENAPI_404, key=_OPENAPI_404.get)
+                _OPENAPI_404.pop(oldest, None)
+        _OPENAPI_404[key] = now
 
 
 def _machine_minimal_disabled():
@@ -2243,6 +2287,8 @@ class Account(object):
         # issue #56：团队/企业账号的自用保护（并发闸门 + 最小间隔 + 客户端统计）。
         # 全部是**内存态**，不落盘，不影响凭证文件格式。
         self._team_lock = threading.Lock()
+        self._team_cond = threading.Condition(self._team_lock)
+        self._refresh_lock = threading.Lock()
         self.team_leases = {}
         self.team_last_start = 0.0
         self.team_client_ips = {}
@@ -2288,6 +2334,15 @@ class Account(object):
         self.user_type = str(data.get("userType") or "") or DEFAULT_USER_TYPE
         self.organization_id = str(data.get("organizationId") or "")
         self.organization_name = str(data.get("organizationName") or "")
+        _org_tags = data.get("organizationTags")
+        if _org_tags is None:
+            _org_tags = data.get("organization_tags")
+        if isinstance(_org_tags, (list, tuple)):
+            self.organization_tags = [str(t).strip() for t in _org_tags if str(t or "").strip()]
+        elif isinstance(_org_tags, str) and _org_tags.strip():
+            self.organization_tags = [t.strip() for t in _org_tags.split(",") if t.strip()]
+        else:
+            self.organization_tags = []
         # 签到能力：None=未探测 / True=接口存在 / False=接口不存在（404）。
         # 运行时探测而非按区域硬编码——官方随时可能在任一区域增删活动接口。
         self._checkin_cap = None
@@ -2353,6 +2408,8 @@ class Account(object):
             "organizationName": self.organization_name,
             "note": self.note,
         }
+        if self.organization_tags:
+            out["organizationTags"] = list(self.organization_tags)
         if self.proxy_url:
             out["proxyUrl"] = self.proxy_url
         return out
@@ -2525,13 +2582,25 @@ class Account(object):
                 if val:
                     payload[field] = protect_secret_str(val)
         # 并发保护：/tasks 面板接口会并行刷新同一账号的多个字段（credits/plan/…），
-        # 每个都可能触发 save；同一 tmp 路径被两个线程同时写会落出坏 JSON。
+        # 每个都可能触发 save；mkstemp 0600 原子建临时文件，避免 TOCTOU 与残缺 JSON。
         with _SAVE_LOCK:
             if getattr(self, "_superseded", False):
                 return str(path)  # obsolete refresh cannot overwrite endpoint edits
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                           encoding="utf-8")
-            os.replace(tmp, path)
+            fd, tmp_str = tempfile.mkstemp(prefix=name + ".", suffix=".tmp", dir=str(base))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+                try:
+                    os.chmod(tmp_str, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_str, path)
+            except Exception:
+                try:
+                    os.remove(tmp_str)
+                except OSError:
+                    pass
+                raise
         self.path = str(path)
         return self.path
 
@@ -2540,7 +2609,7 @@ class Account(object):
             os.remove(self.path)
 
     # -- 健康与冷却 --------------------------------------------------------
-    def ready(self, model=None):
+    def ready(self, model=None, allow_refresh=True):
         if not self.enabled or not self.access_token or self.proxy_error:
             return False
         if self.cooldown_until > time.time():
@@ -2567,10 +2636,15 @@ class Account(object):
         remaining = exp - time.time()
         if remaining > 240:          # 剩余 >4 分钟直接用（jt- 24h / dt- 30d）
             return True
+        if not allow_refresh:
+            return remaining > 0
         if remaining > 0:
-            self.refresh()
-            return True
-        return self.refresh()
+            if self.refresh(min_valid_secs=240):
+                return True
+            if not self.enabled:
+                return False
+            return (self.expires_at or 0) > time.time()
+        return bool(self.refresh(min_valid_secs=240))
 
     # -- 账号级预算护栏（task-61，全部纯内存读）------------------------------
     def reserve_blocked(self):
@@ -2901,9 +2975,9 @@ class Account(object):
             self.cooldown_until = 0.0
 
     # -- 出站头 ------------------------------------------------------------
-    def headers(self, purpose="openapi"):
+    def headers(self, purpose="openapi", url=None):
         cfg = self.realm_config()
-        return {
+        h = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
             # UA 必须与所属区域的官方客户端一致。此前这里用全局 CLIENT_UA
@@ -2919,6 +2993,12 @@ class Account(object):
             "Origin": cfg["website"],
             "Referer": cfg["website"] + "/",
         }
+        # 对齐 qodercli 1.1.106：面向国际版 *.qoder.sh 的 OpenAPI 调用附带 X-Qoder-Region
+        # （CN 及企业 VPC 域名不会生成该头）。
+        region = resolve_qoder_region(url or cfg.get("openapi") or "")
+        if region:
+            h["X-Qoder-Region"] = region
+        return h
 
     def desktop_headers(self, minimal=False):
         """桌面端同款出站头（活动平台 /sash/... 必需）。
@@ -3005,29 +3085,42 @@ class Account(object):
         return ""
 
     # -- 刷新（按 token 前缀路由） ----------------------------------------
-    def refresh(self):
+    def refresh(self, *, min_valid_secs=0):
         """刷新 access token。drt- 走 deviceToken，jrt-/PAT 走 jobToken。
 
         PAT 永不覆盖活跃的 OAuth 会话，只做 jrt- 过期后的最终兜底。
+        账号级互斥锁 + 双重检查：并发临期请求合并为单次刷新，避免轮换 refresh_token
+        被并发消耗触发误杀 401/TOKEN_EXPIRE。
         """
-        cfg = self.realm_config()
-        base = cfg["openapi"]
-        # 1) OAuth 设备族
-        if self.refresh_token.startswith("drt-"):
-            return self._post_token(base + PATH_DEVICE_REFRESH,
-                                    {"refresh_token": self.refresh_token}, kind="device")
-        # 2) jobToken 族：jrt- 优先，失败回落 PAT 重新交换
-        if self.refresh_token:
-            if self._post_token(base + PATH_JOB_REFRESH,
-                                {"refresh_token": self.refresh_token}, kind="job"):
-                return True
-        if self.personal_token:
-            if self._post_token(base + PATH_JOB_EXCHANGE,
-                                {"personal_token": self.personal_token}, kind="job"):
-                return True
-        if not self.refresh_token and not self.personal_token:
-            self.last_error = "no refresh token; sign in again"
-        return False
+        rlock = getattr(self, "_refresh_lock", None)
+        if rlock is None:
+            rlock = threading.Lock()
+            self._refresh_lock = rlock
+        with rlock:
+            if min_valid_secs and min_valid_secs > 0:
+                if not self.enabled:
+                    return False
+                exp = self.expires_at
+                if exp and (exp - time.time()) > float(min_valid_secs):
+                    return True
+            cfg = self.realm_config()
+            base = cfg["openapi"]
+            # 1) OAuth 设备族
+            if self.refresh_token.startswith("drt-"):
+                return self._post_token(base + PATH_DEVICE_REFRESH,
+                                        {"refresh_token": self.refresh_token}, kind="device")
+            # 2) jobToken 族：jrt- 优先，失败回落 PAT 重新交换
+            if self.refresh_token:
+                if self._post_token(base + PATH_JOB_REFRESH,
+                                    {"refresh_token": self.refresh_token}, kind="job"):
+                    return True
+            if self.personal_token:
+                if self._post_token(base + PATH_JOB_EXCHANGE,
+                                    {"personal_token": self.personal_token}, kind="job"):
+                    return True
+            if not self.refresh_token and not self.personal_token:
+                self.last_error = "no refresh token; sign in again"
+            return False
 
     def _post_token(self, url, payload, kind):
         headers = {
@@ -3853,8 +3946,9 @@ class Account(object):
         other = "cn" if self.realm != "cn" else "intl"
         try:
             url = get_realm_config(other)["openapi"] + PATH_QUOTA
-            q = http_json(url, method="GET", headers=self.headers(),
-                          timeout=20, retries=1)
+            with account_proxy_scope(self):
+                q = http_json(url, method="GET", headers=self.headers(),
+                              timeout=20, retries=1)
         except Exception:
             return ""
         if not isinstance(q, dict):
@@ -3875,7 +3969,11 @@ class Account(object):
         """
         cfg = self.realm_config()
         hosts = []
-        for h in (cfg.get("openapi"), cfg.get("website")):
+        _cand_hosts = [cfg.get("openapi")]
+        if not cfg.get("vpc_instance"):
+            _cand_hosts.extend(cfg.get("openapi_fallbacks") or ())
+        _cand_hosts.append(cfg.get("website"))
+        for h in _cand_hosts:
             h = str(h or "").rstrip("/")
             if h and h not in hosts:
                 hosts.append(h)
@@ -3903,9 +4001,10 @@ class Account(object):
                 row = {"url": url, "host": host, "path": path,
                        "status": None, "ok": False, "fields": []}
                 try:
-                    body = http_json(url, method="GET",
-                                      headers=self.headers(),
-                                      timeout=8, retries=0)
+                    with account_proxy_scope(self):
+                        body = http_json(url, method="GET",
+                                         headers=self.headers(url=url),
+                                         timeout=8, retries=0)
                 except urllib.error.HTTPError as exc:
                     row["status"] = exc.code
                     rows.append(row)
@@ -4406,6 +4505,16 @@ def add_to_pool(account):
     return _ACTIVE_POOL.add(account)
 
 
+def _pool_accounts_snapshot(pool):
+    if pool is None:
+        return []
+    lock = getattr(pool, "_lock", None)
+    if lock is not None:
+        with lock:
+            return list(getattr(pool, "accounts", None) or ())
+    return list(getattr(pool, "accounts", None) or ())
+
+
 class CreditsRefresher(object):
     """后台余额刷新 + 当日用量折叠（task-61 / §2.5，G1 的自动恢复路径）。
 
@@ -4460,7 +4569,7 @@ class CreditsRefresher(object):
         """最陈旧且已过 TTL 的可用账号；都没过期 -> None（不产生上游调用）。"""
         now = now if now is not None else time.time()
         best, best_age = None, None
-        for a in (self.pool.accounts if self.pool else []):
+        for a in _pool_accounts_snapshot(self.pool):
             if not a.enabled or not a.access_token:
                 continue
             if self._parked.get(a.uid, 0.0) > now:
@@ -4588,7 +4697,7 @@ class CreditsUsageRefresher(object):
 
     # -- 打标 / 选择 -------------------------------------------------------
     def _find(self, uid):
-        for a in (self.pool.accounts if self.pool else []):
+        for a in _pool_accounts_snapshot(self.pool):
             if a.uid == uid:
                 return a
         return None
@@ -4623,7 +4732,7 @@ class CreditsUsageRefresher(object):
         """本 tick 该刷新的账号（到期 + 启用 + 有凭证）。"""
         now = time.time() if now is None else now
         out = []
-        for a in (self.pool.accounts if self.pool else []):
+        for a in _pool_accounts_snapshot(self.pool):
             if not getattr(a, "credits_pending", False):
                 continue
             if not a.enabled or not a.access_token:
@@ -4929,13 +5038,22 @@ class AccountPool(object):
                     if (not realm or realm == "all" or a.realm == realm)
                     and (a.uid in ids or a.group in groups)}
 
-    def count_ready(self, realm=None, model=None, allowed_uids=None):
+    def count_ready(self, realm=None, model=None, allowed_uids=None, allow_refresh=False):
         with self._lock:
             snapshot = [a for a in self.accounts
                         if (not realm or a.realm == realm)
                         and (allowed_uids is None or a.uid in allowed_uids)]
-        return sum(1 for a in snapshot if a.enabled and a.access_token and
-                   a.ready(model=model))
+        ready_count = 0
+        for a in snapshot:
+            if not (a.enabled and a.access_token):
+                continue
+            try:
+                ok = a.ready(model=model, allow_refresh=allow_refresh)
+            except TypeError:
+                ok = a.ready(model=model)
+            if ok:
+                ready_count += 1
+        return ready_count
 
     def pick_for_session(self, realm=None, session_key=None, exclude=None, model=None,
                          allowed_uids=None):

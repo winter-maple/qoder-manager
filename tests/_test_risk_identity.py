@@ -40,18 +40,37 @@ check("#64 活动链路与推理链路报的 cosy-machineos 一致",
       A.MACHINE_OS == S.COSY_MACHINE_OS and _h1.get("cosy-machineos") == A.MACHINE_OS,
       (A.MACHINE_OS, S.COSY_MACHINE_OS))
 _proxy_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-check("#64 CLI 1.1.75 推理头含 business-product/type/scene、clientip，UA 为 undici 默认值且 proxy 不覆盖",
+check("#64 CLI 1.1.106 默认 modern 档位：含 business 头、SSE 去静态 clientip 补 keep-alive，非 SSE clientip=machineId，proxy 不覆盖 UA",
       _h1.get("cosy-business-product") == "cli"
       and _h1.get("cosy-business-type") == "agent"
       and _h1.get("cosy-scene") == "assistant"
       and _h1.get("cosy-data-policy") == "agree"
-      and _h1.get("cosy-clientip") == "169.254.198.161"
-      and _h_nosse.get("cosy-clientip") == "169.254.198.161"
-      and _h1.get("user-agent") == "undici"
-      and _h_nosse.get("user-agent") == "undici"
+      and "cosy-clientip" not in _h1
+      and "accept-encoding" not in _h1
+      and _h1.get("connection") == "keep-alive"
+      and _h_nosse.get("cosy-clientip") == _h_nosse.get("cosy-machineid")
+      and _h_nosse.get("cosy-clientip") != "169.254.198.161"
+      and _h1.get("user-agent") == S.DEFAULT_MODERN_USER_AGENT
+      and _h_nosse.get("user-agent") == S.DEFAULT_MODERN_USER_AGENT
       and 'headers["User-Agent"] =' not in _proxy_src
       and 'headers["user-agent"] =' not in _proxy_src,
       _h1)
+_orig_prof = os.environ.get("QD_COSY_CLI_PROFILE")
+os.environ["QD_COSY_CLI_PROFILE"] = "legacy"
+try:
+    _h1_leg = _hdr("uid-a")
+    _h_nosse_leg = _hdr("uid-a", sse=False)
+finally:
+    if _orig_prof is None:
+        os.environ.pop("QD_COSY_CLI_PROFILE", None)
+    else:
+        os.environ["QD_COSY_CLI_PROFILE"] = _orig_prof
+check("#64 显式 QD_COSY_CLI_PROFILE=legacy 保持旧 1.1.75 兼容头（clientip=169.254.198.161, UA=undici）",
+      _h1_leg.get("cosy-clientip") == "169.254.198.161"
+      and _h_nosse_leg.get("cosy-clientip") == "169.254.198.161"
+      and _h1_leg.get("user-agent") == "undici"
+      and _h_nosse_leg.get("user-agent") == "undici",
+      _h1_leg)
 
 # ---- runtime-info 调用契约（对齐官方 CLI 1.1.75，打桩 subprocess 全程离线）
 import subprocess as _sp             # noqa: E402

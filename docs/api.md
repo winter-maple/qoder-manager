@@ -6,7 +6,9 @@
 |---|---|
 | 公开 | 不需要任何凭证 |
 | Key | 需要 API Key（`Authorization: Bearer` 或 `x-api-key`）。仅回环监听且未配置 Key 时可直接访问。已登录的面板会话同样可以访问 |
-| 面板 | 需要面板会话：先调用 `POST /panel/login` 拿到 token，之后在请求头 `X-Panel-Token` 中带上 |
+| 面板 | 需要面板会话：先调用 `POST /panel/login`（或 WebUI `/api/login`）拿到 token / `HttpOnly; SameSite=Lax` Cookie，之后在请求头 `X-Panel-Token` 或同源 Cookie 中携带；写接口启用同源 Origin / `Sec-Fetch-Site` CSRF 保护 |
+
+> **WebUI `/api/*` 兼容层**：新版 Next.js 控制台统一经 [qoder_wb_compat.py](../qoder_wb_compat.py) 调用 `/api/*` 路由（`/api/login`、`/api/me`、`/api/accounts`、`/api/upstream/status`、`/api/stats/*`、`/api/keys`、`/api/settings/*` 等）；浏览器直接访问 `/accounts`、`/tasks` 等页面路径时由 `Accept: text/html` 消歧返回静态 WebUI 页面。其中 `GET /api/accounts/<uid>/credits` 为严格只读快照，实时刷新须使用 `POST /api/accounts/<uid>/credits`。
 
 ## 推理
 

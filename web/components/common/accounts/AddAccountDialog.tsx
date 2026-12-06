@@ -7,6 +7,8 @@ import {
   CheckCircle2,
   AlertTriangle,
   ExternalLink,
+  Eye,
+  EyeOff,
   KeyRound,
   Laptop,
   QrCode,
@@ -69,6 +71,7 @@ export function AddAccountDialog({
 
   // PAT state
   const [pat, setPat] = useState('');
+  const [patVisible, setPatVisible] = useState(false);
   const [patBusy, setPatBusy] = useState(false);
 
   // Desktop scan state
@@ -98,6 +101,7 @@ export function AddAccountDialog({
       setUserCode('');
       setMessage('');
       setPat('');
+      setPatVisible(false);
     }
   }, [open, target, uiRealm, stopPoll]);
 
@@ -343,7 +347,7 @@ export function AddAccountDialog({
                       </Button>
                     )}
                     {authUrl && <CopyButton value={authUrl} label="复制链接" className="h-8 rounded-full px-3 text-xs" />}
-                    <Button variant="outline" size="sm" className="rounded-full" onClick={() => void startOAuth(realm)}>
+                    <Button variant="outline" size="sm" className="rounded-full" onClick={() => void startOAuth(realm, targetUid)}>
                       <RefreshCw className="h-3.5 w-3.5" />
                       重新获取
                     </Button>
@@ -362,7 +366,7 @@ export function AddAccountDialog({
                 <div className="flex flex-col items-center gap-3 py-6">
                   <AlertTriangle className="h-7 w-7 text-amber-500" />
                   <p className="text-xs text-muted-foreground">{message}</p>
-                  <Button variant="outline" size="sm" className="rounded-full" onClick={() => void startOAuth(realm)}>
+                  <Button variant="outline" size="sm" className="rounded-full" onClick={() => void startOAuth(realm, targetUid)}>
                     <RefreshCw className="h-3.5 w-3.5" />
                     重试
                   </Button>
@@ -377,14 +381,26 @@ export function AddAccountDialog({
                 <Label htmlFor="qoder-pat" className="text-xs text-muted-foreground">
                   Personal Access Token ({realm === 'global' ? '国际版 qoder.com' : '国内版 qoder.com.cn'})
                 </Label>
-                <Input
-                  id="qoder-pat"
-                  value={pat}
-                  onChange={(e) => setPat(e.target.value)}
-                  placeholder="粘贴你的 Qoder PAT 令牌"
-                  className="bg-background font-mono text-xs"
-                  autoComplete="off"
-                />
+                <div className="relative">
+                  <Input
+                    id="qoder-pat"
+                    type={patVisible ? 'text' : 'password'}
+                    value={pat}
+                    onChange={(e) => setPat(e.target.value)}
+                    placeholder="粘贴你的 Qoder PAT 令牌"
+                    className="bg-background pr-9 font-mono text-xs"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPatVisible((v) => !v)}
+                    aria-label={patVisible ? '隐藏令牌' : '显示令牌'}
+                    className="absolute inset-y-0 right-0 flex items-center px-2.5 text-muted-foreground hover:text-foreground"
+                  >
+                    {patVisible ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
               </div>
               <div className="flex justify-end">
                 <Button type="submit" size="sm" className="rounded-full" disabled={patBusy || !pat.trim()}>

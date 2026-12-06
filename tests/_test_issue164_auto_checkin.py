@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory(prefix="q164-") as tmp:
     pool=SimpleNamespace(dir=tmp,accounts=[acc])
     scheduler=S.Scheduler(pool)
     check("auto checkin default enabled",scheduler.enabled)
-    check("default daily times",scheduler.status()["checkin_times"]=="09:00,21:00")
+    check("default daily times",scheduler.status()["checkin_times"]=="10:05,21:00")
     with mock.patch.object(S,"run_keepalive",return_value={"refreshed":0,"failed":0,"logs":[]}), \
          mock.patch.object(S,"run_batch_checkin",return_value={"accounts_count":1,"credit_added":0,"logs":[]}) as batch, \
          mock.patch.object(acc,"fetch_credits"),mock.patch.object(S.time,"sleep"),mock.patch.object(acc,"can_checkin",return_value=True), \

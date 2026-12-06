@@ -15,7 +15,8 @@ if not exist "%PIDFILE%" goto no_pid
 set /p PID=<"%PIDFILE%"
 if "%PID%"=="" goto no_pid
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$id=%PID%; $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id) -ErrorAction SilentlyContinue; if (-not $p) { Write-Host '[INFO] not running (stale pid file)'; exit 2 }; if ($p.CommandLine -notmatch 'qoder_proxy\.py') { Write-Host ('[WARN] PID ' + $id + ' is not qoder-proxy, refusing to stop: ' + $p.CommandLine); exit 3 }; Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; if (Get-Process -Id $id -ErrorAction SilentlyContinue) { Write-Host '[ERROR] still running'; exit 4 }; Write-Host ('[OK] stopped PID ' + $id)"
+set "QD_STOP_PID=%PID%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$id = 0; $raw = [string]$env:QD_STOP_PID; if (-not [int]::TryParse($raw.Trim(), [ref]$id) -or $id -le 0) { Write-Host '[WARN] invalid pid file content, cleaning up'; exit 2 }; $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id) -ErrorAction SilentlyContinue; if (-not $p) { Write-Host '[INFO] not running (stale pid file)'; exit 2 }; if ($p.CommandLine -notmatch 'qoder_proxy\.py') { Write-Host ('[WARN] PID ' + $id + ' is not qoder-proxy, refusing to stop: ' + $p.CommandLine); exit 3 }; Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; if (Get-Process -Id $id -ErrorAction SilentlyContinue) { Write-Host '[ERROR] still running'; exit 4 }; Write-Host ('[OK] stopped PID ' + $id)"
 set "RC=%ERRORLEVEL%"
 if exist "%PIDFILE%" del "%PIDFILE%" >nul 2>nul
 if "%RC%"=="3" goto end

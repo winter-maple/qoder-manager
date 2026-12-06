@@ -70,21 +70,23 @@ try:
     os.makedirs(_cli_a)
     os.makedirs(_cli_b)
     os.makedirs(_cli_old)
-    io.open(os.path.join(_cli_a, "version.txt"), "w", encoding="utf-8").write("1.1.104\n")
+    io.open(os.path.join(_cli_a, "version.txt"), "w", encoding="utf-8").write("1.1.108\n")
     io.open(os.path.join(_cli_b, "package.json"), "w", encoding="utf-8").write(
-        json.dumps({"name": "@qoder-ai/qodercli", "version": "1.1.90"}))
+        json.dumps({"name": "@qoder-ai/qodercli", "version": "1.1.106"}))
     io.open(os.path.join(_cli_old, "version.txt"), "w", encoding="utf-8").write("1.0.10\n")
 
     check("取多个本地安装中的最高合法版本",
-          S.detect_local_cli_version([_cli_old, _cli_b, _cli_a]) == "1.1.104")
+          S.detect_local_cli_version([_cli_old, _cli_b, _cli_a]) == "1.1.108")
     check("低于内置默认版本被忽略",
           S.detect_local_cli_version([_cli_old]) is None)
     check("QD_COSY_VERSION 显式值优先于 auto",
           S.resolve_cosy_version("1.2.3", auto_env="1", search_roots=[_cli_a]) == ("1.2.3", "env"))
     check("QD_COSY_VERSION=auto 对齐本机 CLI",
-          S.resolve_cosy_version("auto", search_roots=[_cli_a]) == ("1.1.104", "local_cli"))
-    check("未设置环境变量时保持默认基线",
-          S.resolve_cosy_version("", auto_env="", search_roots=[_cli_a]) == (S.DEFAULT_COSY_VERSION, "default"))
+          S.resolve_cosy_version("auto", search_roots=[_cli_a]) == ("1.1.108", "local_cli"))
+    check("默认自动对齐本机 CLI（未设置环境变量）",
+          S.resolve_cosy_version("", auto_env="", search_roots=[_cli_a]) == ("1.1.108", "local_cli"))
+    check("显式 QD_COSY_VERSION_AUTO=0 回退内置默认基线",
+          S.resolve_cosy_version("", auto_env="0", search_roots=[_cli_a]) == (S.DEFAULT_COSY_VERSION, "default"))
 
     # ------------------------------------------------------------------
     # 3. 本机指纹安装盐 machine_salt

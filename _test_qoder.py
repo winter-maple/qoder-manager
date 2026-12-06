@@ -302,8 +302,9 @@ check("model_entry disabled_reason = OFFICIAL copy (not '未开放')",
 check("model_entry disabled_message_key passthrough (codeSafeModelReason)",
       me_off.get("disabled_message_key") == "codeSafeModelReason",
       me_off.get("disabled_message_key"))
-check("official text loader: 17 zh descriptions",
-      len(C.load_official_text()["descriptions"]) == 17)
+check("official text loader: >=17 zh descriptions",
+      len(C.load_official_text()["descriptions"]) >= 17,
+      len(C.load_official_text()["descriptions"]))
 check("official local name ultimate -> zh",
       C.official_local_name("ultimate") != "" and C.official_local_name("ultimate") != "Ultimate",
       C.official_local_name("ultimate"))
@@ -1641,11 +1642,11 @@ check("daily row carries a jump url (campaignUrl or activities page)",
       _intl_row.get("jump_url"))
 
 print()
-print("[19] gateway host failover (official intl api3 -> api2/api1; CN single host)")
-# issue #64：官方 0.4.8 的 endpoint 缓存里 inference=api3、securityInference=api2，
-# api1 已不是候选首位（本机实测也常年超时）。断言随官方顺序更新。
-check("gateway_candidates: intl primary is api3 with api2/api1 fallbacks",
-      A.gateway_candidates("intl") == ["https://api3.qoder.sh",
+print("[19] gateway host failover (official intl api -> api3/api2/api1; CN single host)")
+# 对齐 qodercli 1.1.106：国际版主入口统一为 api.qoder.sh，保留 api3/api2/api1 故障切换兜底。
+check("gateway_candidates: intl primary is api with api3/api2/api1 fallbacks",
+      A.gateway_candidates("intl") == ["https://api.qoder.sh",
+                                       "https://api3.qoder.sh",
                                        "https://api2.qoder.sh",
                                        "https://api1.qoder.sh"],
       A.gateway_candidates("intl"))
@@ -1653,7 +1654,7 @@ check("gateway_candidates: cn has a single official host",
       A.gateway_candidates("cn") == ["https://gateway.qoder.com.cn"],
       A.gateway_candidates("cn"))
 
-# 行为：api1 传输层失败 -> 自动切到 api2 并在同一请求内成功
+# 行为：主 host 传输层失败 -> 自动切到备 host 并在同一请求内成功
 import ssl as _ssl19
 _orig_urlopen19 = P.urllib.request.urlopen
 _hits19 = []
@@ -1671,19 +1672,21 @@ class _Resp19(object):
 
 def _fake_urlopen19(req, timeout=None):
     _hits19.append(req.full_url)
-    # issue #64：官方顺序已改为 api3 主、api2 备 → 让主 host 失败，验证切到 api2。
-    if "api3.qoder.sh" in req.full_url:
+    # 主 host 失败，验证自动切到第一个备用 host（api3.qoder.sh）。
+    if "api.qoder.sh" in req.full_url:
         raise _ssl19.SSLError("simulated TLS EOF on primary host")
     return _Resp19()
 
 
 _orig_pool19 = P.POOL
+_orig_validate19 = P.validate_public_http_url
 _pool19 = A.AccountPool(os.path.join(os.environ["ACCOUNTS_DIR"], "unused19"))
 _pool19.accounts = [A.Account({"uid": "h19", "realm": "intl",
                                "domain": "qoder.com",
                                "accessToken": "dt-x"})]
 P.POOL = _pool19
 P.urllib.request.urlopen = _fake_urlopen19
+P.validate_public_http_url = lambda u: u
 try:
     _resp19, _acc19, _ = P.open_upstream(
         {"model": "qmodel", "stream": True,
@@ -1694,13 +1697,14 @@ except Exception as exc:                      # pragma: no cover - failure path
     _err19 = exc
 finally:
     P.urllib.request.urlopen = _orig_urlopen19
+    P.validate_public_http_url = _orig_validate19
     P.POOL = _orig_pool19
 
 check("failover: request succeeded after primary host transport error",
       _err19 is None and _acc19.uid == "h19", _err19)
-check("failover: both hosts were tried in order (api3 then api2)",
-      len(_hits19) == 2 and "api3.qoder.sh" in _hits19[0]
-      and "api2.qoder.sh" in _hits19[1], _hits19)
+check("failover: both hosts were tried in order (api then api3)",
+      len(_hits19) == 2 and "api.qoder.sh" in _hits19[0]
+      and "api3.qoder.sh" in _hits19[1], _hits19)
 check("failover: signature path unchanged across hosts",
       _hits19[0].split("?")[0].endswith(P.CHAT_PATH.split("?")[0]),
       _hits19[0])

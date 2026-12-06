@@ -335,8 +335,8 @@ def extract_runtime_bundle(tgz_bytes):
     raise RuntimeError("tarball 里找不到 %s（上游包结构可能已变化）" % BUNDLE_MEMBER)
 
 
-def fetch_candidates():
-    """下载 npm 包并校验 sha512，返回 bundle 里的候选组件；校验失败返回 None。"""
+def fetch_candidates(allow_unverified=False):
+    """下载 npm 包并校验 sha512，返回 bundle 里的候选组件；校验失败或缺失默认 fail-closed。"""
     version, url, integrity = resolve_tarball()
     print("npm 包  ：@qoder-ai/qodercli@%s" % version)
     print("下载源  ：%s" % url)
@@ -348,7 +348,11 @@ def fetch_candidates():
         print("错误：tarball 的 sha512 校验失败，中止（可能下载损坏或被篡改）")
         return None
     if integrity_ok is None:
-        print("提示：npm 元数据缺少可用的 integrity，跳过包校验。")
+        if not allow_unverified:
+            print("错误：npm 元数据缺少可用的 sha512 integrity，安全策略默认中止"
+                  "（若确认信任来源，可显式传入 --allow-unverified 或设 QD_UMID_ALLOW_UNVERIFIED=1）。")
+            return None
+        print("警告：已显式允许跳过缺失的 integrity 校验，继续解包。")
 
     text = extract_runtime_bundle(tgz)
     print("bundle  ：%s（%.1f MB），扫描 >= %d 字符的 base64 字面量…"
@@ -392,8 +396,12 @@ def main(argv=None):
                         help="覆盖已存在且校验通过的目标文件")
     parser.add_argument("--pick", type=int, default=None,
                         help="多候选时手动指定（候选列表下标，见输出清单）")
+    parser.add_argument("--allow-unverified", action="store_true",
+                        help="当 npm 元数据缺少 sha512 integrity 时允许继续解包（默认拒绝）")
     args = parser.parse_args(argv)
 
+    allow_unverified = bool(args.allow_unverified) or str(
+        os.environ.get("QD_UMID_ALLOW_UNVERIFIED") or "").strip().lower() in ("1", "on", "true", "yes")
     plat = (args.platform or "").strip().lower()
     machine = args.arch or _platform.machine()
     dest_dir = args.dest or default_dest_dir()
@@ -406,7 +414,7 @@ def main(argv=None):
                 and win32_pair_installed(exe_target, dll_target)):
             print("已就绪：现有文件校验通过，跳过下载（--force 可强制重装）。")
             return 0
-        candidates = fetch_candidates()
+        candidates = fetch_candidates(allow_unverified=allow_unverified)
         if candidates is None:
             return 1
         pair = select_win32_pair(candidates)
@@ -436,7 +444,7 @@ def main(argv=None):
         print("已就绪：现有文件校验通过，跳过下载（--force 可强制重装）。")
         return 0
 
-    candidates = fetch_candidates()
+    candidates = fetch_candidates(allow_unverified=allow_unverified)
     if candidates is None:
         return 1
 

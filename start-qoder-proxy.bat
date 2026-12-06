@@ -157,7 +157,7 @@ rem     On this machine that filter silently misses real listeners (it
 rem     reported 0 rows for a port that was serving HTTP 200), so it would
 rem     reproduce the very false-negative this check exists to prevent.
 rem     A real connect() tests exactly what the user cares about.
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$q = [char]34; $saved = @{}; foreach ($k in @('HTTP_PROXY','HTTPS_PROXY','NO_PROXY','ALL_PROXY')) { $v = [Environment]::GetEnvironmentVariable($k, 'Process'); if (-not $v) { $v = [Environment]::GetEnvironmentVariable($k.ToLower(), 'Process') }; if ($v) { $saved[$k] = $v }; [Environment]::SetEnvironmentVariable($k, $null, 'Process'); [Environment]::SetEnvironmentVariable($k.ToLower(), $null, 'Process') }; foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }; $argList = @(($q + $env:QD_SCRIPT + $q), '--port', $env:QD_PORT, '--pid-file', ($q + $env:QD_PIDFILE + $q)); $p = $null; try { $p = Start-Process -FilePath $env:QD_EXE -ArgumentList $argList -WindowStyle Hidden -RedirectStandardOutput $env:QD_LOGFILE -RedirectStandardError $env:QD_ERRFILE -PassThru } catch { Write-Host ('[ERROR] could not start: ' + $_.Exception.Message); exit 1 }; Start-Sleep -Milliseconds 1200; if (-not $p) { Write-Host '[ERROR] Start-Process returned no process object'; exit 1 }; if ($p.HasExited) { Write-Host '[ERROR] exited immediately after spawn - see qoder-proxy.err.log'; exit 1 }; $portNum = [int]$env:QD_PORT; $listening = $false; for ($i = 0; $i -lt 30; $i++) { $tc = New-Object System.Net.Sockets.TcpClient; try { $tc.Connect('127.0.0.1', $portNum); $listening = $true } catch { } finally { $tc.Close() }; if ($listening) { break }; if ($p.HasExited) { Write-Host '[ERROR] process died while waiting for the port - see qoder-proxy.err.log'; exit 1 }; Start-Sleep -Milliseconds 500 }; if (-not $listening) { Write-Host ('[ERROR] PID ' + $p.Id + ' is alive but port ' + $env:QD_PORT + ' never accepted a connection - see qoder-proxy.err.log'); exit 2 }; Write-Host ('[OK] started, PID ' + $p.Id)"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$q = [char]34; $saved = @{}; foreach ($k in @('HTTP_PROXY','HTTPS_PROXY','NO_PROXY','ALL_PROXY')) { $v = [Environment]::GetEnvironmentVariable($k, 'Process'); if (-not $v) { $v = [Environment]::GetEnvironmentVariable($k.ToLower(), 'Process') }; if ($v) { $saved[$k] = $v }; [Environment]::SetEnvironmentVariable($k, $null, 'Process'); [Environment]::SetEnvironmentVariable($k.ToLower(), $null, 'Process') }; foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }; $argList = @(($q + $env:QD_SCRIPT + $q), '--port', $env:QD_PORT, '--pid-file', ($q + $env:QD_PIDFILE + $q)); $p = $null; try { $p = Start-Process -FilePath $env:QD_EXE -ArgumentList $argList -WindowStyle Hidden -RedirectStandardOutput $env:QD_LOGFILE -RedirectStandardError $env:QD_ERRFILE -PassThru } catch { Write-Host ('[ERROR] could not start: ' + $_.Exception.Message); exit 1 }; Start-Sleep -Milliseconds 1200; if (-not $p) { Write-Host '[ERROR] Start-Process returned no process object'; exit 1 }; if ($p.HasExited) { Write-Host ('[ERROR] exited immediately after spawn - see ' + $env:QD_ERRFILE); exit 1 }; $portNum = [int]$env:QD_PORT; $listening = $false; for ($i = 0; $i -lt 30; $i++) { $tc = New-Object System.Net.Sockets.TcpClient; try { $tc.Connect('127.0.0.1', $portNum); $listening = $true } catch { } finally { $tc.Close() }; if ($listening) { break }; if ($p.HasExited) { Write-Host ('[ERROR] process died while waiting for the port - see ' + $env:QD_ERRFILE); exit 1 }; Start-Sleep -Milliseconds 500 }; if (-not $listening) { Write-Host ('[ERROR] PID ' + $p.Id + ' is alive but port ' + $env:QD_PORT + ' never accepted a connection - see ' + $env:QD_ERRFILE); exit 2 }; Write-Host ('[OK] started, PID ' + $p.Id)"
 if errorlevel 2 goto launch_no_port
 if errorlevel 1 goto launch_failed
 echo.
@@ -171,7 +171,7 @@ goto :end
 
 :launch_failed
 echo.
-echo [ERROR] qoder-proxy did NOT start - see qoder-proxy.err.log above.
+echo [ERROR] qoder-proxy did NOT start - see %ERRFILE% above.
 echo.
 if not "%QD_NO_PAUSE%"=="1" pause
 exit /b 1
@@ -179,7 +179,7 @@ exit /b 1
 :launch_no_port
 echo.
 echo [ERROR] qoder-proxy process is alive but the port never opened.
-echo         Check qoder-proxy.err.log - the port may already be taken
+echo         Check %ERRFILE% - the port may already be taken
 echo         by another program, or startup crashed after spawning.
 echo.
 if not "%QD_NO_PAUSE%"=="1" pause

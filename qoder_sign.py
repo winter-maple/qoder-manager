@@ -573,7 +573,7 @@ def rsa_pkcs1v15_encrypt(plain: bytes, n: int = None, e: int = None) -> bytes:
 # ---------------------------------------------------------------------------
 # COSY 会话与签名
 # ---------------------------------------------------------------------------
-DEFAULT_COSY_VERSION = "1.1.75"
+DEFAULT_COSY_VERSION = "1.1.106"
 _SEMVER_RE = None
 
 
@@ -696,17 +696,20 @@ def resolve_cosy_version(env_val=None, auto_env=None, search_roots=None):
     """解析生效的 COSY_VERSION 与来源：('x.y.z', 'env'|'local_cli'|'default')。
 
     - QD_COSY_VERSION=<semver>：显式指定，最高优先级；
-    - QD_COSY_VERSION=auto 或 QD_COSY_VERSION_AUTO=1：自动对齐本机已安装的 Qoder CLI；
-    - 未设置：保持默认 DEFAULT_COSY_VERSION（测试/容器基线稳定）。
+    - QD_COSY_VERSION_AUTO=0/off/false：关闭自动探测，固定使用 DEFAULT_COSY_VERSION；
+    - 默认（或 QD_COSY_VERSION=auto / QD_COSY_VERSION_AUTO=1）：自动对齐本机已安装的
+      Qoder CLI（>= DEFAULT_COSY_VERSION），未检测到时回退 DEFAULT_COSY_VERSION。
     """
     raw = (os.environ.get("QD_COSY_VERSION") if env_val is None else env_val) or ""
     raw = str(raw).strip()
     if raw and raw.lower() != "auto":
         return raw, "env"
-    auto_flag = raw.lower() == "auto"
-    if not auto_flag:
-        a = (os.environ.get("QD_COSY_VERSION_AUTO") if auto_env is None else auto_env) or ""
-        auto_flag = str(a).strip().lower() in ("1", "on", "true", "yes", "enable", "enabled")
+    if raw.lower() == "auto":
+        auto_flag = True
+    else:
+        a = (os.environ.get("QD_COSY_VERSION_AUTO") if auto_env is None else auto_env)
+        a_norm = str(a or "").strip().lower()
+        auto_flag = a_norm not in ("0", "off", "false", "no", "disable", "disabled")
     if auto_flag:
         detected = detect_local_cli_version(search_roots=search_roots)
         if detected:
@@ -722,13 +725,13 @@ def refresh_cosy_version(env_val=None, auto_env=None, search_roots=None):
     return COSY_VERSION, COSY_VERSION_SOURCE
 
 
-# COSY 协议版本：默认对齐官方 qodercli 1.1.75（cosy-version 头与 payload 共用）；
-# 支持 QD_COSY_VERSION 显式覆盖，或设 QD_COSY_VERSION=auto 自动对齐本机已装 CLI。
+# COSY 协议版本：默认自动对齐本机已装 CLI（兜底官方 qodercli 1.1.106，cosy-version 头与 payload 共用）；
+# 支持 QD_COSY_VERSION 显式覆盖，或设 QD_COSY_VERSION_AUTO=0 固定使用默认版本。
 COSY_VERSION, COSY_VERSION_SOURCE = resolve_cosy_version()
 # 官方 CLI 的推理/模型请求不设 User-Agent：签名 WASM 的头表里没有它，npm Node 版经
-# undici fetch 补 "undici"，独立打包版（qodercli 1.1.104，Bun 1.3.9）由 Bun fetch
-# 补 "Bun/1.3.9"。默认保持 "undici" 兼容基线；设 QD_COSY_CLI_PROFILE=modern 或
-# QD_COSY_UA=auto 时自动对齐 "Bun/1.3.9"，显式 QD_COSY_UA 始终最高优先。
+# undici fetch 补 "undici"，独立打包版（qodercli 1.1.104+/1.1.106，Bun 1.3.9）由 Bun
+# fetch 补 "Bun/1.3.9"。默认 modern 档位对齐 "Bun/1.3.9"，QD_COSY_CLI_PROFILE=legacy
+# 退回 "undici"，显式 QD_COSY_UA 始终最高优先。
 DEFAULT_MODERN_USER_AGENT = "Bun/1.3.9"
 COSY_USER_AGENT = (os.environ.get("QD_COSY_UA") or "undici").strip() or "undici"
 # issue #113：上游按「客户端身份」决定模型授权（kmodel_latest 对桌面端是 vsc:
@@ -737,7 +740,8 @@ COSY_USER_AGENT = (os.environ.get("QD_COSY_UA") or "undici").strip() or "undici"
 COSY_CLIENT_TYPE = (os.environ.get("QD_COSY_CLIENTTYPE") or "5").strip() or "5"
 _ENV_ON = frozenset(("1", "on", "true", "yes", "enable", "enabled"))
 _ENV_OFF = frozenset(("0", "off", "false", "no", "disable", "disabled"))
-_MODERN_PROFILE_VALS = frozenset(("modern", "1.1.104", "cli1104", "bun", "v2", "1", "on", "true"))
+_MODERN_PROFILE_VALS = frozenset(("modern", "1.1.104", "1.1.106", "cli1104", "cli1106", "bun", "v2", "1", "on", "true"))
+_LEGACY_PROFILE_VALS = frozenset(("legacy", "1.1.75", "v1", "0", "off", "false", "no", "disable", "disabled"))
 _INTL_REGION_HOSTS = {
     "api1.qoder.sh": "1",
     "api2.qoder.sh": "2",
@@ -753,11 +757,13 @@ _NATIVE_UMID_MULTI_WARNED = set()
 
 
 def cosy_cli_profile():
-    """解析 COSY 协议头档位：'modern'（对齐 qodercli 1.1.104）或 'legacy'（默认基线）。"""
+    """解析 COSY 协议头档位：默认 'modern'（对齐 qodercli 1.1.106），QD_COSY_CLI_PROFILE=legacy 回退旧基线。"""
     raw = str(os.environ.get("QD_COSY_CLI_PROFILE") or "").strip().lower()
-    if raw in _MODERN_PROFILE_VALS:
+    if raw in _LEGACY_PROFILE_VALS:
+        return "legacy"
+    if not raw or raw in _MODERN_PROFILE_VALS:
         return "modern"
-    return "legacy"
+    return "modern"
 
 
 def resolve_cosy_user_agent():
@@ -946,10 +952,15 @@ class CosySession(object):
 
     def __init__(self, uid, nickname="", access_token="", refresh_token="",
                  user_type=DEFAULT_USER_TYPE, org_id="", org_name="",
-                 realm="", pool_account_count=None):
+                 realm="", pool_account_count=None, org_tags=None):
         self.uid = uid or ""
         self.realm = realm or ""
         self.pool_account_count = pool_account_count
+        self.org_id = str(org_id or "").strip()
+        if isinstance(org_tags, (list, tuple)):
+            self.org_tags = ",".join(str(t).strip() for t in org_tags if str(t or "").strip())
+        else:
+            self.org_tags = str(org_tags or "").strip()
         # 稳定设备指纹（防多号关联 / 防机器码漂移）
         self.machine_id = derive_id(self.uid, "machine")
         self.machine_token = derive_machine_token(self.uid)
@@ -1048,6 +1059,10 @@ class CosySession(object):
         }
         if machine_code:
             h["cosy-machinecode"] = machine_code
+        if self.org_id:
+            h["cosy-organization-id"] = self.org_id
+        if self.org_tags:
+            h["cosy-organization-tags"] = self.org_tags
         if modern:
             if sse:
                 h["connection"] = "keep-alive"
@@ -1100,6 +1115,7 @@ class CosySessionCache(object):
             org_name=getattr(account, "organization_name", ""),
             realm=getattr(account, "realm", ""),
             pool_account_count=pool_account_count,
+            org_tags=getattr(account, "organization_tags", None),
         )
         with self._lock:
             self._entries[key] = (token, sess)

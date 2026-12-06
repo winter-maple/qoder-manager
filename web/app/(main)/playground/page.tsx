@@ -165,50 +165,78 @@ export default function PlaygroundPage() {
       let reasoning = '';
       let credit: number | null = null;
       let tokens = 0;
+      let rafId: number | null = null;
+      let dirty = false;
 
-      // 边读边解析 SSE，逐段追加到气泡上（真实流式体验）
-      for (;;) {
-        const {done, value} = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, {stream: true});
-        let idx: number;
-        while ((idx = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, idx).trim();
-          buf = buf.slice(idx + 1);
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
-          try {
-            const obj = JSON.parse(payload);
-            const choiceDelta = obj?.choices?.[0]?.delta;
-            const deltaReasoning = choiceDelta?.reasoning_content;
-            const delta = choiceDelta?.content;
-            if (typeof deltaReasoning === 'string' && deltaReasoning) {
-              reasoning += deltaReasoning;
+      const flushDraft = () => {
+        rafId = null;
+        if (!dirty) return;
+        dirty = false;
+        const snapAnswer = answer;
+        const snapReasoning = reasoning || undefined;
+        setMsgs((cur) => {
+          const copy = [...cur];
+          copy[copy.length - 1] = {
+            ...copy[copy.length - 1],
+            content: snapAnswer,
+            reasoning: snapReasoning,
+            done: false,
+          };
+          return copy;
+        });
+      };
+
+      const scheduleFlush = () => {
+        dirty = true;
+        if (rafId !== null) return;
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          rafId = window.requestAnimationFrame(flushDraft);
+        } else {
+          flushDraft();
+        }
+      };
+
+      // 边读边解析 SSE，按帧（rAF）合批刷新气泡，避免逐 token 触发重渲染与强制 reflow
+      try {
+        for (;;) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, {stream: true});
+          let idx: number;
+          while ((idx = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+            try {
+              const obj = JSON.parse(payload);
+              const choiceDelta = obj?.choices?.[0]?.delta;
+              const deltaReasoning = choiceDelta?.reasoning_content;
+              const delta = choiceDelta?.content;
+              if (typeof deltaReasoning === 'string' && deltaReasoning) {
+                reasoning += deltaReasoning;
+              }
+              if (typeof delta === 'string' && delta) {
+                answer += delta;
+              }
+              if ((typeof deltaReasoning === 'string' && deltaReasoning) || (typeof delta === 'string' && delta)) {
+                scheduleFlush();
+              }
+              if (obj?.usage) {
+                const rawCredit = obj.usage.credits ?? obj.usage.credit;
+                if (typeof rawCredit === 'number') credit = rawCredit;
+                tokens = (obj.usage.prompt_tokens || 0) + (obj.usage.completion_tokens || 0);
+              }
+            } catch {
+              /* 单个分片解析失败不影响后续 */
             }
-            if (typeof delta === 'string' && delta) {
-              answer += delta;
-            }
-            if ((typeof deltaReasoning === 'string' && deltaReasoning) || (typeof delta === 'string' && delta)) {
-              setMsgs((cur) => {
-                const copy = [...cur];
-                copy[copy.length - 1] = {
-                  ...copy[copy.length - 1],
-                  content: answer,
-                  reasoning: reasoning || undefined,
-                  done: false,
-                };
-                return copy;
-              });
-            }
-            if (obj?.usage) {
-              const rawCredit = obj.usage.credits ?? obj.usage.credit;
-              if (typeof rawCredit === 'number') credit = rawCredit;
-              tokens = (obj.usage.prompt_tokens || 0) + (obj.usage.completion_tokens || 0);
-            }
-          } catch {
-            /* 单个分片解析失败不影响后续 */
           }
+        }
+      } finally {
+        if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
         }
       }
 
@@ -249,7 +277,7 @@ export default function PlaygroundPage() {
       setStreaming(false);
       abortRef.current = null;
     }
-  }, [input, msgs, model, effort, realm, streaming]);
+  }, [input, msgs, model, effort, realm, streaming, t]);
 
   const stop = () => abortRef.current?.abort();
 

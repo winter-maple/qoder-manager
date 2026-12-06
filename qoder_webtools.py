@@ -62,12 +62,14 @@ def _log(msg, level="INFO"):
 
 
 def _throttle():
-    """引擎之间保持最小间隔，避免连续请求被同一家封。"""
+    """引擎之间保持最小间隔，避免连续请求被同一家封（锁外休眠，不阻塞缓存读写）。"""
     with _LOCK:
-        wait = MIN_INTERVAL - (time.time() - _LAST_AT[0])
-        if wait > 0:
-            time.sleep(min(wait, 3.0))
-        _LAST_AT[0] = time.time()
+        now = time.time()
+        target = max(now, _LAST_AT[0] + MIN_INTERVAL)
+        wait = min(target - now, 3.0)
+        _LAST_AT[0] = now + max(0.0, wait)
+    if wait > 0:
+        time.sleep(wait)
 
 
 def _cache_get(key):
@@ -88,17 +90,18 @@ def _cache_put(key, value):
 
 
 def _engine_ok(name):
-    st = _ENGINE_STATE.get(name) or {}
-    return time.time() >= (st.get("until") or 0)
+    with _LOCK:
+        st = _ENGINE_STATE.get(name) or {}
+        until = st.get("until") or 0
+    return time.time() >= until
 
 
 def _engine_penalise(name, blocked=False):
-    _ENGINE_STATE[name] = {"until": time.time() +
-                           (BLOCK_COOLDOWN if blocked else ERROR_COOLDOWN),
-                           "blocked": blocked}
-    _log("%s engine cooling down for %ss"
-         % (name, int(BLOCK_COOLDOWN if blocked else ERROR_COOLDOWN)),
-         level="WARN")
+    cd = BLOCK_COOLDOWN if blocked else ERROR_COOLDOWN
+    with _LOCK:
+        _ENGINE_STATE[name] = {"until": time.time() + cd,
+                               "blocked": blocked}
+    _log("%s engine cooling down for %ss" % (name, int(cd)), level="WARN")
 
 
 # ---------------------------------------------------------------- SSRF 守卫
@@ -144,41 +147,50 @@ def _resolve_public_ip(host):
     return ips[0], ""
 
 
-def check_url(url):
-    """返回 (ok, reason)。模型给的 URL 必须过这一关才会被请求。"""
+def _check_and_resolve_url(url):
+    """校验 URL 并一次解析出钉死的公网 IP，避免 check_url 与连接阶段重复 DNS 查询。"""
     if not isinstance(url, str) or "\\" in url or any(
             c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
-        return False, "invalid url"
+        return False, "invalid url", None, ""
     try:
         parsed = urllib.parse.urlsplit(url)
         port = parsed.port
     except ValueError:
-        return False, "invalid url"
+        return False, "invalid url", None, ""
     if parsed.scheme not in ("http", "https"):
-        return False, "only http/https allowed"
+        return False, "only http/https allowed", None, ""
     if parsed.username is not None or parsed.password is not None:
-        return False, "credentials in url are not allowed"
+        return False, "credentials in url are not allowed", None, ""
     host = parsed.hostname or ""
     if not host:
-        return False, "missing host"
+        return False, "missing host", None, ""
     if port == 0 or "%" in host:
-        return False, "invalid url"
+        return False, "invalid url", None, ""
     dns_host = host.rstrip(".")
     if dns_host in ("localhost", "localhost.localdomain") or dns_host.endswith((".local", ".localhost")):
-        return False, "local hostnames are not allowed"
+        return False, "local hostnames are not allowed", None, ""
     try:
         literal_ip = str(ipaddress.ip_address(host))
     except Exception:
         literal_ip = ""
     if literal_ip:
         if not _ip_is_public(literal_ip):
-            return False, "private/loopback address is not allowed"
-        return True, ""
+            return False, "private/loopback address is not allowed", None, ""
+        return True, "", parsed, literal_ip
     # 域名：**无论是否配置代理**都要解析并校验（代理不再豁免检查，issue #131-6）
-    _ip, reason = _resolve_public_ip(host)
-    if not _ip:
-        return False, reason
-    return True, ""
+    pinned, reason = _resolve_public_ip(host)
+    if not pinned:
+        return False, reason, None, ""
+    return True, "", parsed, pinned
+
+
+def check_url(url):
+    """返回 (ok, reason)。模型给的 URL 必须过这一关才会被请求。"""
+    ok, reason, _parsed, _pinned = _check_and_resolve_url(url)
+    return ok, reason
+
+
+_DEFAULT_CHECK_URL = check_url
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -240,19 +252,26 @@ def _pinned_open(url, data=None, headers=None, max_bytes=MAX_BODY_BYTES):
     """
     current = str(url or "").strip()
     for _hop in range(_MAX_REDIRECTS + 1):
-        ok, reason = check_url(current)
-        if not ok:
-            raise ValueError("blocked: %s" % reason)
-        parsed = urllib.parse.urlparse(current)
-        host = parsed.hostname or ""
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        try:
-            literal_ip = str(ipaddress.ip_address(host))
-        except Exception:
-            literal_ip = ""
-        pinned, why = (literal_ip, "") if literal_ip else _resolve_public_ip(host)
-        if not pinned:
-            raise ValueError("blocked: %s" % (why or "unresolved host"))
+        if check_url is _DEFAULT_CHECK_URL:
+            ok, reason, parsed, pinned = _check_and_resolve_url(current)
+            if not ok:
+                raise ValueError("blocked: %s" % reason)
+            host = parsed.hostname or ""
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        else:
+            ok, reason = check_url(current)
+            if not ok:
+                raise ValueError("blocked: %s" % reason)
+            parsed = urllib.parse.urlsplit(current)
+            host = parsed.hostname or ""
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            try:
+                literal_ip = str(ipaddress.ip_address(host))
+            except Exception:
+                literal_ip = ""
+            pinned, why = (literal_ip, "") if literal_ip else _resolve_public_ip(host)
+            if not pinned:
+                raise ValueError("blocked: %s" % (why or "unresolved host"))
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query

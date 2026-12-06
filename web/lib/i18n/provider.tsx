@@ -11,7 +11,14 @@
 import {createContext, useCallback, useContext, useEffect, useMemo, useState} from 'react';
 
 import {DEFAULT_LOCALE, LOCALES, STORAGE_KEY, detectLocale, type Locale} from './config';
-import {setActiveLocale, tp, translator, type TParams} from './index';
+import {
+  ensureLocaleLoaded,
+  isLocaleLoaded,
+  setActiveLocale,
+  translatePhrase,
+  translator,
+  type TParams,
+} from './index';
 
 export type TFn = (key: string, params?: TParams) => string;
 
@@ -28,10 +35,26 @@ const I18nContext = createContext<I18nContextValue | null>(null);
 
 export function I18nProvider({children}: {children: React.ReactNode}) {
   const [locale, setLocaleState] = useState<Locale>(DEFAULT_LOCALE);
+  const [dictVersion, setDictVersion] = useState(0);
 
   useEffect(() => {
     setLocaleState(detectLocale());
   }, []);
+
+  useEffect(() => {
+    if (isLocaleLoaded(locale)) return;
+    let cancelled = false;
+    ensureLocaleLoaded(locale)
+      .then(() => {
+        if (!cancelled) setDictVersion((v) => v + 1);
+      })
+      .catch(() => {
+        /* 加载失败时静默回退默认中文词典 */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [locale]);
 
   // 渲染期同步给模块级入口：lib/format.ts 这类纯函数在子组件渲染时被调用，
   // 放到 effect 里会晚一帧，出现“文案已换、日期格式还是旧语言”的错位。
@@ -50,11 +73,22 @@ export function I18nProvider({children}: {children: React.ReactNode}) {
     }
   }, []);
 
-  const t = useMemo(() => translator(locale), [locale]);
+  const t = useMemo(() => {
+    void dictVersion;
+    return translator(locale);
+  }, [locale, dictVersion]);
+
+  const tpFn = useCallback(
+    (source: string) => {
+      void dictVersion;
+      return translatePhrase(locale, source);
+    },
+    [locale, dictVersion],
+  );
 
   const value = useMemo<I18nContextValue>(
-    () => ({locale, setLocale, t, tp, locales: LOCALES}),
-    [locale, setLocale, t],
+    () => ({locale, setLocale, t, tp: tpFn, locales: LOCALES}),
+    [locale, setLocale, t, tpFn],
   );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;

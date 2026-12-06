@@ -277,9 +277,39 @@ def touch_lease(account, lease_id, now=None):
     return False
 
 
+def _get_team_cond(account):
+    """Return a Condition bound to account._team_lock (lazily created for stub accounts)."""
+    lock = getattr(account, "_team_lock", None)
+    if lock is None:
+        return None
+    cond = getattr(account, "_team_cond", None)
+    if cond is not None:
+        return cond
+    with lock:
+        cond = getattr(account, "_team_cond", None)
+        if cond is None:
+            cond = threading.Condition(lock)
+            try:
+                account._team_cond = cond
+            except Exception:
+                return None
+        return cond
+
+
 def release_lease(account, lease_id):
-    """释放主租约或软放行租约（幂等）。"""
+    """释放主租约或软放行租约（幂等），并立即唤醒等待队列。"""
     if not lease_id or account is None:
+        return
+    cond = _get_team_cond(account)
+    if cond is not None:
+        with cond:
+            leases = getattr(account, "team_leases", None)
+            if isinstance(leases, dict):
+                leases.pop(lease_id, None)
+            soft = getattr(account, "team_soft_leases", None)
+            if isinstance(soft, dict):
+                soft.pop(lease_id, None)
+            cond.notify_all()
         return
     lock = getattr(account, "_team_lock", None)
     if lock is None:
@@ -326,19 +356,36 @@ def acquire_lease(account, *, base_limit=1, base_gap=0.4, wait_secs=30.0,
         time.sleep(min(wait, 5.0) + true_random_uniform(0.0, 0.12))
 
     deadline = time.time() + max(0.0, float(wait_secs))
-    while True:
-        now = time.time()
-        with lock:
-            account.team_leases = {k: v for k, v in account.team_leases.items() if now - v < lease_ttl}
-            account.team_soft_leases = {k: v for k, v in account.team_soft_leases.items() if now - v < lease_ttl}
-            if len(account.team_leases) < eff_limit:
-                lid = uuid.uuid4().hex
-                account.team_leases[lid] = now
-                account.team_last_start = now
-                return lid, False
-        if time.time() >= deadline:
-            break
-        time.sleep(0.05)
+    cond = _get_team_cond(account)
+    if cond is not None:
+        with cond:
+            while True:
+                now = time.time()
+                account.team_leases = {k: v for k, v in account.team_leases.items() if now - v < lease_ttl}
+                account.team_soft_leases = {k: v for k, v in account.team_soft_leases.items() if now - v < lease_ttl}
+                if len(account.team_leases) < eff_limit:
+                    lid = uuid.uuid4().hex
+                    account.team_leases[lid] = now
+                    account.team_last_start = now
+                    return lid, False
+                remaining = deadline - now
+                if remaining <= 0:
+                    break
+                cond.wait(timeout=min(remaining, 0.5))
+    else:
+        while True:
+            now = time.time()
+            with lock:
+                account.team_leases = {k: v for k, v in account.team_leases.items() if now - v < lease_ttl}
+                account.team_soft_leases = {k: v for k, v in account.team_soft_leases.items() if now - v < lease_ttl}
+                if len(account.team_leases) < eff_limit:
+                    lid = uuid.uuid4().hex
+                    account.team_leases[lid] = now
+                    account.team_last_start = now
+                    return lid, False
+            if time.time() >= deadline:
+                break
+            time.sleep(0.05)
 
     # 等待超时：检查有上限的软放行配额（总并发上限 = eff_limit * soft_mult）
     mult = max(0, int(soft_mult))

@@ -6,10 +6,12 @@ usage/activity.jsonl，面板「积分获取历史」按时间倒序展示，只
 """
 import json
 import os
+import threading
 import time
 
 MAX_BYTES = 5 * 1024 * 1024
 KEEP_DAYS = 30
+_LOCK = threading.Lock()
 
 
 def _path(usage_dir):
@@ -17,16 +19,10 @@ def _path(usage_dir):
 
 
 def record(usage_dir, kind, ok, uid="", nickname="", realm="", detail="",
-           amount=0, outcome=None):
+           amount=0, outcome=None, source=None):
     """追加一条事件；任何异常都吞掉（流水不能影响主流程）。"""
     try:
         path = _path(usage_dir)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        try:
-            if os.path.getsize(path) > MAX_BYTES:
-                os.replace(path, path + ".1")
-        except Exception:
-            pass
         row = {"ts": time.time(), "kind": str(kind or ""),
                "ok": bool(ok), "uid": (uid or "")[:8],
                "nickname": nickname or "", "realm": realm or "",
@@ -34,8 +30,18 @@ def record(usage_dir, kind, ok, uid="", nickname="", realm="", detail="",
                "amount": amount or 0}
         if outcome:
             row["outcome"] = outcome
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if source:
+            row["source"] = str(source)
+        line = json.dumps(row, ensure_ascii=False) + "\n"
+        with _LOCK:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:
+                if os.path.getsize(path) > MAX_BYTES:
+                    os.replace(path, path + ".1")
+            except Exception:
+                pass
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line)
     except Exception:
         pass
 

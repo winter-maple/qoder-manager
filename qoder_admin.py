@@ -6,6 +6,15 @@ import uuid
 from collections import OrderedDict
 
 
+def _account_ready_readonly(account):
+    if not (account.enabled and account.access_token):
+        return False
+    try:
+        return bool(account.ready(allow_refresh=False))
+    except TypeError:
+        return bool(account.ready())
+
+
 def groups_view(accounts):
     groups = {}
     for account in accounts:
@@ -14,7 +23,7 @@ def groups_view(accounts):
                                        "ready": 0, "realms": set()})
         row["total"] += 1
         row["enabled"] += int(bool(account.enabled))
-        row["ready"] += int(bool(account.enabled and account.access_token and account.ready()))
+        row["ready"] += int(_account_ready_readonly(account))
         row["realms"].add(account.realm)
     return [dict(row, realms=sorted(row["realms"]))
             for name, row in sorted(groups.items())]
@@ -33,7 +42,7 @@ def build_overview(rows, accounts, now=None, bucket_count=36, bucket_seconds=600
         per_account[account.uid] = {"uid": account.uid, "nickname": account.nickname,
             "group": getattr(account, "group", ""), "realm": account.realm,
             "enabled": bool(account.enabled),
-            "ready": bool(account.enabled and account.access_token and account.ready()),
+            "ready": _account_ready_readonly(account),
             "success": 0, "failed": 0, "tokens": 0,
             "buckets": [0]*bucket_count}
     total_success = total_failure = tokens = unattributed = 0

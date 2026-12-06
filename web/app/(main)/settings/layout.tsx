@@ -377,11 +377,11 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
               <form onSubmit={handleChangePassword} className="grid max-w-md gap-3">
                 <div className="space-y-1">
                   <Label className="text-xs text-muted-foreground">当前密码</Label>
-                  <Input type="password" value={curPwd} onChange={(e) => setCurPwd(e.target.value)} className="bg-background" />
+                  <Input type="password" autoComplete="current-password" value={curPwd} onChange={(e) => setCurPwd(e.target.value)} className="bg-background" />
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs text-muted-foreground">新密码</Label>
-                  <Input type="password" value={newPwd} onChange={(e) => setNewPwd(e.target.value)} className="bg-background" />
+                  <Input type="password" autoComplete="new-password" value={newPwd} onChange={(e) => setNewPwd(e.target.value)} className="bg-background" />
                 </div>
                 <div>
                   <Button type="submit" size="sm" className="rounded-full" disabled={pwdBusy || !curPwd || !newPwd}>

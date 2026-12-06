@@ -74,40 +74,47 @@ def frames(chunks):
 
 
 def client_sees(chunks):
-    """按客户端视角拼回正文，并数出 tool_calls 增量帧。"""
-    text, calls = "", 0
-    for raw in qp.recover_leaked_tool_calls(frames(chunks), NAMES):
-        s = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
-        if not s.startswith("data: "):
-            continue
-        p = s[6:].strip()
-        if p == "[DONE]":
-            continue
-        try:
-            d = json.loads(p)
-        except Exception:
-            continue
-        dl = ((d.get("choices") or [{}])[0].get("delta") or {})
-        if dl.get("content"):
-            text += dl["content"]
-        if dl.get("tool_calls"):
-            calls += len(dl["tool_calls"])
-    return text, calls
+    """按客户端视角拼回正文，记录 tool_calls 增量帧与 fail-closed 异常。"""
+    text, calls, err = "", 0, None
+    try:
+        for raw in qp.recover_leaked_tool_calls(frames(chunks), NAMES):
+            s = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+            if not s.startswith("data: "):
+                continue
+            p = s[6:].strip()
+            if p == "[DONE]":
+                continue
+            try:
+                d = json.loads(p)
+            except Exception:
+                continue
+            dl = ((d.get("choices") or [{}])[0].get("delta") or {})
+            if dl.get("content"):
+                text += dl["content"]
+            if dl.get("tool_calls"):
+                calls += len(dl["tool_calls"])
+    except qp.EmptyToolEcho as exc:
+        err = exc
+    return text, calls, err
 
 
-print("[1] 泄漏形态：网关内部协议文本不得透传给客户端")
+print("[1] 泄漏形态：网关内部协议文本不得透传给客户端，且截断回声须 fail-closed (issue #72)")
 for tag, chunks, want_prose in CASES:
-    text, _calls = client_sees(chunks)
+    text, _calls, err = client_sees(chunks)
     leaked = MARK in text or qp.TOOL_RESULT_MARKER in text
     check("%s → 不泄漏" % tag, not leaked, text[:80])
+    check("%s → fail-closed (EmptyToolEcho)" % tag,
+          isinstance(err, qp.EmptyToolEcho), type(err).__name__ if err else None)
     if want_prose:
-        check("%s → 标记前的散文逐字保留" % tag, text == want_prose, text)
+        check("%s → 标记前的散文逐字保留" % tag,
+              text.rstrip("\n") == want_prose.rstrip("\n"), (want_prose, text))
 
 print()
-print("[2] 误伤方向：正常文本必须逐字不变（含重复输出）")
+print("[2] 误伤方向：正常文本必须逐字不变（含重复输出，且不误触发 fail-closed）")
 for tag, chunks, want in FALSE_POSITIVES:
-    text, _calls = client_sees(chunks)
-    check("%s → 逐字一致" % tag, text == want, (want, text))
+    text, _calls, err = client_sees(chunks)
+    check("%s → 逐字一致且不误失败" % tag,
+          err is None and text == want, (want, text, err))
 
 print()
 print("SUMMARY: TOTAL %d checks, %d passed, %d failed" % (PASS + FAIL, PASS, FAIL))

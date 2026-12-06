@@ -70,6 +70,20 @@ namespace QoderManagerDesktop
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr hObject);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool AttachConsole(uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool FreeConsole();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GenerateConsoleCtrlEvent(uint dwCtrlEvent, uint dwProcessGroupId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetConsoleCtrlHandler(IntPtr handlerRoutine, bool add);
+
+        public const uint CTRL_BREAK_EVENT = 1;
+
         [StructLayout(LayoutKind.Sequential)]
         public struct SECURITY_ATTRIBUTES
         {
@@ -664,13 +678,66 @@ namespace QoderManagerDesktop
                     try
                     {
                         Process proc = Process.GetProcessById(pid);
-                        proc.Kill();
-                        proc.WaitForExit(3000);
+                        bool exited = false;
+                        // Try graceful stop first (CTRL_BREAK_EVENT -> Python SIGBREAK -> server_close + atexit)
+                        if (TrySendGracefulBreak(pid))
+                        {
+                            try { exited = proc.WaitForExit(3000); }
+                            catch { exited = true; }
+                        }
+                        if (!exited)
+                        {
+                            try
+                            {
+                                if (!proc.HasExited)
+                                {
+                                    proc.Kill();
+                                    proc.WaitForExit(3000);
+                                }
+                            }
+                            catch { }
+                        }
                     }
                     catch { }
                 }
             }
+            // Clean up stale PID file if it still points to a stopped target PID
+            try
+            {
+                int remainingPid = ReadPidFile();
+                if (remainingPid > 0 && targets.Contains(remainingPid) && File.Exists(_pidFile))
+                {
+                    File.Delete(_pidFile);
+                }
+            }
+            catch { }
             _knownPid = 0;
+        }
+
+        private static bool TrySendGracefulBreak(int pid)
+        {
+            if (pid <= 0) return false;
+            bool attached = false;
+            try
+            {
+                NativeMethods.FreeConsole();
+                if (!NativeMethods.AttachConsole((uint)pid)) return false;
+                attached = true;
+                NativeMethods.SetConsoleCtrlHandler(IntPtr.Zero, true);
+                return NativeMethods.GenerateConsoleCtrlEvent(NativeMethods.CTRL_BREAK_EVENT, (uint)pid);
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (attached)
+                {
+                    try { NativeMethods.FreeConsole(); } catch { }
+                    try { NativeMethods.SetConsoleCtrlHandler(IntPtr.Zero, false); } catch { }
+                }
+            }
         }
 
         public bool RestartGateway(out string errorMsg)
@@ -726,13 +793,61 @@ namespace QoderManagerDesktop
 
         private bool MatchesThisGatewayCommand(string cmd)
         {
-            if (string.IsNullOrEmpty(cmd)) return false;
+            return MatchesGatewayCommand(cmd, _repoDir, Port);
+        }
+
+        internal static bool MatchesGatewayCommand(string cmd, string repoDir, int port)
+        {
+            if (string.IsNullOrEmpty(cmd) || string.IsNullOrEmpty(repoDir)) return false;
             string low = cmd.ToLowerInvariant();
             if (!low.Contains("qoder_proxy.py")) return false;
-            // Match either our repo path OR our port argument
-            string repoLow = _repoDir.ToLowerInvariant();
-            string portArg = string.Format("--port {0}", Port);
-            return low.Contains(repoLow) || low.Contains(portArg);
+
+            // Require exact repo directory boundary match so another repo on the
+            // same port is never killed across directories.
+            string repoNorm;
+            try { repoNorm = Path.GetFullPath(repoDir); }
+            catch { repoNorm = repoDir; }
+            string repoLow = repoNorm.TrimEnd('\\', '/').ToLowerInvariant();
+            if (!ContainsPathWithBoundary(low, repoLow)) return false;
+
+            // If --port is explicitly present in command line, it must also match this port.
+            int idx = low.IndexOf("--port", StringComparison.Ordinal);
+            if (idx >= 0)
+            {
+                int after = idx + 6;
+                while (after < low.Length && (low[after] == ' ' || low[after] == '\t' || low[after] == '=' || low[after] == '"'))
+                {
+                    after++;
+                }
+                int end = after;
+                while (end < low.Length && char.IsDigit(low[end])) end++;
+                if (end > after)
+                {
+                    int parsedPort;
+                    if (int.TryParse(low.Substring(after, end - after), out parsedPort) && parsedPort != port)
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        private static bool ContainsPathWithBoundary(string haystack, string needle)
+        {
+            if (string.IsNullOrEmpty(haystack) || string.IsNullOrEmpty(needle)) return false;
+            int start = 0;
+            while (start < haystack.Length)
+            {
+                int pos = haystack.IndexOf(needle, start, StringComparison.Ordinal);
+                if (pos < 0) return false;
+                bool leftOk = (pos == 0) || haystack[pos - 1] == '"' || haystack[pos - 1] == '\'' || char.IsWhiteSpace(haystack[pos - 1]) || haystack[pos - 1] == '=';
+                int after = pos + needle.Length;
+                bool rightOk = (after >= haystack.Length) || haystack[after] == '\\' || haystack[after] == '/' || haystack[after] == '"' || haystack[after] == '\'' || char.IsWhiteSpace(haystack[after]);
+                if (leftOk && rightOk) return true;
+                start = pos + 1;
+            }
+            return false;
         }
 
         private static void SetEnvDefault(Dictionary<string, string> envMap, string key, string value)
@@ -1176,10 +1291,12 @@ namespace QoderManagerDesktop
                                 }
 
                                 CoreWebView2 core = _webView.CoreWebView2;
+                                bool allowDevTools = Program.DevToolsEnabled;
                                 core.Settings.IsStatusBarEnabled = false;
-                                core.Settings.AreDefaultContextMenusEnabled = true;
-                                core.Settings.AreDevToolsEnabled = true;
+                                core.Settings.AreDefaultContextMenusEnabled = allowDevTools;
+                                core.Settings.AreDevToolsEnabled = allowDevTools;
 
+                                core.NavigationStarting += OnNavigationStarting;
                                 core.NewWindowRequested += OnNewWindowRequested;
                                 core.NavigationCompleted += delegate(object s, CoreWebView2NavigationCompletedEventArgs args)
                                 {
@@ -1199,17 +1316,38 @@ namespace QoderManagerDesktop
             }
         }
 
+        internal static bool IsLocalGatewayUri(string uri, int port)
+        {
+            if (string.IsNullOrWhiteSpace(uri)) return false;
+            string trimmed = uri.Trim();
+            if (trimmed.Equals("about:blank", StringComparison.OrdinalIgnoreCase)) return true;
+            Uri parsed;
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out parsed)) return false;
+            if (!parsed.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)) return false;
+            if (parsed.Port != port) return false;
+            string host = (parsed.Host ?? "").ToLowerInvariant();
+            return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
+        }
+
+        private void OnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
+        {
+            string uri = e.Uri ?? "";
+            if (string.IsNullOrEmpty(uri) || IsLocalGatewayUri(uri, _gateway.Port))
+            {
+                return;
+            }
+            // Block same-frame navigation away from local gateway; open validated http(s) URL externally
+            e.Cancel = true;
+            OpenUrlInBrowser(uri);
+        }
+
         private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
         {
             string uri = e.Uri ?? "";
             if (string.IsNullOrEmpty(uri)) return;
 
-            bool isLocal = uri.StartsWith(_gateway.BaseUrl + "/", StringComparison.OrdinalIgnoreCase)
-                || uri.Equals(_gateway.BaseUrl, StringComparison.OrdinalIgnoreCase)
-                || uri.StartsWith(string.Format("http://localhost:{0}/", _gateway.Port), StringComparison.OrdinalIgnoreCase);
-
             // External links (OAuth authorization, GitHub, docs) open in default system browser
-            if (!isLocal)
+            if (!IsLocalGatewayUri(uri, _gateway.Port))
             {
                 e.Handled = true;
                 OpenUrlInBrowser(uri);
@@ -1456,11 +1594,22 @@ namespace QoderManagerDesktop
             catch { }
         }
 
+        internal static bool IsSafeExternalBrowserUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            Uri parsed;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out parsed)) return false;
+            string scheme = (parsed.Scheme ?? "").ToLowerInvariant();
+            if (scheme != "http" && scheme != "https") return false;
+            return !string.IsNullOrEmpty(parsed.Host);
+        }
+
         private static void OpenUrlInBrowser(string url)
         {
+            if (!IsSafeExternalBrowserUrl(url)) return;
             try
             {
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(url.Trim()) { UseShellExecute = true });
             }
             catch { }
         }
@@ -1481,6 +1630,7 @@ namespace QoderManagerDesktop
         private const string MutexName = "Local\\QoderManagerDesktop_v1_Mutex";
         private const string ShowEventName = "Local\\QoderManagerDesktop_v1_ShowEvent";
         private static string _runtimeDir = "";
+        internal static bool DevToolsEnabled = false;
 
         [STAThread]
         private static int Main(string[] args)
@@ -1498,12 +1648,15 @@ namespace QoderManagerDesktop
             bool startInTray = false;
             bool selfTest = false;
             int portOverride = 0;
+            string envDevTools = (Environment.GetEnvironmentVariable("QD_DESKTOP_DEVTOOLS") ?? "").Trim().ToLowerInvariant();
+            DevToolsEnabled = (envDevTools == "1" || envDevTools == "true" || envDevTools == "on" || envDevTools == "yes");
 
             for (int i = 0; i < args.Length; i++)
             {
                 string a = (args[i] ?? "").Trim().ToLowerInvariant();
                 if (a == "--tray" || a == "--silent") startInTray = true;
                 else if (a == "--self-test") selfTest = true;
+                else if (a == "--devtools" || a == "--debug") DevToolsEnabled = true;
                 else if (a == "--port" && i + 1 < args.Length)
                 {
                     int p;
