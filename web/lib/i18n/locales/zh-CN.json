@@ -1012,6 +1012,7 @@
     "noMatchDesc": "换个关键词或清除筛选条件试试。",
     "colModel": "模型",
     "colContext": "上下文",
+    "contextTiersTitle": "默认 {default} · 可选 {tiers}",
     "colMaxOutput": "最大输出",
     "colEfforts": "推理档位",
     "creditRatioTitle": "积分倍率：同一请求按此倍率扣费，数值越小越省",

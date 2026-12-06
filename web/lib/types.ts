@@ -381,10 +381,20 @@ export interface ModelListResponse {
 /** 模型目录里的一条：比 /v1/models 多显示名与推理档位 */
 export interface CatalogModel {
   id: string;
-  /** 显示名，来自腾讯模型接口；上游回退数据为空串 */
+  /** 显示名，来自模型目录接口；上游回退数据为空串 */
   name: string;
-  /** 上下文窗口（token，0 = 未知） */
+  /** 官方本地化显示名（与 id 不同时透出，如 Ultimate → 极致、Fast → 快速） */
+  name_local?: string;
+  /** 上游原始 key（如 qmodel_38max / smodel） */
+  upstream_key?: string;
+  /** 上下文窗口上限（token，0 = 未知；优先取 context_config 最大档位） */
   context_length: number;
+  /** 官方支持的可选上下文档位（升序 token 数，如 [200000, 400000, 1000000]） */
+  context_windows?: number[];
+  /** 官方支持的可选上下文档位标签（升序，如 ['200K', '400K', '1M']） */
+  context_window_labels?: string[];
+  /** 默认上下文档位标签（如 '200K'） */
+  context_window_default?: string;
   /** 最大输出（token，0 = 未知） */
   max_output_tokens: number;
   /** 支持的推理档位，如 ['low','high','max']；空数组 = 非推理模型或未提供 */

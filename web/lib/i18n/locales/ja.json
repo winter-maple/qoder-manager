@@ -1012,6 +1012,7 @@
     "noMatchDesc": "別のキーワードを試すか、絞り込みを解除してください。",
     "colModel": "モデル",
     "colContext": "コンテキスト",
+    "contextTiersTitle": "既定 {default} · 選択肢: {tiers}",
     "colMaxOutput": "最大出力",
     "colEfforts": "推論ティア",
     "creditRatioTitle": "クレジット倍率: 同じリクエストでもこの倍率で課金されます。数値が小さいほどお得です",

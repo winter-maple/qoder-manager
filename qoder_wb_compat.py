@@ -1228,7 +1228,7 @@ def _infer_series(mid):
         return "MiniMax"
     if "step" in s:
         return "Step"
-    if "claude" in s or "cantus" in s:
+    if "claude" in s:
         return "Claude"
     if "gpt" in s or "o1" in s or "o3" in s or "o4" in s or "codex" in s:
         return "OpenAI"
@@ -1236,7 +1236,7 @@ def _infer_series(mid):
         return "Gemini"
     if s in ("auto", "default") or "auto" in s:
         return "自动选择"
-    if s in ("ultimate", "efficient", "fast", "sonus", "lite", "performance"):
+    if s in ("ultimate", "efficient", "fast", "sonus", "cantus", "lite", "performance", "qoduck", "hungerg"):
         return "Qoder"
     return "其他"
 
@@ -1299,8 +1299,22 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
 
         mid = str(entry.get("id") or raw_meta.get("display_name") or raw_meta.get("name") or raw_mid).strip()
         disp_name = str(entry.get("name") or raw_meta.get("display_name") or mid).strip()
+        name_local = str(entry.get("name_local") or "").strip()
+        if name_local == mid:
+            name_local = ""
+        ctx_windows = []
+        for w in (entry.get("context_windows") or []):
+            try:
+                wi = int(w)
+                if wi > 0:
+                    ctx_windows.append(wi)
+            except (TypeError, ValueError):
+                pass
+        ctx_labels = [str(lb) for lb in (entry.get("context_window_labels") or []) if lb]
+        ctx_default = str(entry.get("context_window_default") or "").strip()
         ctx = int(
             entry.get("context_length")
+            or (max(ctx_windows) if ctx_windows else 0)
             or entry.get("max_input_tokens")
             or raw_meta.get("context_length")
             or raw_meta.get("max_input_tokens")
@@ -1327,7 +1341,7 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
             series_set.append(series)
         if efforts or entry.get("supports_reasoning"):
             reasoning_cnt += 1
-        if ctx >= 131072:
+        if ctx >= 128000:
             large_cnt += 1
         if ctx > max_ctx:
             max_ctx = ctx
@@ -1339,22 +1353,17 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
         except Exception:
             is_banned = False
 
-        tags = []
-        if entry.get("is_free") or raw_meta.get("free") or raw_meta.get("is_free"):
-            tags.append("badge:限时免费")
         off_peak = entry.get("off_peak") if isinstance(entry.get("off_peak"), dict) else None
-        off_peak_now = bool(entry.get("off_peak_active_now")) or bool(off_peak and off_peak.get("active"))
-        if off_peak_now and off_peak and off_peak.get("badge"):
-            tags.append("badge:%s" % off_peak["badge"])
-        if is_banned:
-            tags.append("badge:已封禁")
-        if not enabled or disabled_reason or raw_meta.get("disabled"):
-            tags.append("disabled")
+        if "off_peak_active_now" in entry and entry.get("off_peak_active_now") is not None:
+            off_peak_now = bool(entry.get("off_peak_active_now"))
+        else:
+            off_peak_now = bool(off_peak and off_peak.get("active"))
 
         credits_str = ""
         pf = entry.get("price_factor_valley") if (off_peak_now and entry.get("price_factor_valley") is not None) else entry.get("price_factor")
         if pf is None:
             pf = raw_meta.get("price_factor")
+        pf_f = None
         if pf is not None:
             try:
                 pf_f = float(pf)
@@ -1365,6 +1374,27 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
             credits_str = "x%s" % raw_meta.get("credit_multiplier")
         elif entry.get("is_free") or raw_meta.get("free") or raw_meta.get("is_free"):
             credits_str = "free"
+
+        raw_tags = raw_meta.get("tags") if isinstance(raw_meta.get("tags"), list) else []
+        has_free_flag = bool(
+            entry.get("is_free")
+            or raw_meta.get("free")
+            or raw_meta.get("is_free")
+            or any(str(t).strip().lower() == "free" for t in raw_tags)
+        )
+        # 仅当实际 0 计费（或无正向计费倍率且明确标 free）时展示「限时免费」，
+        # 避免含正向扣费（如 x0.5）的模型因历史 is_free 标记同时显示 x0.5 与 限时免费。
+        is_truly_free = (pf_f == 0) or (pf_f is None and has_free_flag)
+
+        tags = []
+        if is_truly_free:
+            tags.append("badge:限时免费")
+        if off_peak_now and off_peak and off_peak.get("badge"):
+            tags.append("badge:%s" % off_peak["badge"])
+        if is_banned:
+            tags.append("badge:已封禁")
+        if not enabled or disabled_reason or raw_meta.get("disabled"):
+            tags.append("disabled")
 
         desc = str(entry.get("description") or "").strip()
         if not desc:
@@ -1386,7 +1416,12 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
         models.append({
             "id": mid,
             "name": disp_name,
+            "name_local": name_local,
+            "upstream_key": str(entry.get("upstream_key") or raw_mid),
             "context_length": ctx,
+            "context_windows": ctx_windows,
+            "context_window_labels": ctx_labels,
+            "context_window_default": ctx_default,
             "max_output_tokens": max_out,
             "efforts": efforts,
             "description": desc,

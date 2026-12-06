@@ -1012,6 +1012,7 @@
     "noMatchDesc": "換個關鍵字或清除篩選條件試試。",
     "colModel": "模型",
     "colContext": "上下文",
+    "contextTiersTitle": "預設 {default} · 可選 {tiers}",
     "colMaxOutput": "最大輸出",
     "colEfforts": "推理檔位",
     "creditRatioTitle": "積分倍率：同一請求依此倍率扣費，數值越小越省",

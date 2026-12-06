@@ -1012,6 +1012,7 @@
     "noMatchDesc": "다른 키워드를 입력하거나 필터를 해제해 보세요.",
     "colModel": "모델",
     "colContext": "컨텍스트",
+    "contextTiersTitle": "기본 {default} · 선택 가능: {tiers}",
     "colMaxOutput": "최대 출력",
     "colEfforts": "추론 단계",
     "creditRatioTitle": "크레딧 배율: 같은 요청도 이 배율로 과금되며 값이 작을수록 저렴합니다",

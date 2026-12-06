@@ -3248,12 +3248,31 @@ CN_UI_ORDER = [m["key"] for m in qoder_catalog.STATIC_CN_MODELS]
 INTL_UI_ORDER = [m["key"] for m in qoder_catalog.STATIC_INTL_MODELS]
 
 
-def merge_catalog(primary, realm=None):
-    """静态目录打底（补元数据），按官方 UI 顺序输出。
+_LIVE_VOLATILE_FIELDS = (
+    "is_free",
+    "promotion",
+    "original_price_factor",
+    "tags",
+    "is_default",
+    "is_new",
+    "strategies",
+)
+_GENERATION_SPECIFIC_FIELDS = _LIVE_VOLATILE_FIELDS + (
+    "description",
+    "minimal_version",
+    "max_input_tokens",
+    "maxInputTokens",
+    "icon",
+)
 
-    **清单以 primary（动态接口或本机官方目录）为准**：桌面版此刻显示什么
-    这里就显示什么（如动态返回 15 条就不额外塞静态独有的 2 条）；
-    primary 为空时回退静态快照全量。enable/strategies 等状态不做任何裁剪。
+
+def merge_catalog(primary, realm=None):
+    """静态目录打底（补元数据），优先按官方实时 UI 顺序输出。
+
+    **清单与排序以 primary（动态接口或本机官方目录）为准**：桌面版此刻显示什么、
+    什么顺序，这里就如实反映（如动态返回 19 条就不额外塞静态独有项，也不会把
+    新增模型压到旧静态列表末尾）；primary 为空时回退静态快照全量。
+    enable/strategies 等状态不做任何裁剪。
     """
     r = realm or CURRENT_REALM
     merged = {}
@@ -3265,11 +3284,34 @@ def merge_catalog(primary, realm=None):
             merged[mid] = dict(item)
     primary = list(primary or [])
     primary_keys = None
+    primary_order = []
+    seen_primary = set()
     for mid, meta in primary:
         if not is_chat_model(mid):
             continue
+        if mid not in seen_primary:
+            primary_order.append(mid)
+            seen_primary.add(mid)
         if meta:
-            base = merged.get(mid) or {}
+            base = dict(merged.get(mid) or {})
+            # 完整实时条目（带 display_name/name 且含状态或价格字段）：
+            # 1) 同 key 换代（如 qmodel_latest: Qwen3.7-Max -> Qwen4-Max）时清掉旧代快照字段；
+            # 2) 同代更新时清掉易过期的商业/状态字段（is_free/promotion/tags 等），
+            #    避免已下线的限时免费或峰谷促销从静态快照里「幽灵继承」。
+            # 仅含部分覆盖键的精简 stub（测试或补丁形态）仍沿用静态快照字段兜底。
+            is_full_live = (
+                bool(meta.get("display_name") or meta.get("name"))
+                and any(k in meta for k in ("enable", "source", "format", "status", "price_factor"))
+            )
+            if is_full_live and base:
+                live_dn = str(meta.get("display_name") or meta.get("name") or "").strip().lower()
+                static_dn = str(base.get("display_name") or base.get("name") or "").strip().lower()
+                if live_dn and static_dn and live_dn != static_dn:
+                    for k in _GENERATION_SPECIFIC_FIELDS:
+                        base.pop(k, None)
+                else:
+                    for k in _LIVE_VOLATILE_FIELDS:
+                        base.pop(k, None)
             # None 值不覆盖：动态接口对部分条目返回 null（如 context_config/
             # thinking_config/description），静默 null 会把静态快照里的真实
             # 值抹掉——只用有值字段做增量覆盖。
@@ -3278,8 +3320,13 @@ def merge_catalog(primary, realm=None):
         elif mid not in merged:
             merged[mid] = {}
     if primary:
-        primary_keys = {mid for mid, _ in primary if is_chat_model(mid)}
-    order = CN_UI_ORDER if r == "cn" else INTL_UI_ORDER
+        primary_keys = set(seen_primary)
+    static_order = CN_UI_ORDER if r == "cn" else INTL_UI_ORDER
+    order = (
+        primary_order + [m for m in static_order if m not in seen_primary]
+        if primary_order
+        else static_order
+    )
     out = []
     seen = set()
 
@@ -3806,7 +3853,7 @@ def model_entry(mid, meta, realm=None):
         local = qoder_catalog.official_local_name(mid)
     except Exception:
         local = ""
-    if local:
+    if local and local != display_name:
         item["name_local"] = local
     # 所有可接受的填写形式
     aliases = [mid, "%s (%s)" % (mid, display_name)] if display_name != mid else [mid]
@@ -3856,20 +3903,34 @@ def model_entry(mid, meta, realm=None):
     max_in = meta.get("maxInputTokens") or meta.get("max_input_tokens")
     ctx_cfg = meta.get("context_config") if isinstance(
         meta.get("context_config"), dict) else {}
-    windows, labels, default_label = [], [], ""
+    window_rows = []
     for label, conf in ctx_cfg.items():
         if not isinstance(conf, dict):
             continue
         tok = conf.get("token_count")
-        if tok:
-            labels.append(str(label))
-            windows.append(tok)
-            if conf.get("is_default"):
-                default_label = str(label)
-    if not default_label and labels:
-        default_label = labels[0]
+        try:
+            tok_i = int(tok)
+        except (TypeError, ValueError):
+            tok_i = 0
+        if tok_i > 0:
+            window_rows.append((tok_i, str(label), bool(conf.get("is_default"))))
+    window_rows.sort(key=lambda row: row[0])
+    windows = [row[0] for row in window_rows]
+    labels = [row[1] for row in window_rows]
+    default_label = next((row[1] for row in window_rows if row[2]),
+                         labels[0] if labels else "")
+    # 上下文上限优先反映官方 context_config 支持的最大窗口（如 200K/400K/1M -> 1M），
+    # 避免 max_input_tokens 偏旧（180000）或为空（如 Kimi-K2.8-Preview）时展示失真；
+    # max_input_tokens 原样保留默认输入上限供既有调用方读取。
+    ctx_candidates = list(windows)
+    try:
+        if max_in and int(max_in) > 0:
+            ctx_candidates.append(int(max_in))
+    except (TypeError, ValueError):
+        pass
+    if ctx_candidates:
+        item["context_length"] = max(ctx_candidates)
     if max_in:
-        item["context_length"] = max_in
         item["max_input_tokens"] = max_in
     if windows:
         item["context_windows"] = windows

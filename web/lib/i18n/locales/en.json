@@ -1039,6 +1039,7 @@
     "noMatchDesc": "Try another keyword or clear the filters.",
     "colModel": "Model",
     "colContext": "Context",
+    "contextTiersTitle": "Default {default} · Tiers: {tiers}",
     "colMaxOutput": "Max output",
     "colEfforts": "Reasoning tiers",
     "creditRatioTitle": "Credit ratio: requests are billed at this multiplier on this model — lower is cheaper",

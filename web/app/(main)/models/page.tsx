@@ -33,20 +33,10 @@ import {modelApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useRealm} from '@/lib/realm-context';
 import {notify} from '@/lib/toast';
-import {useT} from '@/lib/i18n/provider';
+import {useI18n, useT} from '@/lib/i18n/provider';
+import {formatTokenCount, resolveModelTitles} from '@/lib/model-format';
 import {cn} from '@/lib/utils';
 import type {CatalogModel, ModelCatalog} from '@/lib/types';
-
-/** 上下文窗口显示：131072 → 128K；1048576 → 1M；0 → — */
-function fmtCtx(n: number): string {
-  if (!n || n <= 0) return '—';
-  if (n >= 1024 * 1024) {
-    const m = n / (1024 * 1024);
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
-  }
-  if (n >= 1024) return `${Math.round(n / 1024)}K`;
-  return String(n);
-}
 
 /**
  * 系列标签配色（按系列名稳定取色，认不出的用中性色）。
@@ -121,7 +111,7 @@ function sourceLabel(source: string, fallback: string, t: (key: string) => strin
 /** 一张统计卡（统一的 StatCard）：模型页只关心数值与副文案。 */
 
 export default function ModelsPage() {
-  const t = useT();
+  const {t, locale} = useI18n();
   const {realm, label: realmName} = useRealm();
 
   const [q, setQ] = useState('');
@@ -191,19 +181,25 @@ export default function ModelsPage() {
     }
   }, [reload]);
 
-  const models = data?.models ?? [];
+  const models = useMemo(() => data?.models ?? [], [data?.models]);
+  const hasMaxOutput = useMemo(
+    () => models.some((m) => (m.max_output_tokens || 0) > 0),
+    [models],
+  );
 
   const filtered = useMemo(() => {
     const kw = q.trim().toLowerCase();
     const list = models.filter((m) => {
       if (series !== 'all' && m.series !== series) return false;
       if (cap === 'reasoning' && m.efforts.length === 0 && !m.supports_reasoning) return false;
-      if (cap === 'large' && (m.context_length || 0) < 131072) return false;
+      if (cap === 'large' && (m.context_length || 0) < 128000) return false;
       if (cap === 'vision' && m.native_modality !== 'multimodal') return false;
       if (!kw) return true;
       return (
         m.id.toLowerCase().includes(kw) ||
         (m.name || '').toLowerCase().includes(kw) ||
+        (m.name_local || '').toLowerCase().includes(kw) ||
+        (m.upstream_key || '').toLowerCase().includes(kw) ||
         m.series.toLowerCase().includes(kw)
       );
     });
@@ -337,7 +333,7 @@ export default function ModelsPage() {
           <StatCard
             icon={Gauge}
             label={t('models.maxContext')}
-            value={fmtCtx(summary.max_context)}
+            value={formatTokenCount(summary.max_context)}
             hint={
               summary.series.length
                 ? t('models.seriesCount', {count: summary.series.length, n: summary.series.length})
@@ -435,34 +431,59 @@ export default function ModelsPage() {
                   <TableRow className="border-b border-border/60 hover:bg-transparent">
                     <TableHead className="pl-4 text-[11px] text-muted-foreground">{t('models.colModel')}</TableHead>
                     <TableHead className="text-[11px] text-muted-foreground">{t('models.colContext')}</TableHead>
-                    <TableHead className="text-[11px] text-muted-foreground">{t('models.colMaxOutput')}</TableHead>
+                    {hasMaxOutput && (
+                      <TableHead className="text-[11px] text-muted-foreground">{t('models.colMaxOutput')}</TableHead>
+                    )}
                     <TableHead className="text-[11px] text-muted-foreground">{t('models.colEfforts')}</TableHead>
                     <TableHead className="pr-4 text-[11px] text-muted-foreground">{t('models.series')}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {filtered.map((m: CatalogModel) => (
+                  {filtered.map((m: CatalogModel) => {
+                    const titles = resolveModelTitles(m, locale);
+                    const ctxLabels = m.context_window_labels ?? [];
+                    const ctxTitle = ctxLabels.length > 1
+                      ? t('models.contextTiersTitle', {
+                          default: m.context_window_default || ctxLabels[0],
+                          tiers: ctxLabels.join(' / '),
+                        })
+                      : undefined;
+                    const visionMeta = [m.native_modality_source, m.native_modality_verified_at]
+                      .filter(Boolean)
+                      .join(' ');
+                    const visionTitle = visionMeta
+                      ? `${t('models.visionTitle')} · ${visionMeta}`
+                      : t('models.visionTitle');
+                    return (
                     <TableRow key={m.id} className="border-b border-border/40">
                       <TableCell className="pl-4">
-                        {/* 模型描述（腾讯的 descriptionZh）挂在名称上做悬浮提示：
-                            它通常是一两句话，铺在表格里会把行高撑开 */}
+                        {/* 模型描述挂在名称上做悬浮提示：避免多行文案把行高撑开 */}
                         <div className="flex flex-col gap-0.5 py-0.5" title={m.description || undefined}>
-                          {m.name ? (
+                          {titles.secondary ? (
                             <>
-                              <span className="text-xs font-medium">{m.name}</span>
-                              <span className="font-mono text-[11px] text-muted-foreground">{m.id}</span>
+                              <span className="text-xs font-medium">{titles.primary}</span>
+                              <span className="font-mono text-[11px] text-muted-foreground">{titles.secondary}</span>
                             </>
                           ) : (
-                            <span className="font-mono text-xs font-medium">{m.id}</span>
+                            <span className="font-mono text-xs font-medium">{titles.primary}</span>
                           )}
                         </div>
                       </TableCell>
-                      <TableCell className="text-xs tabular-nums text-muted-foreground">
-                        {fmtCtx(m.context_length)}
+                      <TableCell className="text-xs tabular-nums text-muted-foreground" title={ctxTitle}>
+                        <div className="flex flex-col gap-0.5 py-0.5">
+                          <span className="font-medium text-foreground/90">{formatTokenCount(m.context_length)}</span>
+                          {ctxLabels.length > 1 && (
+                            <span className="text-[10px] leading-tight text-muted-foreground/80">
+                              {ctxLabels.join(' / ')}
+                            </span>
+                          )}
+                        </div>
                       </TableCell>
-                      <TableCell className="text-xs tabular-nums text-muted-foreground">
-                        {fmtCtx(m.max_output_tokens)}
-                      </TableCell>
+                      {hasMaxOutput && (
+                        <TableCell className="text-xs tabular-nums text-muted-foreground">
+                          {formatTokenCount(m.max_output_tokens)}
+                        </TableCell>
+                      )}
                       <TableCell>
                         {m.efforts.length ? (
                           <div className="flex flex-wrap items-center gap-1">
@@ -501,7 +522,7 @@ export default function ModelsPage() {
                             </Badge>
                           )}
                           {(
-                            <Badge variant="secondary" className="rounded-md text-[10px]" title={t('models.visionTitle') + ' · ' + (m.native_modality_source || '') + ' ' + (m.native_modality_verified_at || '')}>
+                            <Badge variant="secondary" className="rounded-md text-[10px]" title={visionTitle}>
                               {t(m.native_modality === 'multimodal' ? 'models.vision' : m.native_modality === 'text' ? 'models.visionNo' : m.native_modality === 'router' ? 'models.visionRouter' : 'models.visionUnknown')}
                             </Badge>
                           )}
@@ -554,7 +575,8 @@ export default function ModelsPage() {
                         </div>
                       </TableCell>
                     </TableRow>
-                  ))}
+                    );
+                  })}
                 </TableBody>
               </Table>
             </div>
