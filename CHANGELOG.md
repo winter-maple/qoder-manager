@@ -7,6 +7,17 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.106`；下方保留历史内核演进记录以供追溯。
 
+## v1.0.4 — 国际版主域对齐与瞬时 DNS 502 根治（2026-12-06）
+
+### 修复
+
+- **桌面端与批处理默认国际版推理入口对齐**：将 `windows/desktop/QoderManager.cs` 与 `start-qoder-proxy.bat` 默认注入的 `QD_INTL_GATEWAY` 从旧域名 `https://api1.qoder.sh` 升级为官方主域 `https://api.qoder.sh`，避免启动器覆盖内核默认地址。
+- **瞬时 DNS 解析失败自动切域重试**：修复 `validate_public_http_url()` 将 `socket.gaierror` 包装为 `ValueError("cannot resolve URL host ...")` 后绕过 `_is_transient_transport()` / `_retryable()` 的问题；单次 DNS 抖动现在会自动无缝切换到备用推理域名（`api.qoder.sh → api3.qoder.sh → api2.qoder.sh → api1.qoder.sh`）并重试，不再直接返回 502 或误触发账号冷却，同时对私网/回环 SSRF 拦截仍保持零重试、立即拒绝。
+
+### 改进
+
+- **官方域名正向公网校验 60 秒短缓存**：仅对内置官方 Qoder 域名（`api*.qoder.sh`、`openapi.qoder.sh`、`gateway/openapi.qoder.com.cn`）增加 60 秒正向公网校验缓存，避免活跃 Keep-Alive 连接每次请求重复阻塞调用本机 `getaddrinfo`。
+
 ## v1.0.3 — 全栈稳定性、安全加固、WebUI 瘦身与自动签到闭环（2026-12-06）
 
 ### 修复
