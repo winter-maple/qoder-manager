@@ -7,6 +7,24 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.106`；下方保留历史内核演进记录以供追溯。
 
+## v1.0.3 — 全栈稳定性、安全加固、WebUI 瘦身与自动签到闭环（2026-12-06）
+
+### 修复
+
+- **每日自动签到与任务页全链路闭环**：后台定时调度器自动签到结果现在同步写入 `activity.jsonl`（标注 `自动` 来源），避免后台已领但任务页流水与累计积分缺失；默认签到排程由 `09:00,21:00` 调整并自动迁移至 `10:05,21:00`（对齐官方每日 `10:00 UTC+8` 换轮），修复整点小时内重启绕过防重闸门与同轮次重复打上游的问题；任务页新增「当前官方活动状态（实时）」卡片、下次 `10:00 (UTC+8)` 刷新窗口、调度日志切换及准确拆分的「到账 / 已领 / 失败」统计。
+- **网关生命周期与流式协议修复**：修复 `UpstreamQueued` 异常路径租约泄漏、`__main__` 单例分裂、工作线程 `daemon_threads` / `Handler.timeout` 退出阻塞、PID 文件绑定时序与 Windows 控制台关闭清理；修复 `_sse_recover_tool_tags` 保留 `finish_reason` / `reasoning_content`、非惩罚性流中断跳过误冷却、空流记账及 Anthropic 缺索引 delta 合并。
+- **对齐 `qodercli 1.1.106` 协议与目录**：更新国际版 `api.qoder.sh`、`X-Qoder-Region`、`/sash/api/v2/me/usage`、`Cosy-Organization-*` 头及 `dynamic-texts.json` 目录解析。
+
+### 安全
+
+- **网关与兼容层加固**：收紧 CORS（不再放开通配本地源）、统一「先鉴权后 CSRF」并对早退 POST 附带 `Connection: close` 防止 HTTP Keep-Alive 失步；`qoder_updater.py` 与 `_install_umid.py` 改为 fail-closed 的 SHA-256 / SHA-512 完整性校验；`GET /api/accounts/<uid>/credits` 改为严格只读，刷新改走 `POST` 并补齐 JSON 400 与 CSRF 校验；`Dockerfile` 切换非 root 用户 `appuser`。
+- **Windows 桌面端加固（`QoderManager.exe`）**：增加 WebView2 `NavigationStarting` 仅限本机网关域校验、外部浏览器仅放行 `http/https`、默认关闭 DevTools、按边界匹配进程路径，以及退出前先发送 `CTRL_BREAK_EVENT` 优雅停机。
+
+### 改进
+
+- **高并发与热路径 I/O 优化**：新增账号刷新互斥锁合并（防并发消耗轮换 `refresh_token`）、只读就绪检查、保活与联网工具无锁出站、流量守卫条件变量唤醒、设置文件 stat 缓存、`usage-summary.json` 节流防抖、`0600` 原子写盘及连接池陈旧 SSL/超时自动重试。
+- **WebUI 体积大幅瘦身与渲染优化**：语言包按当前语种动态加载、移除 29 个未引用冗余文件、替换重型图标依赖，首页及各页 First Load JS 统一减少 **232 kB**（最大 JS chunk 缩小 **48.5%**）；合并仪表盘重复请求、移除顶栏自动外网更新探测，并为 Playground 流式输出增加 `requestAnimationFrame` 批处理。
+
 ## v1.0.2 — 图标彻底净化与更新弹窗修正（2026-12-05）
 
 - **补全 Next.js 根路径 `/favicon.ico` 与全历史净化**：同步替换 `web/app/favicon.ico` 为全新原创多分辨率「双环路由 Q」图标，并清理 Git 历史中的旧图标二进制对象，确保仓库、桌面端与 WebUI 零旧图标残留。

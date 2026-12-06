@@ -300,7 +300,8 @@ _manifest = open(os.path.join(ROOT, "windows", "desktop", "QoderManager.manifest
 _dlg = open(os.path.join(ROOT, "web", "components", "common", "accounts", "AddAccountDialog.tsx"), encoding="utf-8").read()
 _api = open(os.path.join(ROOT, "web", "lib", "api.ts"), encoding="utf-8").read()
 
-check("QoderManager.manifest version synced to 1.0.2.0", 'version="1.0.2.0"' in _manifest)
+check("QoderManager.manifest version synced to qoder_proxy.VERSION",
+      ('version="%s.0"' % P.VERSION) in _manifest, P.VERSION)
 check("QoderManager.cs hooks NavigationStarting and restricts to IsLocalGatewayUri",
       "core.NavigationStarting += OnNavigationStarting;" in _cs and "IsLocalGatewayUri(" in _cs)
 check("QoderManager.cs validates http/https scheme before ShellExecute",

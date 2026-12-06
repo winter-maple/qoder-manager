@@ -84,7 +84,7 @@ docker run -d --name qoder-proxy --restart unless-stopped \
 |---|---|
 | `latest` | 最新发布版 |
 | `1.0` | 1.0.x 系列的最新版 |
-| `1.0.2` | 固定版本 |
+| `1.0.3` | 固定版本 |
 | `sha-<短提交>` | 固定到某次构建 |
 
 **容器配置：**
