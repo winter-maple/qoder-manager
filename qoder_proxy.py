@@ -3667,7 +3667,7 @@ def read_dynamic_models(realm=None):
     sign_body = "" if modern else qoder_encode(b"{}")
     req_data = None if modern else sign_body.encode("utf-8")
     payload = None
-    for host in gateway_candidates(r, qoder_accounts.account_realm_config(account)):
+    for host in _order_gateway_hosts(gateway_candidates(r, qoder_accounts.account_realm_config(account))):
         raw_url = host + MODELS_PATH
         try:
             sess = _get_cosy_session(account)
@@ -3681,8 +3681,11 @@ def read_dynamic_models(realm=None):
                       else urllib.request.urlopen)
             with opener(req, timeout=15) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
+            _note_gateway_host_success(host)
             break
         except Exception as exc:
+            if _is_transient_transport(exc):
+                _note_gateway_host_failure(host)
             log("model discovery failed on %s: %s" % (host, exc))
     if payload is None:
         return []
@@ -8818,6 +8821,78 @@ def _is_transient_transport(exc):
     return False
 
 
+# 跨请求的候选推理主机短期降权（避免主选域持续 DNS 超时/连接失败时每次请求都重吃 11s 超时）：
+# 某候选域触发传输层/DNS 故障后短期降权到候选队尾；TTL 到期自动恢复探测，
+# 所有候选均在冷却时按最早到期顺序兜底，绝不永久拉黑任何官方域。
+_HOST_DEMOTE_LOCK = threading.Lock()
+_HOST_DEMOTE_UNTIL = {}            # origin -> monotonic expiry ts
+try:
+    _HOST_DEMOTE_TTL = max(0.0, float(os.environ.get("QD_HOST_DEMOTE_TTL") or 90.0))
+except (TypeError, ValueError):
+    _HOST_DEMOTE_TTL = 90.0
+_HOST_DEMOTE_MAX = 64
+
+
+def _note_gateway_host_failure(host_origin, ttl=None, now=None):
+    """记录候选推理主机瞬时传输/DNS 失败，短期降权到候选队尾。"""
+    origin = str(host_origin or "").strip().rstrip("/")
+    if not origin:
+        return
+    dur = _HOST_DEMOTE_TTL if ttl is None else max(0.0, float(ttl))
+    if dur <= 0.0:
+        return
+    ts = time.monotonic() if now is None else float(now)
+    with _HOST_DEMOTE_LOCK:
+        _HOST_DEMOTE_UNTIL[origin] = ts + dur
+        if len(_HOST_DEMOTE_UNTIL) > _HOST_DEMOTE_MAX:
+            expired = [k for k, exp in _HOST_DEMOTE_UNTIL.items() if exp <= ts]
+            for k in expired:
+                _HOST_DEMOTE_UNTIL.pop(k, None)
+            while len(_HOST_DEMOTE_UNTIL) > _HOST_DEMOTE_MAX:
+                oldest = min(_HOST_DEMOTE_UNTIL.items(), key=lambda kv: kv[1])[0]
+                _HOST_DEMOTE_UNTIL.pop(oldest, None)
+
+
+def _note_gateway_host_success(host_origin):
+    """候选主机成功响应后立即解除其短期降权。"""
+    origin = str(host_origin or "").strip().rstrip("/")
+    if not origin:
+        return
+    with _HOST_DEMOTE_LOCK:
+        _HOST_DEMOTE_UNTIL.pop(origin, None)
+
+
+def _reset_gateway_host_health():
+    """清空候选主机降权表（供测试隔离使用）。"""
+    with _HOST_DEMOTE_LOCK:
+        _HOST_DEMOTE_UNTIL.clear()
+
+
+def _order_gateway_hosts(hosts, now=None):
+    """在保留原有优先顺序的前提下，把处于短期降权期的主机排到队尾。"""
+    seq = list(hosts or ())
+    if len(seq) <= 1 or _HOST_DEMOTE_TTL <= 0.0:
+        return seq
+    ts = time.monotonic() if now is None else float(now)
+    healthy = []
+    demoted = []
+    with _HOST_DEMOTE_LOCK:
+        for h in seq:
+            key = str(h or "").strip().rstrip("/")
+            exp = _HOST_DEMOTE_UNTIL.get(key, 0.0)
+            if exp > ts:
+                demoted.append((exp, h))
+            else:
+                if exp:
+                    _HOST_DEMOTE_UNTIL.pop(key, None)
+                healthy.append(h)
+    if not demoted:
+        return healthy
+    # 多个候选都处于降权期时，优先尝试最早到期（最久未失败）的那个
+    demoted.sort(key=lambda item: item[0])
+    return healthy + [h for _, h in demoted]
+
+
 # issue #64：容器运行时的自检项。COSY 签名带时间戳，容器时钟漂移会直接 401，
 # 这是「容器里莫名失效」的常见原因之一，必须在启动时看得见。
 _CLOCK_SKEW_LOCK = threading.Lock()
@@ -10216,9 +10291,10 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         # signed wire body as well, before acquiring leases or sending any bytes.
         if len(encoded) > MAX_UPSTREAM_BODY_BYTES:
             raise PayloadTooLarge(len(encoded), MAX_UPSTREAM_BODY_BYTES)
-        # 官方候选推理主机（国际版 api1/api2/api3）：传输层失败时切换域名，
-        # 签名只覆盖 path，换主机不影响签名有效性。
-        hosts = gateway_candidates(account.realm, qoder_accounts.account_realm_config(account))
+        # 官方候选推理主机（国际版 api/api3/api2/api1）：近期 DNS/传输故障的主机
+        # 会短期降权到队尾，签名只覆盖 path，换主机不影响签名有效性。
+        hosts = _order_gateway_hosts(
+            gateway_candidates(account.realm, qoder_accounts.account_realm_config(account)))
         host_i = 0
         raw_url = hosts[host_i] + CHAT_PATH
 
@@ -10259,6 +10335,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     else:
                         resp = qoder_accounts._opener_for_request(
                             proxy_map=_acct_proxy_map).open(req, timeout=600)
+                    _note_gateway_host_success(hosts[host_i])
                     break
                 except urllib.error.HTTPError as exc:
                     try:
@@ -10364,29 +10441,34 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                         raise
                     last_exc = exc
                     detail = ""
-                    # 传输层瞬时故障（TLS EOF / 连接重置 / 超时）同样原地重试；
-                    # 若还有官方备用推理域名，优先换域名（对整域故障更有效）。
-                    if _is_transient_transport(exc) \
-                            and tries < TRANSIENT_MAX_RETRIES:
-                        if host_i + 1 < len(hosts):
-                            host_i += 1
-                            raw_url = hosts[host_i] + CHAT_PATH
-                            log("transient transport error on '%s' model '%s' "
-                                "(try %d/%d): %s - switching gateway host to %s"
-                                % (account.uid[:8], model, tries + 1,
-                                   TRANSIENT_MAX_RETRIES + 1, str(exc)[:120],
-                                   hosts[host_i]),
-                                level="WARN", tag="chat")
-                        else:
-                            log("transient transport error on '%s' model '%s' "
-                                "(try %d/%d): %s - retry in %ds"
-                                % (account.uid[:8], model, tries + 1,
-                                   TRANSIENT_MAX_RETRIES + 1,
-                                   str(exc)[:120], tries + 1),
-                                level="WARN", tag="chat")
-                        tries += 1
-                        time.sleep(tries)
-                        continue
+                    # 传输层瞬时故障（TLS EOF / 连接重置 / 超时 / DNS 解析失败）：
+                    # 若有多个官方候选域名，先将故障主机短期降权并立即切到下一个域名（免退避 sleep）；
+                    # 仅在原地重试同一主机时才做 1s/2s 退避。
+                    if _is_transient_transport(exc):
+                        if len(hosts) > 1:
+                            _note_gateway_host_failure(hosts[host_i])
+                        if tries < TRANSIENT_MAX_RETRIES:
+                            if host_i + 1 < len(hosts):
+                                host_i += 1
+                                raw_url = hosts[host_i] + CHAT_PATH
+                                log("transient transport error on '%s' model '%s' "
+                                    "(try %d/%d): %s - switching gateway host to %s"
+                                    % (account.uid[:8], model, tries + 1,
+                                       TRANSIENT_MAX_RETRIES + 1, str(exc)[:120],
+                                       hosts[host_i]),
+                                    level="WARN", tag="chat")
+                                tries += 1
+                                continue
+                            else:
+                                log("transient transport error on '%s' model '%s' "
+                                    "(try %d/%d): %s - retry in %ds"
+                                    % (account.uid[:8], model, tries + 1,
+                                       TRANSIENT_MAX_RETRIES + 1,
+                                       str(exc)[:120], tries + 1),
+                                    level="WARN", tag="chat")
+                                tries += 1
+                                time.sleep(tries)
+                                continue
                     break
 
             if resp is not None:

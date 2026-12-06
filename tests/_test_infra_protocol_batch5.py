@@ -224,20 +224,80 @@ class _FakeResp(io.BytesIO):
     status = 200
 
 
-with mock.patch.object(P, "POOL", SimpleNamespace(accounts=[_acc_dns], pick=lambda **k: _acc_dns, affinity=SimpleNamespace(unbind=lambda *a: None))), \
-     mock.patch.object(P, "gateway_candidates", return_value=["https://api.qoder.sh", "https://api3.qoder.sh"]), \
-     mock.patch.object(P, "validate_public_http_url", side_effect=_fake_validate_dns), \
-     mock.patch.object(P, "_get_cosy_session", return_value=_FakeSess()), \
-     mock.patch.object(P.urllib.request, "urlopen", return_value=_FakeResp(b"data: {}\n\n")), \
-     mock.patch.object(P.time, "sleep"):
-    _resp_dns, _acct_dns, _ = P.open_upstream(
-        {"model": "DeepSeek-Flash", "messages": [{"role": "user", "content": "hi"}], "stream": True},
-        target_realm="intl", only_account=_acc_dns,
-    )
-    check("open_upstream fails over from DNS-failing api.qoder.sh to api3.qoder.sh without 502 or cooldown",
-          _resp_dns is not None and _dns_seen_hosts == ["api.qoder.sh", "api3.qoder.sh"]
-          and _acc_dns.cooldown_until == 0,
-          (_dns_seen_hosts, _acc_dns.cooldown_until))
+P._reset_gateway_host_health()
+_sleep_calls_failover = []
+try:
+    with mock.patch.object(P, "POOL", SimpleNamespace(accounts=[_acc_dns], pick=lambda **k: _acc_dns, affinity=SimpleNamespace(unbind=lambda *a: None))), \
+         mock.patch.object(P, "gateway_candidates", return_value=["https://api.qoder.sh", "https://api3.qoder.sh"]), \
+         mock.patch.object(P, "validate_public_http_url", side_effect=_fake_validate_dns), \
+         mock.patch.object(P, "_get_cosy_session", return_value=_FakeSess()), \
+         mock.patch.object(P.urllib.request, "urlopen", return_value=_FakeResp(b"data: {}\n\n")), \
+         mock.patch.object(P.time, "sleep", side_effect=lambda s: _sleep_calls_failover.append(s)):
+        _resp_dns, _acct_dns, _ = P.open_upstream(
+            {"model": "DeepSeek-Flash", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+            target_realm="intl", only_account=_acc_dns,
+        )
+        check("open_upstream fails over from DNS-failing api.qoder.sh to api3.qoder.sh without 502 or cooldown",
+              _resp_dns is not None and _dns_seen_hosts == ["api.qoder.sh", "api3.qoder.sh"]
+              and _acc_dns.cooldown_until == 0,
+              (_dns_seen_hosts, _acc_dns.cooldown_until))
+        check("switching to a new candidate host skips backoff sleep",
+              _sleep_calls_failover == [],
+              _sleep_calls_failover)
+
+        # Second request within demotion TTL goes straight to api3.qoder.sh without re-hitting api.qoder.sh
+        _dns_seen_hosts.clear()
+        _resp_dns2, _, _ = P.open_upstream(
+            {"model": "DeepSeek-Flash", "messages": [{"role": "user", "content": "hi2"}], "stream": True},
+            target_realm="intl", only_account=_acc_dns,
+        )
+        check("demoted api.qoder.sh is skipped on subsequent requests within cooldown TTL",
+              _resp_dns2 is not None and _dns_seen_hosts == ["api3.qoder.sh"],
+              _dns_seen_hosts)
+
+    # Single-host transient retry still applies backoff sleep
+    _cn_acc = A.Account({"uid": "cn-retry-1", "nickname": "cn", "realm": "cn", "accessToken": "tok"})
+    _cn_acc.enabled = True
+    _cn_tries = [0]
+    _cn_sleeps = []
+
+    def _fake_cn_open(req, timeout=None):
+        _cn_tries[0] += 1
+        if _cn_tries[0] == 1:
+            raise ConnectionResetError("transient reset")
+        return _FakeResp(b"data: {}\n\n")
+
+    with mock.patch.object(P, "POOL", SimpleNamespace(accounts=[_cn_acc], pick=lambda **k: _cn_acc, affinity=SimpleNamespace(unbind=lambda *a: None))), \
+         mock.patch.object(P, "gateway_candidates", return_value=["https://gateway.qoder.com.cn"]), \
+         mock.patch.object(P, "validate_public_http_url", side_effect=lambda u: u), \
+         mock.patch.object(P, "_get_cosy_session", return_value=_FakeSess()), \
+         mock.patch.object(P.urllib.request, "urlopen", side_effect=_fake_cn_open), \
+         mock.patch.object(P.time, "sleep", side_effect=lambda s: _cn_sleeps.append(s)):
+        _resp_cn, _, _ = P.open_upstream(
+            {"model": "DeepSeek-Flash", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+            target_realm="cn", only_account=_cn_acc,
+        )
+        check("same-host retry on single-host gateway preserves backoff sleep",
+              _resp_cn is not None and _cn_tries[0] == 2 and _cn_sleeps == [1],
+              (_cn_tries[0], _cn_sleeps))
+
+    # Host health ordering: TTL expiry recovery + all-demoted earliest-expiry fallback
+    P._reset_gateway_host_health()
+    _all4 = ["https://api.qoder.sh", "https://api3.qoder.sh", "https://api2.qoder.sh", "https://api1.qoder.sh"]
+    P._note_gateway_host_failure("https://api.qoder.sh", ttl=60.0, now=1000.0)
+    _ord_demoted = P._order_gateway_hosts(_all4, now=1010.0)
+    P._note_gateway_host_failure("https://api3.qoder.sh", ttl=60.0, now=1020.0)
+    P._note_gateway_host_failure("https://api2.qoder.sh", ttl=60.0, now=1030.0)
+    P._note_gateway_host_failure("https://api1.qoder.sh", ttl=60.0, now=1040.0)
+    _ord_all_demoted = P._order_gateway_hosts(_all4, now=1050.0)
+    _ord_recovered = P._order_gateway_hosts(_all4, now=1065.0)
+    check("host demotion preserves healthy order, falls back to earliest-expiry when all demoted, and recovers on TTL expiry",
+          _ord_demoted == ["https://api3.qoder.sh", "https://api2.qoder.sh", "https://api1.qoder.sh", "https://api.qoder.sh"]
+          and _ord_all_demoted == ["https://api.qoder.sh", "https://api3.qoder.sh", "https://api2.qoder.sh", "https://api1.qoder.sh"]
+          and _ord_recovered[0] == "https://api.qoder.sh",
+          (_ord_demoted, _ord_all_demoted, _ord_recovered))
+finally:
+    P._reset_gateway_host_health()
 
 # Real http_json DNS retry: fails once with gaierror, succeeds on attempt 2; SSRF rejected immediately
 _hj_calls = [0]
