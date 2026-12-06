@@ -38,7 +38,10 @@ from collections import OrderedDict
 _TRUTHY = ("1", "true", "yes", "on")
 
 _LOCK = threading.Lock()
+_LIFECYCLE_LOCK = threading.Lock()
 _ENTRIES = OrderedDict()   # session_id -> entry；LRU，尾部最新
+_ENTRY_GEN = 0             # 单调递增代际，用于区分在飞保温期间被替换/淘汰的条目
+_LOOP_GEN = 0              # 后台巡检线程代际，防止 stop_loop/start_loop 竞态
 _SENDER = None             # callable(entry) -> usage dict；失败抛异常
 _STOP = threading.Event()
 _THREAD = None
@@ -95,22 +98,29 @@ def observe(payload, session_id, account_uid, realm, model):
     往返做一次深拷贝，之后无论网关/客户端怎么改它，保温用的都是登记时的
     快照——前缀稳定性由快照保证。
     """
+    global _ENTRY_GEN
     if not enabled() or not session_id:
         return False
     try:
         stored = json.loads(json.dumps(payload, ensure_ascii=False))
     except (TypeError, ValueError):
         return False
-    entry = {
-        "payload": stored,
-        "session_id": str(session_id),
-        "account_uid": str(account_uid or ""),
-        "realm": str(realm or ""),
-        "model": str(model or ""),
-        "at": time.time(),
-        "pings": 0,
-    }
+    ts = time.time()
     with _LOCK:
+        _ENTRY_GEN += 1
+        entry = {
+            "payload": stored,
+            "session_id": str(session_id),
+            "account_uid": str(account_uid or ""),
+            "realm": str(realm or ""),
+            "model": str(model or ""),
+            "at": ts,
+            "last_real_at": ts,
+            "last_ping_at": 0.0,
+            "pings": 0,
+            "gen": _ENTRY_GEN,
+            "inflight": False,
+        }
         _ENTRIES.pop(entry["session_id"], None)
         _ENTRIES[entry["session_id"]] = entry
         _ENTRIES.move_to_end(entry["session_id"])
@@ -130,8 +140,10 @@ def status():
     with _LOCK:
         now = time.time()
         out = [{"session_id": sid[:16], "account": e["account_uid"][:8],
-                "model": e["model"], "idle_s": round(now - e["at"], 1),
-                "pings": e["pings"]}
+                "model": e["model"],
+                "idle_s": round(now - e.get("last_real_at", e["at"]), 1),
+                "pings": e["pings"],
+                "inflight": bool(e.get("inflight"))}
                for sid, e in _ENTRIES.items()]
         return {"enabled": enabled(), "interval_s": interval(),
                 "max_age_s": max_age(), "max_convs": max_convs(),
@@ -143,7 +155,8 @@ def tick(now=None):
 
     返回 {"sent", "failed", "stale"}。sender 异常视为该会话不可保温
     （账号下线/上游拒绝）——淘汰它，下一发真实请求会重新登记。
-    网络发送在释放 _LOCK 之后执行，避免保温请求阻塞正常流量的 observe()。
+    网络发送在释放 _LOCK 之后执行，避免保温请求阻塞正常流量的 observe()；
+    条目发送期间留在表内并标记 inflight+gen，避免被 drop/替换/LRU 淘汰后复活或挤掉新会话。
     """
     now = time.time() if now is None else now
     sent = failed = stale = 0
@@ -152,57 +165,56 @@ def tick(now=None):
         sender = _SENDER
         iv = interval()
         ma = max_age()
-        due = []
+        stale_sids = []
         for sid, e in _ENTRIES.items():
-            age = now - e["at"]
-            if age >= ma:
-                due.append((sid, "stale"))
-            elif age >= iv and sender is not None:
-                due.append((sid, "ping"))
-        for sid, action in due:
-            e = _ENTRIES.pop(sid, None)   # 先摘下：成功放回，失败即淘汰
-            if e is None:
+            if e.get("inflight"):
                 continue
-            if action == "stale":
+            real_at = e.get("last_real_at", e["at"])
+            last_act = max(real_at, float(e.get("last_ping_at") or 0.0))
+            if now - real_at >= ma:
+                stale_sids.append(sid)
+            elif now - last_act >= iv and sender is not None:
+                e["inflight"] = True
+                to_ping.append((sid, e.get("gen"), dict(e)))
+        for sid in stale_sids:
+            if _ENTRIES.pop(sid, None) is not None:
                 stale += 1
-                continue
-            if now - e["at"] < iv:
-                _ENTRIES[sid] = e
-                _ENTRIES.move_to_end(sid)
-                continue
-            to_ping.append((sid, e, dict(e)))
         if stale:
             _STATS["stale_drops"] += stale
 
-    succeeded = []
-    for sid, orig, snapshot in to_ping:
+    results = []
+    for sid, gen, snapshot in to_ping:
         try:
             sender(snapshot)
+            results.append((sid, gen, True))
+            sent += 1
         except Exception:
+            results.append((sid, gen, False))
             failed += 1
-            continue
-        succeeded.append((sid, orig))
-        sent += 1
 
-    if sent or failed:
+    if results:
         with _LOCK:
-            mc = max_convs()
-            for sid, orig in succeeded:
-                # 若保温期间真实请求已重新登记更新版本，保留更新后的 entry
-                if sid not in _ENTRIES:
-                    orig["at"] = now
-                    orig["pings"] += 1
-                    _ENTRIES[sid] = orig
-                    _ENTRIES.move_to_end(sid)
-            while len(_ENTRIES) > mc:
-                _ENTRIES.popitem(last=False)
+            for sid, gen, ok in results:
+                cur = _ENTRIES.get(sid)
+                # 条目已被 drop、被 LRU 淘汰或被更新的真实请求替换：绝不回填，也不误删新条目。
+                if cur is None or cur.get("gen") != gen:
+                    continue
+                if ok:
+                    cur["inflight"] = False
+                    cur["last_ping_at"] = now
+                    cur["at"] = now
+                    cur["pings"] = cur.get("pings", 0) + 1
+                else:
+                    _ENTRIES.pop(sid, None)
             _STATS["pings_sent"] += sent
             _STATS["pings_failed"] += failed
     return {"sent": sent, "failed": failed, "stale": stale}
 
 
-def _loop():
-    while not _STOP.wait(20.0):
+def _loop(stop_ev, gen):
+    while not stop_ev.wait(20.0):
+        if gen != _LOOP_GEN:
+            break
         try:
             tick()
         except Exception:
@@ -210,17 +222,30 @@ def _loop():
 
 
 def start_loop():
-    """启动后台巡检线程（幂等）。"""
-    global _THREAD
-    if _THREAD is not None and _THREAD.is_alive():
-        return _THREAD
-    _STOP.clear()
-    _THREAD = threading.Thread(target=_loop, name="qd-cache-keepalive",
-                               daemon=True)
-    _THREAD.start()
-    return _THREAD
+    """启动后台巡检线程（幂等、并发安全，支持 stop_loop 后立即重启）。"""
+    global _THREAD, _STOP, _LOOP_GEN
+    with _LIFECYCLE_LOCK:
+        if _THREAD is not None and _THREAD.is_alive() and not _STOP.is_set():
+            return _THREAD
+        _STOP.set()
+        stop_ev = threading.Event()
+        _STOP = stop_ev
+        _LOOP_GEN += 1
+        gen = _LOOP_GEN
+        th = threading.Thread(
+            target=_loop, args=(stop_ev, gen),
+            name="qd-cache-keepalive", daemon=True)
+        _THREAD = th
+        th.start()
+        return th
 
 
-def stop_loop():
-    """停掉后台线程（测试用）。"""
-    _STOP.set()
+def stop_loop(timeout=0.0):
+    """停掉后台线程。"""
+    global _LOOP_GEN
+    with _LIFECYCLE_LOCK:
+        _LOOP_GEN += 1
+        _STOP.set()
+        th = _THREAD
+    if timeout and timeout > 0 and th is not None and th.is_alive() and th is not threading.current_thread():
+        th.join(timeout=float(timeout))

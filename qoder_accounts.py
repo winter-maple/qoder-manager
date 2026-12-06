@@ -452,6 +452,53 @@ CLIENT_UA = "Go-http-client/2.0"
 LOGIN_TTL_SECONDS = 600
 # 账号文件写入锁（/tasks 并行刷新时多个字段各自 save，必须串行落盘）
 _SAVE_LOCK = threading.RLock()
+# 按稳定 UID 共享的运行期状态（刷新互斥锁、账号状态锁、并发租约表与条件变量）。
+# 账号被重导入、删除或 set_vpc() 替换快照后，同 UID 的新旧对象共享同一互斥边界，
+# 避免刷新锁与并发槽位被拆成两套；WeakValueDictionary 在全部引用释放后自动回收。
+_UID_RUNTIME_LOCK = threading.Lock()
+_UID_RUNTIME = weakref.WeakValueDictionary()
+
+
+class _UidRuntimeState(object):
+    __slots__ = (
+        "__weakref__",
+        "refresh_lock",
+        "state_lock",
+        "team_lock",
+        "team_cond",
+        "team_leases",
+        "team_soft_leases",
+        "team_leases_mono",
+        "team_soft_leases_mono",
+        "team_last_start",
+        "team_last_start_mono",
+        "team_client_ips",
+    )
+
+    def __init__(self):
+        self.refresh_lock = threading.Lock()
+        self.state_lock = threading.RLock()
+        self.team_lock = threading.RLock()
+        self.team_cond = threading.Condition(self.team_lock)
+        self.team_leases = {}
+        self.team_soft_leases = {}
+        self.team_leases_mono = {}
+        self.team_soft_leases_mono = {}
+        self.team_last_start = 0.0
+        self.team_last_start_mono = 0.0
+        self.team_client_ips = {}
+
+
+def _uid_runtime_for(uid):
+    key = str(uid or "").strip()
+    if not key:
+        return _UidRuntimeState()
+    with _UID_RUNTIME_LOCK:
+        state = _UID_RUNTIME.get(key)
+        if state is None:
+            state = _UidRuntimeState()
+            _UID_RUNTIME[key] = state
+        return state
 DEFAULT_USER_TYPE = "personal_professional_trial"
 
 # 业务端点（全部挂 openapi 基址，纯 Bearer，无 COSY 签名）
@@ -2219,8 +2266,9 @@ def validate_proxy_url(raw):
     合法取值：
       - 空串 / None       -> ("", "")，继承全局环境变量代理
       - "direct" / "none" -> ("direct", "")，显式直连（绕过全局环境变量代理）
-      - http://host:port 或 https://host:port（支持可选认证信息）
-    非法协议（如 stdlib 不支持的 socks5://）、缺主机、非法端口、空白控制字符一律拒绝。
+      - http://host:port（支持可选认证信息）
+    非法协议（含 https:// 与 socks5://，stdlib 无法先对代理建立 TLS，会导致
+    CONNECT 与代理凭据明文发送）、缺主机、非法端口、空白控制字符一律拒绝。
     """
     text = str(raw or "").strip()
     if not text:
@@ -2231,8 +2279,11 @@ def validate_proxy_url(raw):
         return text, "proxy URL must not contain whitespace or control characters"
     parsed = urllib.parse.urlsplit(text)
     scheme = (parsed.scheme or "").lower()
-    if scheme not in ("http", "https"):
-        return text, "unsupported proxy scheme %r (only http:// or https:// is supported)" % (scheme or "")
+    if scheme == "https":
+        return text, ("unsupported proxy scheme 'https' (stdlib sends CONNECT and "
+                      "proxy credentials in cleartext before TLS; use http:// proxy instead)")
+    if scheme != "http":
+        return text, "unsupported proxy scheme %r (only http:// is supported)" % (scheme or "")
     if not parsed.hostname:
         return text, "proxy URL is missing hostname"
     try:
@@ -2297,6 +2348,27 @@ def account_proxy_scope(account):
     return _AccountProxyScope(account)
 
 
+def _validate_effective_proxy_map(proxies):
+    """Fail closed before opening any socket if a proxy map carries an unsupported scheme."""
+    for target_scheme, proxy_raw in (proxies or {}).items():
+        val = str(proxy_raw or "").strip()
+        if not val:
+            continue
+        parsed = urllib.parse.urlsplit(val if "://" in val else ("http://" + val))
+        pscheme = (parsed.scheme or "").lower()
+        if pscheme == "https":
+            raise urllib.error.URLError(
+                "unsupported proxy scheme 'https' for %s proxy "
+                "(stdlib sends CONNECT and proxy credentials in cleartext before TLS; "
+                "use http:// proxy instead)" % target_scheme
+            )
+        if pscheme != "http":
+            raise urllib.error.URLError(
+                "unsupported proxy scheme %r for %s proxy (only http:// is supported)"
+                % (pscheme or "", target_scheme)
+            )
+
+
 def _opener_for_request(*, follow_redirects=True, proxy_map=None):
     """每请求现建 opener：代理 = 显式 proxy_map > 账号线程作用域 > 全局环境变量（空 = 直连）。
 
@@ -2308,6 +2380,7 @@ def _opener_for_request(*, follow_redirects=True, proxy_map=None):
         proxies = effective_global_proxy_map() if scoped is None else dict(scoped)
     else:
         proxies = dict(proxy_map)
+    _validate_effective_proxy_map(proxies)
     redirects = _VpcRedirectHandler() if follow_redirects else _NoRedirectHandler()
     return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), redirects)
 
@@ -2444,13 +2517,10 @@ class Account(object):
         self.credits_refresh_failures = 0
         self.credits_refresh_next = 0.0
         # issue #56：团队/企业账号的自用保护（并发闸门 + 最小间隔 + 客户端统计）。
-        # 全部是**内存态**，不落盘，不影响凭证文件格式。
-        self._team_lock = threading.Lock()
-        self._team_cond = threading.Condition(self._team_lock)
-        self._refresh_lock = threading.Lock()
-        self.team_leases = {}
-        self.team_last_start = 0.0
-        self.team_client_ips = {}
+        # 全部绑定到按 UID 共享的 _UidRuntimeState（内存态、不落盘），
+        # 确保同 UID 重导入 / set_vpc 快照替换不会拆分刷新锁与并发租约边界。
+        self._uid_runtime = _uid_runtime_for(self.uid)
+        self._superseded = False
         # issue #40 后续：最近一次「上游返回全 0 退化体」的降级标记（面板显示 0*）
         self.credits_degraded = data.get("creditsDegraded") or None
         # ---- task-61：账号级预算护栏状态（默认全关；计数 None = 未知 -> fail-open）----
@@ -2534,53 +2604,162 @@ class Account(object):
         name = (urllib.parse.urlsplit(host).hostname or "").lower()
         return not name.endswith("." + VPC_DOMAIN_SUFFIX)
 
+    # -- 按 UID 共享的运行期锁与租约属性 ----------------------------------
+    def _ensure_uid_runtime(self):
+        rt = getattr(self, "_uid_runtime", None)
+        if rt is None:
+            rt = _uid_runtime_for(getattr(self, "uid", ""))
+            self._uid_runtime = rt
+        return rt
+
+    @property
+    def _refresh_lock(self):
+        return self._ensure_uid_runtime().refresh_lock
+
+    @_refresh_lock.setter
+    def _refresh_lock(self, value):
+        self._ensure_uid_runtime().refresh_lock = value
+
+    @property
+    def _state_lock(self):
+        return self._ensure_uid_runtime().state_lock
+
+    @property
+    def _team_lock(self):
+        return self._ensure_uid_runtime().team_lock
+
+    @_team_lock.setter
+    def _team_lock(self, value):
+        rt = self._ensure_uid_runtime()
+        rt.team_lock = value
+        rt.team_cond = threading.Condition(value) if value is not None else None
+
+    @property
+    def _team_cond(self):
+        return self._ensure_uid_runtime().team_cond
+
+    @_team_cond.setter
+    def _team_cond(self, value):
+        self._ensure_uid_runtime().team_cond = value
+
+    @property
+    def team_leases(self):
+        return self._ensure_uid_runtime().team_leases
+
+    @team_leases.setter
+    def team_leases(self, value):
+        rt = self._ensure_uid_runtime()
+        if isinstance(value, dict):
+            rt.team_leases.clear()
+            rt.team_leases.update(value)
+            for k in list(rt.team_leases_mono):
+                if k not in rt.team_leases:
+                    rt.team_leases_mono.pop(k, None)
+        else:
+            rt.team_leases = value
+
+    @property
+    def team_soft_leases(self):
+        return self._ensure_uid_runtime().team_soft_leases
+
+    @team_soft_leases.setter
+    def team_soft_leases(self, value):
+        rt = self._ensure_uid_runtime()
+        if isinstance(value, dict):
+            rt.team_soft_leases.clear()
+            rt.team_soft_leases.update(value)
+            for k in list(rt.team_soft_leases_mono):
+                if k not in rt.team_soft_leases:
+                    rt.team_soft_leases_mono.pop(k, None)
+        else:
+            rt.team_soft_leases = value
+
+    @property
+    def _team_leases_mono(self):
+        return self._ensure_uid_runtime().team_leases_mono
+
+    @property
+    def _team_soft_leases_mono(self):
+        return self._ensure_uid_runtime().team_soft_leases_mono
+
+    @property
+    def team_last_start(self):
+        return self._ensure_uid_runtime().team_last_start
+
+    @team_last_start.setter
+    def team_last_start(self, value):
+        self._ensure_uid_runtime().team_last_start = value
+
+    @property
+    def _team_last_start_mono(self):
+        return self._ensure_uid_runtime().team_last_start_mono
+
+    @_team_last_start_mono.setter
+    def _team_last_start_mono(self, value):
+        self._ensure_uid_runtime().team_last_start_mono = value
+
+    @property
+    def team_client_ips(self):
+        return self._ensure_uid_runtime().team_client_ips
+
+    @team_client_ips.setter
+    def team_client_ips(self, value):
+        rt = self._ensure_uid_runtime()
+        if isinstance(value, dict):
+            rt.team_client_ips.clear()
+            rt.team_client_ips.update(value)
+        else:
+            rt.team_client_ips = value
+
     def to_dict(self):
-        out = {
-            "uid": self.uid,
-            "nickname": self.nickname,
-            "group": self.group,
-            "domain": self.domain,
-            "realm": self.realm,
-            "vpcEndpoint": self.vpc_override,
-            "platform": self.platform,
-            "accessToken": self.access_token,
-            "refreshToken": self.refresh_token,
-            "personalToken": self.personal_token,
-            "expiresAt": self.expires_at,
-            "addedAt": self.added_at,
-            "source": self.source,
-            "enabled": self.enabled,
-            "lastError": self.last_error,
-            "cooldownUntil": self.cooldown_until,
-            "credits": self.credits,
-            "lastQuotaAnomaly": self.last_quota_anomaly,
-            "creditsDegraded": self.credits_degraded,
-            "plan": self.plan,
-            "lastCheckin": self.last_checkin,
-            "lastCreditsDelta": self.last_credits_delta,
-            "lastCreditsDeltaAt": self.last_credits_delta_at,
-            "checkinWhenDisabled": bool(self.checkin_when_disabled),
-            "campaignCodes": self.campaign_codes,
-            "campaignBlockedUntil": self.campaign_blocked_until,
-            "userType": self.user_type,
-            "organizationId": self.organization_id,
-            "organizationName": self.organization_name,
-            "note": self.note,
-        }
-        if self.organization_tags:
-            out["organizationTags"] = list(self.organization_tags)
-        if self.proxy_url:
-            out["proxyUrl"] = self.proxy_url
-        return out
+        with self._state_lock:
+            out = {
+                "uid": self.uid,
+                "nickname": self.nickname,
+                "group": self.group,
+                "domain": self.domain,
+                "realm": self.realm,
+                "vpcEndpoint": self.vpc_override,
+                "platform": self.platform,
+                "accessToken": self.access_token,
+                "refreshToken": self.refresh_token,
+                "personalToken": self.personal_token,
+                "expiresAt": self.expires_at,
+                "addedAt": self.added_at,
+                "source": self.source,
+                "enabled": self.enabled,
+                "lastError": self.last_error,
+                "cooldownUntil": self.cooldown_until,
+                "credits": self.credits,
+                "lastQuotaAnomaly": self.last_quota_anomaly,
+                "creditsDegraded": self.credits_degraded,
+                "plan": self.plan,
+                "lastCheckin": self.last_checkin,
+                "lastCreditsDelta": self.last_credits_delta,
+                "lastCreditsDeltaAt": self.last_credits_delta_at,
+                "checkinWhenDisabled": bool(self.checkin_when_disabled),
+                "campaignCodes": dict(self.campaign_codes or {}),
+                "campaignBlockedUntil": dict(self.campaign_blocked_until or {}),
+                "userType": self.user_type,
+                "organizationId": self.organization_id,
+                "organizationName": self.organization_name,
+                "note": self.note,
+            }
+            if self.organization_tags:
+                out["organizationTags"] = list(self.organization_tags)
+            if self.proxy_url:
+                out["proxyUrl"] = self.proxy_url
+            return out
 
     def set_proxy(self, raw):
         """设置并校验账号独立代理；非法时抛 ValueError（不修改原值）。"""
         norm, err = validate_proxy_url(raw)
         if err:
             raise ValueError(err)
-        self.proxy_url = norm
-        self.proxy_error = ""
-        return self.proxy_url
+        with self._state_lock:
+            self.proxy_url = norm
+            self.proxy_error = ""
+            return self.proxy_url
 
     def effective_proxy_map(self):
         """返回该账号生效的代理映射；配置非法时 fail-closed 抛错（绝不静默直连）。"""
@@ -2732,19 +2911,21 @@ class Account(object):
         tmp = base / (name + ".tmp")
         if not (path.is_relative_to(base) and tmp.is_relative_to(base)):
             raise ValueError("invalid path for account save")
-        payload = self.to_dict()
-        use_enc = encrypt_accounts_enabled() if encrypt is None else bool(encrypt)
-        if use_enc:
-            from qoder_sign import protect_secret_str
-            for field in ENCRYPTED_ACCOUNT_FIELDS:
-                val = payload.get(field)
-                if val:
-                    payload[field] = protect_secret_str(val)
-        # 并发保护：/tasks 面板接口会并行刷新同一账号的多个字段（credits/plan/…），
-        # 每个都可能触发 save；mkstemp 0600 原子建临时文件，避免 TOCTOU 与残缺 JSON。
+        # 并发保护：快照生成与加密全部移入 _SAVE_LOCK（配合 _state_lock 保证字段一致），
+        # 防止锁外构造的旧快照在取得锁后逻辑覆盖已落盘的新凭证或停用状态；
+        # 同时拒绝已失效（被删除/替换/VPC 取代）的旧对象写回磁盘。
         with _SAVE_LOCK:
             if getattr(self, "_superseded", False):
-                return str(path)  # obsolete refresh cannot overwrite endpoint edits
+                return str(path)  # obsolete/deleted account cannot overwrite disk state
+            with self._state_lock:
+                payload = self.to_dict()
+            use_enc = encrypt_accounts_enabled() if encrypt is None else bool(encrypt)
+            if use_enc:
+                from qoder_sign import protect_secret_str
+                for field in ENCRYPTED_ACCOUNT_FIELDS:
+                    val = payload.get(field)
+                    if val:
+                        payload[field] = protect_secret_str(val)
             fd, tmp_str = tempfile.mkstemp(prefix=name + ".", suffix=".tmp", dir=str(base))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -2760,12 +2941,16 @@ class Account(object):
                 except OSError:
                     pass
                 raise
-        self.path = str(path)
+            self.path = str(path)
         return self.path
 
     def delete(self):
-        if self.path and os.path.exists(self.path):
-            os.remove(self.path)
+        with _SAVE_LOCK:
+            self._superseded = True
+            target = self.path
+            self.path = None
+            if target and os.path.exists(target):
+                os.remove(target)
 
     # -- 健康与冷却 --------------------------------------------------------
     def ready(self, model=None, allow_refresh=True):
@@ -3256,6 +3441,8 @@ class Account(object):
             rlock = threading.Lock()
             self._refresh_lock = rlock
         with rlock:
+            if getattr(self, "_superseded", False):
+                return False
             if min_valid_secs and min_valid_secs > 0:
                 if not self.enabled:
                     return False
@@ -3278,7 +3465,8 @@ class Account(object):
                                     {"personal_token": self.personal_token}, kind="job"):
                     return True
             if not self.refresh_token and not self.personal_token:
-                self.last_error = "no refresh token; sign in again"
+                with self._state_lock:
+                    self.last_error = "no refresh token; sign in again"
             return False
 
     def _post_token(self, url, payload, kind):
@@ -3297,13 +3485,15 @@ class Account(object):
                 body = exc.read().decode("utf-8", "replace")
             except Exception:
                 body = ""
-            self.last_error = "refresh failed: HTTP %d %s" % (exc.code, body[:160])
-            if exc.code in (401, 403) and session_dead(body):
-                self.enabled = False
-                self.last_error = "session dead (TOKEN_EXPIRE): re-login required"
+            with self._state_lock:
+                self.last_error = "refresh failed: HTTP %d %s" % (exc.code, body[:160])
+                if exc.code in (401, 403) and session_dead(body):
+                    self.enabled = False
+                    self.last_error = "session dead (TOKEN_EXPIRE): re-login required"
             return False
         except Exception as exc:
-            self.last_error = "refresh failed: %s" % exc
+            with self._state_lock:
+                self.last_error = "refresh failed: %s" % exc
             return False
 
         if kind == "device":
@@ -3318,15 +3508,21 @@ class Account(object):
             else:
                 exp = self.expires_at
         if not token:
-            self.last_error = "refresh returned no token"
+            with self._state_lock:
+                self.last_error = "refresh returned no token"
             return False
-        self.access_token = token
-        self.refresh_token = refresh
-        self.expires_at = exp or self.expires_at
-        self.last_error = ""
-        self.cooldown_until = 0
-        if self.path and os.path.exists(os.path.dirname(self.path)):
-            self.save(os.path.dirname(self.path))
+        with _SAVE_LOCK:
+            if getattr(self, "_superseded", False):
+                return False
+            with self._state_lock:
+                self.access_token = token
+                self.refresh_token = refresh
+                self.expires_at = exp or self.expires_at
+                self.last_error = ""
+                self.cooldown_until = 0
+            target_dir = os.path.dirname(self.path) if self.path else ""
+            if target_dir and os.path.exists(target_dir):
+                self.save(target_dir)
         try:
             from qoder_sign import SESSIONS
             SESSIONS.invalidate(self.uid)   # 旧 COSY 会话携带旧 token，必须重建
@@ -4618,7 +4814,7 @@ class SessionAffinity(object):
     def __init__(self, ttl=7200, max_entries=5000):
         self.ttl = ttl
         self.max_entries = max_entries
-        self.bindings = {}
+        self.bindings = collections.OrderedDict()
         self._lock = threading.Lock()
 
     def get(self, key):
@@ -4629,20 +4825,38 @@ class SessionAffinity(object):
             if not entry:
                 return None
             uid, exp = entry
-            if time.time() > exp:
+            now = time.time()
+            if now > exp:
                 self.bindings.pop(key, None)
                 return None
-            self.bindings[key] = (uid, time.time() + self.ttl)
+            self.bindings[key] = (uid, now + self.ttl)
+            self.bindings.move_to_end(key)
             return uid
 
     def bind(self, key, uid):
         if not key or not uid:
             return
+        limit = int(self.max_entries or 0)
+        if limit <= 0:
+            return
         with self._lock:
-            if len(self.bindings) >= self.max_entries:
-                now = time.time()
-                self.bindings = {k: v for k, v in self.bindings.items() if v[1] > now}
-            self.bindings[key] = (uid, time.time() + self.ttl)
+            now = time.time()
+            if key in self.bindings:
+                self.bindings[key] = (uid, now + self.ttl)
+                self.bindings.move_to_end(key)
+                return
+            if len(self.bindings) >= limit:
+                # 先从最久未用端清理已过期项，仍满时按 LRU 淘汰最旧项以严格守住硬上限。
+                while self.bindings:
+                    _, oldest_v = next(iter(self.bindings.items()))
+                    if oldest_v[1] <= now:
+                        self.bindings.popitem(last=False)
+                    else:
+                        break
+                while len(self.bindings) >= limit:
+                    self.bindings.popitem(last=False)
+            self.bindings[key] = (uid, now + self.ttl)
+            self.bindings.move_to_end(key)
 
     def unbind(self, key):
         if not key:
@@ -4999,29 +5213,46 @@ class AccountPool(object):
         return None
 
     def add(self, account):
+        replaced = False
         with self._lock:
             existing = self.get(account.uid)
             if existing is not None:
                 if existing.realm_config()["domain"] != account.realm_config()["domain"]:
                     raise ValueError("account uid already belongs to a different endpoint; use a distinct uid")
-                account.added_at = existing.added_at
-                account.path = existing.path
-                if not account.credits and existing.credits:
-                    account.credits = existing.credits
-                if not account.plan and existing.plan:
-                    account.plan = existing.plan
-                if not account.last_checkin and existing.last_checkin:
-                    account.last_checkin = existing.last_checkin
-                if not account.personal_token and existing.personal_token:
-                    account.personal_token = existing.personal_token
-                if not account.proxy_url and existing.proxy_url:
-                    account.proxy_url = existing.proxy_url
-                    account.proxy_error = existing.proxy_error
-                self.accounts[self.accounts.index(existing)] = account
+                with existing._state_lock:
+                    account.added_at = existing.added_at
+                    account.path = existing.path
+                    if not account.credits and existing.credits:
+                        account.credits = existing.credits
+                    if not account.plan and existing.plan:
+                        account.plan = existing.plan
+                    if not account.last_checkin and existing.last_checkin:
+                        account.last_checkin = existing.last_checkin
+                    if not account.personal_token and existing.personal_token:
+                        account.personal_token = existing.personal_token
+                    if not account.proxy_url and existing.proxy_url:
+                        account.proxy_url = existing.proxy_url
+                        account.proxy_error = existing.proxy_error
+                with _SAVE_LOCK:
+                    account._superseded = False
+                    account.save(self.dir)
+                    if existing is not account:
+                        existing._superseded = True
+                        existing.path = None
+                        replaced = True
+                    self.accounts[self.accounts.index(existing)] = account
             else:
-                self.accounts.append(account)
-            account.save(self.dir)
-            return account
+                with _SAVE_LOCK:
+                    account._superseded = False
+                    account.save(self.dir)
+                    self.accounts.append(account)
+        if replaced:
+            try:
+                from qoder_sign import SESSIONS
+                SESSIONS.invalidate(account.uid)
+            except Exception:
+                pass
+        return account
 
     def remove(self, uid):
         with self._lock:
@@ -5030,7 +5261,12 @@ class AccountPool(object):
                 return False
             account.delete()
             self.accounts.remove(account)
-            return True
+        try:
+            from qoder_sign import SESSIONS
+            SESSIONS.invalidate(uid)
+        except Exception:
+            pass
+        return True
 
     # -- 限额护栏（task-61）------------------------------------------------
     def apply_quota_limits(self, limits=None, usage=None, free_models=None):
@@ -5345,43 +5581,61 @@ class AccountPool(object):
             return candidates[0] if candidates else None
 
     def set_enabled(self, uid, enabled):
-        account = self.get(uid)
-        if account is None:
-            return None
-        account.enabled = bool(enabled)
-        if enabled:
-            account.clear_error()
-        account.save(self.dir)
-        return account.public()
+        with self._lock:
+            account = self.get(uid)
+            if account is None:
+                return None
+            with _SAVE_LOCK:
+                with account._state_lock:
+                    account.enabled = bool(enabled)
+                    if enabled:
+                        account.clear_error()
+                account.save(self.dir)
+            return account.public()
 
     def set_vpc(self, uid, value):
-        """Publish a snapshot so in-flight requests keep their original endpoint."""
+        """Publish a snapshot so in-flight requests keep their original endpoint.
+
+        Serializes with the account's refresh lock (acquired BEFORE pool._lock to
+        preserve strict lock order: _refresh_lock -> pool._lock -> _SAVE_LOCK ->
+        _state_lock) so an in-flight token rotation never commits to a superseded
+        snapshot and gets dropped.
+        """
         override = normalize_vpc_override(value)
         with self._lock:
             existing = self.get(uid)
             if existing is None:
                 return None
             realm_config_for(existing.realm, override)
-            data = existing.to_dict()
-            data["vpcEndpoint"] = override
-            validated = Account(data, existing.path)
-            replacement = copy.copy(existing)
-            replacement.vpc_override = validated.vpc_override
-            replacement.vpc_endpoint = validated.vpc_endpoint
-            replacement.vpc_source = validated.vpc_source
-            replacement.domain = validated.domain
-            with _VPC_LOCK:
-                _VPC_ACCOUNTS.add(replacement)
-            if existing.realm_config()["domain"] != replacement.realm_config()["domain"]:
-                replacement.credits = replacement.plan = None
-                replacement.last_checkin = ""
-                replacement.last_error = ""
-                replacement.cooldown_until = 0
-            with _SAVE_LOCK:
-                replacement.save(self.dir)
-                existing._superseded = True
-                existing.path = None
-                self.accounts[self.accounts.index(existing)] = replacement
+            rlock = existing._refresh_lock
+        with rlock:
+            with self._lock:
+                existing = self.get(uid)
+                if existing is None:
+                    return None
+                realm_config_for(existing.realm, override)
+                with existing._state_lock:
+                    data = existing.to_dict()
+                    data["vpcEndpoint"] = override
+                    validated = Account(data, existing.path)
+                    replacement = copy.copy(existing)
+                    replacement._superseded = False
+                    replacement.vpc_override = validated.vpc_override
+                    replacement.vpc_endpoint = validated.vpc_endpoint
+                    replacement.vpc_source = validated.vpc_source
+                    replacement.domain = validated.domain
+                    if existing.realm_config()["domain"] != replacement.realm_config()["domain"]:
+                        replacement.credits = replacement.plan = None
+                        replacement.last_checkin = ""
+                        replacement.last_error = ""
+                        replacement.cooldown_until = 0
+                with _VPC_LOCK:
+                    _VPC_ACCOUNTS.add(replacement)
+                with _SAVE_LOCK:
+                    replacement.save(self.dir)
+                    existing._superseded = True
+                    existing.path = None
+                    self.accounts[self.accounts.index(existing)] = replacement
             from qoder_sign import SESSIONS
             SESSIONS.invalidate(uid)
             return replacement.public()
@@ -5391,10 +5645,12 @@ class AccountPool(object):
             for account in self.accounts:
                 if realm and account.realm != realm:
                     continue
-                account.enabled = bool(enabled)
-                if enabled:
-                    account.clear_error()
-                account.save(self.dir)
+                with _SAVE_LOCK:
+                    with account._state_lock:
+                        account.enabled = bool(enabled)
+                        if enabled:
+                            account.clear_error()
+                    account.save(self.dir)
 
     # -- 导入 / 导出 -------------------------------------------------------
     def preview_import_rows(self, rows, realm=None, overwrite=False, group=None):

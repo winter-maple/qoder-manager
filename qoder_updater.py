@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -279,16 +280,102 @@ def _read_version(path):
     return ""
 
 
+_PROTECTED_TOP_LOWER = {p.lower() for p in PROTECTED_TOP}
+
+
+def _is_link_or_reparse(path):
+    """True when path is a symlink or (on Windows) a junction / reparse point."""
+    try:
+        if os.path.islink(path):
+            return True
+    except OSError:
+        return False
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            if isjunction(path):
+                return True
+        except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _validate_update_target(root, rel_path):
+    """Validate that root/rel_path stays inside install root and never traverses links."""
+    rel = str(rel_path or "")
+    if not rel or "\\" in rel or rel.startswith("/") or os.path.isabs(rel):
+        raise RuntimeError("invalid update target path: %r" % (rel,))
+    parts = rel.split("/")
+    if any(seg in ("", ".", "..") or ":" in seg for seg in parts):
+        raise RuntimeError("unsafe update target path: %r" % (rel,))
+    if parts[0] in PROTECTED_TOP or parts[0].lower() in _PROTECTED_TOP_LOWER:
+        raise RuntimeError("refusing to update protected path: %s" % rel)
+
+    root_real = os.path.realpath(root)
+    cur = root
+    for idx, seg in enumerate(parts):
+        cur = os.path.join(cur, seg)
+        if os.path.lexists(cur):
+            if _is_link_or_reparse(cur):
+                raise RuntimeError("refusing to update through symlink/junction: %s" % rel)
+            is_last = (idx == len(parts) - 1)
+            if is_last and os.path.isdir(cur):
+                raise RuntimeError("update target is a directory: %s" % rel)
+            if not is_last and not os.path.isdir(cur):
+                raise RuntimeError("update target parent is not a directory: %s" % rel)
+
+    dst = os.path.join(root, *parts)
+    dst_real = os.path.realpath(dst)
+    try:
+        common = os.path.commonpath([root_real, dst_real])
+    except ValueError:
+        common = ""
+    if common != root_real or dst_real == root_real:
+        raise RuntimeError("update target escapes install directory: %s" % rel)
+    resolved_rel = os.path.relpath(dst_real, root_real).replace("\\", "/")
+    resolved_top = resolved_rel.split("/")[0]
+    if resolved_top in PROTECTED_TOP or resolved_top.lower() in _PROTECTED_TOP_LOWER:
+        raise RuntimeError("update target resolves into protected directory: %s" % rel)
+    return dst
+
+
+def _atomic_copy(src, dst):
+    """Copy src to dst via a same-directory temp file + os.replace (never writes through links)."""
+    parent = os.path.dirname(dst)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".qd-upd-", suffix=".tmp", dir=parent)
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, dst)
+    finally:
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def plan_update(release_root, root=None):
     """列出会被替换的文件（相对路径），跳过保护路径与非代码文件。"""
     out = []
     for dirpath, dirnames, filenames in os.walk(release_root):
         dirnames[:] = [d for d in dirnames if d not in PROTECTED_TOP
-                       and not d.startswith(".tmp")]
+                       and not d.startswith(".tmp")
+                       and not _is_link_or_reparse(os.path.join(dirpath, d))]
         for name in filenames:
             if name.startswith(".tmp"):
                 continue
             full = os.path.join(dirpath, name)
+            if _is_link_or_reparse(full):
+                continue
             rel = os.path.relpath(full, release_root).replace("\\", "/")
             if rel.split("/")[0] in PROTECTED_TOP:
                 continue
@@ -347,6 +434,8 @@ def apply_update(root, tag=None, progress=None, expected_sha256="", allow_unveri
     tmp = tempfile.mkdtemp(prefix="qd-update-")
     backup = ""
     replaced = []
+    existed_before = {}
+    created_dirs = []
     try:
         rel = latest_release()
         if tag:
@@ -383,24 +472,36 @@ def apply_update(root, tag=None, progress=None, expected_sha256="", allow_unveri
         files = plan_update(release_root, root)
         if not files:
             return {"ok": False, "error": "release contains no updatable files"}
+        # Pre-validate all target paths before creating backups or modifying files.
+        validated_targets = {}
+        for rel_path in files:
+            validated_targets[rel_path] = _validate_update_target(root, rel_path)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         backup = os.path.join(root, "backups",
                               "update-%s-%s" % (cur or "unknown", stamp))
         say("backing up %d files -> %s" % (len(files), backup))
         for rel_path in files:
-            src_old = os.path.join(root, rel_path)
+            src_old = _validate_update_target(root, rel_path)
             if not os.path.isfile(src_old):
+                existed_before[rel_path] = False
                 continue
-            dst = os.path.join(backup, rel_path)
+            existed_before[rel_path] = True
+            dst = os.path.join(backup, *rel_path.split("/"))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src_old, dst)
         say("replacing")
         for rel_path in files:
-            src = os.path.join(release_root, rel_path)
-            dst = os.path.join(root, rel_path)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            src = os.path.join(release_root, *rel_path.split("/"))
+            dst = _validate_update_target(root, rel_path)
+            # Track newly created parent directories so rollback leaves no stray dirs.
+            cur_dir = root
+            for seg in rel_path.split("/")[:-1]:
+                cur_dir = os.path.join(cur_dir, seg)
+                if not os.path.lexists(cur_dir):
+                    os.mkdir(cur_dir)
+                    created_dirs.append(cur_dir)
             replaced.append(rel_path)
-            shutil.copy2(src, dst)
+            _atomic_copy(src, dst)
         new_ver = _read_version(os.path.join(root, "qoder_proxy.py"))
         if _version_tuple(new_ver) != _version_tuple(rel["version"]):
             raise RuntimeError("post-update version mismatch: %s" % new_ver)
@@ -410,17 +511,38 @@ def apply_update(root, tag=None, progress=None, expected_sha256="", allow_unveri
                 "backup": backup}
     except Exception as exc:
         _log("update failed: %s" % exc, level="ERROR")
-        if replaced and backup and os.path.isdir(backup):
+        rollback_errors = []
+        did_rollback = False
+        if replaced:
             say("rolling back %d files" % len(replaced))
-            for rel_path in replaced:
-                src = os.path.join(backup, rel_path)
-                if os.path.isfile(src):
+            for rel_path in reversed(replaced):
+                dst = os.path.join(root, *rel_path.split("/"))
+                if existed_before.get(rel_path):
+                    src = os.path.join(backup, *rel_path.split("/")) if backup else ""
+                    if src and os.path.isfile(src):
+                        try:
+                            _validate_update_target(root, rel_path)
+                            _atomic_copy(src, dst)
+                        except Exception as rb_exc:
+                            rollback_errors.append("%s: %s" % (rel_path, rb_exc))
+                    else:
+                        rollback_errors.append("%s: backup file missing" % rel_path)
+                else:
                     try:
-                        shutil.copy2(src, os.path.join(root, rel_path))
-                    except Exception:
-                        pass
-        return {"ok": False, "error": str(exc)[:300],
-                "rolled_back": bool(replaced and backup)}
+                        if os.path.lexists(dst):
+                            os.unlink(dst)
+                    except Exception as rb_exc:
+                        rollback_errors.append("%s: %s" % (rel_path, rb_exc))
+            for d in reversed(created_dirs):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    pass
+            did_rollback = len(rollback_errors) == 0
+        out = {"ok": False, "error": str(exc)[:300], "rolled_back": did_rollback}
+        if rollback_errors:
+            out["rollback_errors"] = rollback_errors
+        return out
     finally:
         with _LOCK:
             _STATE["running"] = False

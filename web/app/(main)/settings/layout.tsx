@@ -84,6 +84,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   const [webTools, setWebTools] = useState(false);
   const [toolEchoMode, setToolEchoMode] = useState('__default__');
   const [anthropicThinking, setAnthropicThinking] = useState('__default__');
+  const [teamMaxConcurrency, setTeamMaxConcurrency] = useState('');
   const [bannedModels, setBannedModels] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -98,6 +99,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   const webToolsEnv = String(cfg.web_tools_enabled_env || '').trim();
   const toolEchoModeEnv = String(cfg.tool_echo_mode_env || '').trim();
   const anthropicThinkingEnv = String(cfg.anthropic_thinking_env || '').trim();
+  const teamMaxConcurrencyEnv = String(cfg.team_max_concurrency_env || '').trim();
+  const effectiveTeamConcurrency = Number(cfg.team_max_concurrency || 1);
 
   // Password change state
   const [curPwd, setCurPwd] = useState('');
@@ -120,6 +123,12 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     setToolEchoMode(teSetting === 'strict' || teSetting === 'lenient' ? teSetting : '__default__');
     const atSetting = String(raw.anthropic_thinking_setting ?? '').trim().toLowerCase();
     setAnthropicThinking(atSetting === 'empty' || atSetting === 'off' ? atSetting : '__default__');
+    const concSetting = raw.team_max_concurrency_setting;
+    setTeamMaxConcurrency(
+      typeof concSetting === 'number' && Number.isFinite(concSetting) && concSetting >= 1
+        ? String(Math.trunc(concSetting))
+        : '',
+    );
     const bm = raw.banned_models;
     setBannedModels(Array.isArray(bm) ? bm.join('\n') : String(bm || ''));
   }, [values.qoder]);
@@ -182,11 +191,26 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   }
 
   async function saveGatewaySettings() {
+    const concRaw = teamMaxConcurrency.trim();
+    let concPayload: number = 0;
+    if (concRaw !== '') {
+      if (!/^\d+$/.test(concRaw)) {
+        notify.warn('单账号并发上限必须为 1–16 的整数（留空则跟随环境变量/默认）');
+        return;
+      }
+      const parsed = Number(concRaw);
+      if (parsed < 1 || parsed > 16) {
+        notify.warn('单账号并发上限范围应为 1–16（留空则恢复跟随环境变量/默认）');
+        return;
+      }
+      concPayload = parsed;
+    }
     setSaving(true);
     try {
       const payload: Record<string, unknown> = {
         realm,
         omit_default_system_prompt: omitSysPrompt,
+        team_max_concurrency: concPayload,
         banned_models: bannedModels
           .split(/[\n,;]+/)
           .map((s) => s.trim())
@@ -347,7 +371,30 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   </Select>
                 </div>
 
-                <div className="flex flex-col justify-center gap-3 rounded-xl bg-background/60 p-3">
+                <div className="space-y-1.5">
+                  <Label className="text-xs text-muted-foreground">
+                    单账号并发上限
+                    <span className="ml-1.5 font-mono text-[10px] text-emerald-500">
+                      (当前生效：{effectiveTeamConcurrency}
+                      {teamMaxConcurrencyEnv ? ` · 环境变量=${teamMaxConcurrencyEnv}` : ''})
+                    </span>
+                  </Label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={16}
+                    step={1}
+                    value={teamMaxConcurrency}
+                    onChange={(e) => setTeamMaxConcurrency(e.target.value)}
+                    placeholder={`留空跟随环境变量/默认（当前 ${effectiveTeamConcurrency}）`}
+                    className="bg-background font-mono"
+                  />
+                  <p className="text-[11px] text-muted-foreground">
+                    限制单账号同时在飞请求数（1–16），保存后立即热生效，无需重启；留空则回退到 QD_TEAM_MAX_CONCURRENCY 或默认 1
+                  </p>
+                </div>
+
+                <div className="flex flex-col justify-center gap-3 rounded-xl bg-background/60 p-3 md:col-span-2">
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="text-xs font-medium">

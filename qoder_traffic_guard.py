@@ -16,6 +16,7 @@ import secrets
 import struct
 import threading
 import time
+import weakref
 
 _SYS_RAND = secrets.SystemRandom()
 
@@ -257,22 +258,77 @@ class AdaptiveThrottle(object):
             }
 
 
-def touch_lease(account, lease_id, now=None):
-    """流式输出期间刷新租约心跳，防止长耗时请求被 600s 清理误回收。"""
+def _get_mono_map(account, attr):
+    m = getattr(account, attr, None)
+    if isinstance(m, dict):
+        return m
+    m = {}
+    try:
+        setattr(account, attr, m)
+    except Exception:
+        pass
+    return m
+
+
+def _prune_expired_locked(account, mono_now, wall_now, lease_ttl):
+    """在锁内原地清理过期租约（不替换字典对象，维持同 UID 共享引用）。
+
+    运行期租约统一按 monotonic 时钟判定 TTL，免疫系统墙钟前后跳变；
+    若遇到外部手工注入、缺少单调时间戳的条目，则安全回退到墙钟判定。
+    """
+    leases = getattr(account, "team_leases", None)
+    if not isinstance(leases, dict):
+        leases = {}
+        account.team_leases = leases
+    soft = getattr(account, "team_soft_leases", None)
+    if not isinstance(soft, dict):
+        soft = {}
+        account.team_soft_leases = soft
+    leases_mono = _get_mono_map(account, "_team_leases_mono")
+    soft_mono = _get_mono_map(account, "_team_soft_leases_mono")
+
+    for store, mono_store in ((leases, leases_mono), (soft, soft_mono)):
+        dead = []
+        for lid, wall_ts in list(store.items()):
+            m_ts = mono_store.get(lid)
+            if m_ts is not None:
+                if mono_now - m_ts >= lease_ttl:
+                    dead.append(lid)
+            else:
+                try:
+                    if wall_now - float(wall_ts) >= lease_ttl:
+                        dead.append(lid)
+                except (TypeError, ValueError):
+                    dead.append(lid)
+        for lid in dead:
+            store.pop(lid, None)
+            mono_store.pop(lid, None)
+        for lid in list(mono_store):
+            if lid not in store:
+                mono_store.pop(lid, None)
+    return leases, soft, leases_mono, soft_mono
+
+
+def touch_lease(account, lease_id, now=None, clock=None):
+    """刷新活跃租约心跳，防止长建流/长思考/读阻塞被 lease_ttl 清理误回收。"""
     if not lease_id or account is None:
         return False
     lock = getattr(account, "_team_lock", None)
     if lock is None:
         return False
-    ts = time.time() if now is None else float(now)
+    mono_fn = clock or time.monotonic
+    mono_ts = float(mono_fn()) if now is None else float(now)
+    wall_ts = time.time() if now is None else float(now)
     with lock:
         leases = getattr(account, "team_leases", None)
         if isinstance(leases, dict) and lease_id in leases:
-            leases[lease_id] = ts
+            leases[lease_id] = wall_ts
+            _get_mono_map(account, "_team_leases_mono")[lease_id] = mono_ts
             return True
         soft = getattr(account, "team_soft_leases", None)
         if isinstance(soft, dict) and lease_id in soft:
-            soft[lease_id] = ts
+            soft[lease_id] = wall_ts
+            _get_mono_map(account, "_team_soft_leases_mono")[lease_id] = mono_ts
             return True
     return False
 
@@ -309,6 +365,12 @@ def release_lease(account, lease_id):
             soft = getattr(account, "team_soft_leases", None)
             if isinstance(soft, dict):
                 soft.pop(lease_id, None)
+            leases_mono = getattr(account, "_team_leases_mono", None)
+            if isinstance(leases_mono, dict):
+                leases_mono.pop(lease_id, None)
+            soft_mono = getattr(account, "_team_soft_leases_mono", None)
+            if isinstance(soft_mono, dict):
+                soft_mono.pop(lease_id, None)
             cond.notify_all()
         return
     lock = getattr(account, "_team_lock", None)
@@ -321,12 +383,129 @@ def release_lease(account, lease_id):
         soft = getattr(account, "team_soft_leases", None)
         if isinstance(soft, dict):
             soft.pop(lease_id, None)
+        leases_mono = getattr(account, "_team_leases_mono", None)
+        if isinstance(leases_mono, dict):
+            leases_mono.pop(lease_id, None)
+        soft_mono = getattr(account, "_team_soft_leases_mono", None)
+        if isinstance(soft_mono, dict):
+            soft_mono.pop(lease_id, None)
+
+
+class _LeaseHeartbeater(object):
+    """全局单线程活跃租约心跳器（按需启停），覆盖建流、重试等待与静默读阻塞全过程。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._entries = {}      # token -> [account, lease_id, interval, next_due, clock]
+        self._finalizers = {}   # token -> weakref.finalize
+        self._next_token = 0
+        self._thread = None
+
+    def register(self, account, lease_id, interval=30.0, clock=None, owner=None):
+        if not lease_id or account is None or getattr(account, "_team_lock", None) is None:
+            return None
+        iv = max(0.02, float(interval or 30.0))
+        clk = clock or time.monotonic
+        with self._cond:
+            self._next_token += 1
+            token = self._next_token
+            self._entries[token] = [account, lease_id, iv, float(clk()) + iv, clk]
+            if owner is not None:
+                try:
+                    self._finalizers[token] = weakref.finalize(owner, self.unregister, token)
+                except TypeError:
+                    pass
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, name="qd-lease-heartbeat", daemon=True)
+                self._thread.start()
+            self._cond.notify_all()
+            return token
+
+    def bind_owner(self, token, owner):
+        if token is None or owner is None:
+            return
+        with self._cond:
+            if token not in self._entries:
+                return
+            old = self._finalizers.pop(token, None)
+            if old is not None:
+                old.detach()
+            try:
+                self._finalizers[token] = weakref.finalize(owner, self.unregister, token)
+            except TypeError:
+                pass
+
+    def unregister(self, token):
+        if token is None:
+            return
+        with self._cond:
+            self._entries.pop(token, None)
+            fin = self._finalizers.pop(token, None)
+            if fin is not None:
+                fin.detach()
+            self._cond.notify_all()
+
+    def _run(self):
+        while True:
+            due_items = []
+            with self._cond:
+                if not self._entries:
+                    self._cond.wait(timeout=30.0)
+                    if not self._entries:
+                        self._thread = None
+                        return
+                    continue
+                wait_s = None
+                for token, rec in list(self._entries.items()):
+                    account, lease_id, iv, next_due, clk = rec
+                    now = float(clk())
+                    rem = next_due - now
+                    if rem <= 0.0:
+                        due_items.append((token, account, lease_id, clk))
+                        rec[3] = now + iv
+                    elif wait_s is None or rem < wait_s:
+                        wait_s = rem
+                if not due_items:
+                    self._cond.wait(timeout=min(wait_s if wait_s is not None else 5.0, 5.0))
+                    continue
+            dead_tokens = []
+            for token, account, lease_id, clk in due_items:
+                try:
+                    alive = touch_lease(account, lease_id, clock=clk)
+                except Exception:
+                    alive = False
+                if not alive:
+                    dead_tokens.append(token)
+            if dead_tokens:
+                with self._cond:
+                    for token in dead_tokens:
+                        self._entries.pop(token, None)
+                        fin = self._finalizers.pop(token, None)
+                        if fin is not None:
+                            fin.detach()
+
+
+_HEARTBEATER = _LeaseHeartbeater()
+
+
+def register_heartbeat(account, lease_id, interval=30.0, clock=None, owner=None):
+    return _HEARTBEATER.register(account, lease_id, interval=interval, clock=clock, owner=owner)
+
+
+def bind_heartbeat_owner(token, owner):
+    _HEARTBEATER.bind_owner(token, owner)
+
+
+def unregister_heartbeat(token):
+    _HEARTBEATER.unregister(token)
 
 
 def acquire_lease(account, *, base_limit=1, base_gap=0.4, wait_secs=30.0,
                   soft_mult=2, lease_ttl=600.0, throttle=None,
-                  throttle_enabled=False, log_warn=None):
-    """获取单账号并发租约（支持心跳续租 + 自适应节流 + 有上限软放行）。
+                  throttle_enabled=False, log_warn=None, clock=None):
+    """获取单账号并发租约（单调时钟 TTL + 锁内最小间隔守卫 + 自适应节流 + 有上限软放行）。
 
     返回 (lease_id, is_soft)；当主租约与软放行硬上限均满时抛出 TrafficGuardRejected。
     """
@@ -335,75 +514,67 @@ def acquire_lease(account, *, base_limit=1, base_gap=0.4, wait_secs=30.0,
         throttle.effective_limits(base_limit, base_gap, enabled=throttle_enabled)
         if throttle is not None else (max(1, int(base_limit or 1)), max(0.0, float(base_gap or 0.0)))
     )
-    now = time.time()
-    lock = account._team_lock
-    with lock:
-        leases = getattr(account, "team_leases", None)
-        if not isinstance(leases, dict):
-            leases = {}
-            account.team_leases = leases
-        soft = getattr(account, "team_soft_leases", None)
-        if not isinstance(soft, dict):
-            soft = {}
-            account.team_soft_leases = soft
-        # 仅清理心跳超时（>lease_ttl）的泄漏租约；流式心跳刷新过的不会误回收
-        account.team_leases = {k: v for k, v in leases.items() if now - v < lease_ttl}
-        account.team_soft_leases = {k: v for k, v in soft.items() if now - v < lease_ttl}
-        last = float(getattr(account, "team_last_start", 0) or 0)
-
-    wait = max(0.0, last + eff_gap - now)
-    if wait > 0:
-        time.sleep(min(wait, 5.0) + true_random_uniform(0.0, 0.12))
-
-    deadline = time.time() + max(0.0, float(wait_secs))
+    mono_fn = clock or time.monotonic
+    mono_start = float(mono_fn())
+    slot_deadline = mono_start + max(0.0, float(wait_secs))
+    # 最小间隔在同一临界区内检查，即使 wait_secs=0 也会尊重 eff_gap（总上限 5s 防止极端配置卡死）
+    gap_deadline = max(
+        slot_deadline,
+        mono_start + min(max(0.0, eff_gap) * max(1, eff_limit) + 0.1, 5.0),
+    )
     cond = _get_team_cond(account)
-    if cond is not None:
-        with cond:
-            while True:
-                now = time.time()
-                account.team_leases = {k: v for k, v in account.team_leases.items() if now - v < lease_ttl}
-                account.team_soft_leases = {k: v for k, v in account.team_soft_leases.items() if now - v < lease_ttl}
-                if len(account.team_leases) < eff_limit:
-                    lid = uuid.uuid4().hex
-                    account.team_leases[lid] = now
-                    account.team_last_start = now
-                    return lid, False
-                remaining = deadline - now
-                if remaining <= 0:
-                    break
-                cond.wait(timeout=min(remaining, 0.5))
-    else:
-        while True:
-            now = time.time()
-            with lock:
-                account.team_leases = {k: v for k, v in account.team_leases.items() if now - v < lease_ttl}
-                account.team_soft_leases = {k: v for k, v in account.team_soft_leases.items() if now - v < lease_ttl}
-                if len(account.team_leases) < eff_limit:
-                    lid = uuid.uuid4().hex
-                    account.team_leases[lid] = now
-                    account.team_last_start = now
-                    return lid, False
-            if time.time() >= deadline:
-                break
-            time.sleep(0.05)
+    if cond is None:
+        cond = threading.Condition(account._team_lock)
 
-    # 等待超时：检查有上限的软放行配额（总并发上限 = eff_limit * soft_mult）
-    mult = max(0, int(soft_mult))
-    hard_cap = eff_limit * mult if mult > 1 else eff_limit
-    now = time.time()
-    with lock:
-        account.team_leases = {k: v for k, v in account.team_leases.items() if now - v < lease_ttl}
-        account.team_soft_leases = {k: v for k, v in account.team_soft_leases.items() if now - v < lease_ttl}
-        total_active = len(account.team_leases) + len(account.team_soft_leases)
+    warn_args = None
+    with cond:
+        while True:
+            mono_now = float(mono_fn())
+            wall_now = time.time()
+            leases, soft, leases_mono, soft_mono = _prune_expired_locked(
+                account, mono_now, wall_now, lease_ttl)
+            last_mono = float(getattr(account, "_team_last_start_mono", 0.0) or 0.0)
+            gap_rem = (last_mono + eff_gap - mono_now) if (last_mono > 0.0 and eff_gap > 0.0) else 0.0
+            if len(leases) < eff_limit:
+                if gap_rem <= 0.0 or mono_now >= gap_deadline:
+                    lid = uuid.uuid4().hex
+                    leases[lid] = wall_now
+                    leases_mono[lid] = mono_now
+                    account.team_last_start = wall_now
+                    account._team_last_start_mono = mono_now
+                    return lid, False
+                wait_for = min(gap_rem, max(0.001, gap_deadline - mono_now), 0.5)
+                cond.wait(timeout=wait_for)
+                continue
+            remaining = slot_deadline - mono_now
+            if remaining <= 0.0:
+                break
+            cond.wait(timeout=min(remaining, 0.5))
+
+        # 等待超时：检查有上限的软放行配额（总并发上限 = eff_limit * soft_mult）
+        mult = max(0, int(soft_mult))
+        hard_cap = eff_limit * mult if mult > 1 else eff_limit
+        mono_now = float(mono_fn())
+        wall_now = time.time()
+        leases, soft, leases_mono, soft_mono = _prune_expired_locked(
+            account, mono_now, wall_now, lease_ttl)
+        total_active = len(leases) + len(soft)
         if mult >= 2 and total_active < hard_cap:
             lid = "soft-" + uuid.uuid4().hex
-            account.team_soft_leases[lid] = now
-            account.team_last_start = now
-            if callable(log_warn):
-                log_warn("soft", eff_limit, total_active + 1, hard_cap)
-            return lid, True
-    if callable(log_warn):
-        log_warn("reject", eff_limit, total_active, hard_cap)
+            soft[lid] = wall_now
+            soft_mono[lid] = mono_now
+            account.team_last_start = wall_now
+            account._team_last_start_mono = mono_now
+            warn_args = ("soft", eff_limit, total_active + 1, hard_cap)
+            soft_result = (lid, True)
+        else:
+            warn_args = ("reject", eff_limit, total_active, hard_cap)
+            soft_result = None
+
+    if warn_args is not None and callable(log_warn):
+        log_warn(*warn_args)
+    if soft_result is not None:
+        return soft_result
     retry_after = max(2, int(round(max(eff_gap * 2.0, 3.0))))
     raise TrafficGuardRejected(
         retry_after=retry_after,

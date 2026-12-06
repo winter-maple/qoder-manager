@@ -113,31 +113,43 @@ def _model_entry_names(item):
     return names
 
 
-def _model_names_for_gate(model, realm=None):
-    """Expand a requested model string to itself + canonical catalog names (no network I/O)."""
+def _model_names_for_gate(model, realm=None, *, include_raw_on_resolve=True):
+    """Expand a requested model string to canonical catalog names (no network I/O).
+
+    When ``include_raw_on_resolve`` is False (used by allowlists), a request
+    that resolves to a known upstream key is authorized strictly by that key's
+    canonical catalog names and aliases — never by an attacker-chosen prefix
+    such as ``qwen/deepseek-v4-pro``.
+    """
     raw = str(model or "").strip()
     if not raw:
         return []
-    names = [raw]
-    seen = {raw.lower()}
     try:
         key = resolve_model_key(raw, realm=realm)
     except Exception:
         key = ""
-    if key and (qoder_catalog.is_known_upstream_key(key, realm)
-                or qoder_catalog.is_known_upstream_key(key)):
-        key_low = str(key).strip().lower()
+    is_known = bool(key and (qoder_catalog.is_known_upstream_key(key, realm)
+                             or qoder_catalog.is_known_upstream_key(key)))
+    names = []
+    seen = set()
+    if include_raw_on_resolve or not is_known:
+        names.append(raw)
+        seen.add(raw.lower())
+    if is_known:
+        key_s = str(key).strip()
+        key_low = key_s.lower()
         if key_low and key_low not in seen:
             seen.add(key_low)
-            names.append(str(key).strip())
+            names.append(key_s)
         try:
             meta = catalog_meta_for(key, realm=realm)
         except Exception:
             meta = {}
-        disp = str((meta or {}).get("name") or (meta or {}).get("display_name") or "").strip()
-        if disp and disp.lower() not in seen:
-            seen.add(disp.lower())
-            names.append(disp)
+        for field in ("id", "name", "display_name"):
+            val = str((meta or {}).get(field) or "").strip()
+            if val and val.lower() not in seen:
+                seen.add(val.lower())
+                names.append(val)
         for ak, av in qoder_catalog.MODEL_ALIASES.items():
             if av == key:
                 ak_s = str(ak or "").strip()
@@ -710,6 +722,8 @@ def _same_origin_request_ok(headers):
 _lock = threading.Lock()
 _login_lock = threading.Lock()
 _login_attempts = {}  # ip -> list of timestamp
+_login_in_flight = {}  # ip -> count of concurrent PBKDF2 checks in flight
+_LOGIN_GLOBAL_MAX_IN_FLIGHT = 16
 
 
 def _prune_login_attempts(now=None, window=60):
@@ -724,6 +738,41 @@ def _prune_login_attempts(now=None, window=60):
             _login_attempts[ip] = recent
         else:
             del _login_attempts[ip]
+
+
+def _reserve_login_slot(client_ip, now=None, limit=5, window=60):
+    """Atomically check rate limit AND reserve an in-flight verification slot.
+
+    Prevents concurrent bursts from bypassing the 5/min cap while PBKDF2 runs
+    outside _login_lock. Returns (allowed, wait_sec).
+    """
+    now = time.time() if now is None else now
+    with _login_lock:
+        _prune_login_attempts(now, window=window)
+        failed = _login_attempts.get(client_ip, [])
+        in_flight = _login_in_flight.get(client_ip, 0)
+        if len(failed) + in_flight >= limit:
+            wait_sec = max(1, int(window - (now - failed[0]))) if failed else 1
+            return False, wait_sec
+        if sum(_login_in_flight.values()) >= _LOGIN_GLOBAL_MAX_IN_FLIGHT:
+            return False, 1
+        _login_in_flight[client_ip] = in_flight + 1
+        return True, 0
+
+
+def _finish_login_slot(client_ip, succeeded, attempted_at=None, *, record_failure=True):
+    """Release a reserved login verification slot and record failure if needed."""
+    with _login_lock:
+        cur = _login_in_flight.get(client_ip, 0)
+        if cur <= 1:
+            _login_in_flight.pop(client_ip, None)
+        else:
+            _login_in_flight[client_ip] = cur - 1
+        if succeeded:
+            _login_attempts.pop(client_ip, None)
+        elif record_failure:
+            ts = time.time() if attempted_at is None else attempted_at
+            _login_attempts.setdefault(client_ip, []).append(ts)
 
 
 _models_cache = {"intl": {"at": 0.0, "data": None}, "cn": {"at": 0.0, "data": None}}
@@ -763,6 +812,8 @@ def auth_required():
         return True
     if qoder_settings.auth_disabled(ACCOUNTS_DIR):
         return False
+    if qoder_settings.api_keys_configured(ACCOUNTS_DIR):
+        return True
     if any(entry.get("enabled") for entry in configured_keys()):
         return True
     return bool(API_KEY)
@@ -2940,6 +2991,7 @@ def runtime_settings_view():
         "api_key_set_by_panel": API_KEY_FILE_SET,
         "api_key_masked": masked,
         "auth_required": auth_required(),
+        "cookie_secure": qoder_settings.cookie_secure(ACCOUNTS_DIR),
         "api_keys": keys,
         "network_auth_required": NETWORK_AUTH_REQUIRED,
         "omit_default_system_prompt": qoder_settings.omit_default_system_prompt(ACCOUNTS_DIR),
@@ -2961,6 +3013,10 @@ def runtime_settings_view():
         # issue #146：Anthropic thinking block 输出策略
         "anthropic_thinking": anthropic_thinking_mode(),
         "anthropic_thinking_env": (os.environ.get("QD_ANTHROPIC_THINKING") or "").strip().lower(),
+        # 单账号并发上限（面板热生效覆盖 > QD_TEAM_MAX_CONCURRENCY > 默认 1）
+        "team_max_concurrency": _team_max_concurrency(),
+        "team_max_concurrency_setting": qoder_settings.team_max_concurrency(ACCOUNTS_DIR),
+        "team_max_concurrency_env": qoder_settings.team_max_concurrency_env()[1],
         # issue #106：各模型上下文档（面板回显 + 客户端可查）
         "model_context": _model_context_snapshot(),
         "web_tools_rounds": WEB_TOOLS_MAX_ROUNDS,
@@ -9765,10 +9821,15 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     "(try %d/%d), reopening upstream"
                     % (exc.status, model, min(attempt + 1, _queue_budget()),
                        _queue_budget()), level="WARN", tag="chat")
+                # 一旦决定放弃当前上游并重开，必须先无条件关闭 cur（含原始 resp，
+                # 释放旧连接与团队并发租约），避免退避等待与重开期间自阻塞；外层关闭幂等。
+                try:
+                    cur.close()
+                except Exception:
+                    pass
                 time.sleep(_envelope_retry_wait(exc, attempt + 1))
                 if _is_image_conversion_timeout(exc.detail):
                     reopen_options["usage_ctx"] = usage_ctx
-                    cur.close()  # Release the original team lease before same-account reopen.
                 try:
                     new_resp, account, _ = open_upstream(
                         payload, session_key=session_key, target_realm=realm,
@@ -9779,11 +9840,6 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                         % str(reopen_exc)[:160], level="WARN", tag="chat")
                     # 以原信封错误进入既有处理路径（排队则转 429，issue #71）
                     raise _as_rate_limited_for_queue(exc, model)
-                if cur is not resp:
-                    try:
-                        cur.close()
-                    except Exception:
-                        pass
                 cur = new_resp
             except Exception as exc:
                 if attempt >= TRANSIENT_MAX_RETRIES or \
@@ -9793,6 +9849,10 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     "%s - reopening upstream"
                     % (model, attempt + 1, TRANSIENT_MAX_RETRIES + 1,
                        str(exc)[:120]), level="WARN", tag="chat")
+                try:
+                    cur.close()
+                except Exception:
+                    pass
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = open_upstream(
@@ -9802,11 +9862,6 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     log("reopen after transport error failed: %s"
                         % str(reopen_exc)[:160], level="WARN", tag="chat")
                     raise exc
-                if cur is not resp:
-                    try:
-                        cur.close()
-                    except Exception:
-                        pass
                 cur = new_resp
     finally:
         if cur is not resp:
@@ -9860,6 +9915,12 @@ def _team_guard_mode():
 
 
 def _team_max_concurrency():
+    try:
+        configured = qoder_settings.team_max_concurrency(ACCOUNTS_DIR)
+        if configured is not None:
+            return configured
+    except Exception:
+        pass
     try:
         return max(1, int(os.environ.get("QD_TEAM_MAX_CONCURRENCY") or 1))
     except Exception:
@@ -10047,15 +10108,22 @@ def _team_note_client(account):
 
 
 class _TeamLeaseResp(object):
-    """把响应包一层：流式迭代期间周期心跳续租，关闭/退出时释放租约（issue #56）。"""
+    """把响应包一层：流式迭代与读阻塞期间周期心跳续租，关闭/退出时释放租约（issue #56）。"""
 
     _HEARTBEAT_INTERVAL = 30.0
 
-    def __init__(self, resp, account, lease):
+    def __init__(self, resp, account, lease, heartbeat_token=None):
         self._resp = resp
         self._account = account
         self._lease = lease
         self._last_touch = time.monotonic()
+        self._closed = False
+        if heartbeat_token is not None:
+            self._hb_token = heartbeat_token
+            qoder_traffic_guard.bind_heartbeat_owner(heartbeat_token, self)
+        else:
+            self._hb_token = qoder_traffic_guard.register_heartbeat(
+                account, lease, interval=self._HEARTBEAT_INTERVAL, owner=self)
 
     def _maybe_touch(self):
         now = time.monotonic()
@@ -10079,6 +10147,13 @@ class _TeamLeaseResp(object):
         return False
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        hb_token = self._hb_token
+        self._hb_token = None
+        if hb_token is not None:
+            qoder_traffic_guard.unregister_heartbeat(hb_token)
         try:
             self._resp.close()
         finally:
@@ -10320,10 +10395,22 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
 
     # 额外 +2 次迭代预算：只供“短错误冷却等待续上”使用（正常轮换仍由
     # tried 集合自然终止）。
+    only_account_require_ready = bool(usage_ctx.get("_only_account_require_ready"))
     for _ in range(route_iteration_budget):
         if only_account is not None:
-            # issue #86：账号测试必须落在被点的那个号上，不能走会话粘性/轮询
-            account = only_account if only_account.uid not in tried else None
+            if only_account_require_ready:
+                # 缓存保活等非诊断指定账号入口：必须校验池内当前对象身份、启用状态与完整 ready(model) 护栏。
+                live = POOL.get(only_account.uid) if POOL is not None else only_account
+                if (live is not only_account
+                        or getattr(only_account, "_superseded", False)
+                        or not only_account.enabled
+                        or not only_account.ready(model=model, allow_refresh=True)):
+                    account = None
+                else:
+                    account = only_account if only_account.uid not in tried else None
+            else:
+                # issue #86：账号测试必须落在被点的那个号上，不能走会话粘性/轮询
+                account = only_account if only_account.uid not in tried else None
         else:
             if route_account_cap and len(tried) >= route_account_cap:
                 account = None
@@ -10339,7 +10426,9 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 waited_cool = False
                 usage_ctx["routing_round"] = route_round
                 continue
-            if not waited_cool and (not route_account_cap or len(tried) < route_account_cap):
+            if (not waited_cool
+                    and not (only_account is not None and only_account_require_ready)
+                    and (not route_account_cap or len(tried) < route_account_cap)):
                 wait = _short_error_cooldown_wait(realm, model,
                     exclude=tried, **({"allowed_uids": allowed_uids} if allowed_uids is not None else {}))
                 if wait > 0:
@@ -10383,6 +10472,12 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         _team_lease = _team_acquire(account, model)
         if _team_lease is None:
             _team_lease = _pop_pending_soft_lease(account)
+        # 租约心跳从拿到槽位即启动，覆盖建流、重试等待与首字前的全过程（避免长耗时建流被 600s 误回收）。
+        _lease_hb_token = (
+            qoder_traffic_guard.register_heartbeat(
+                account, _team_lease, interval=_TeamLeaseResp._HEARTBEAT_INTERVAL)
+            if _team_lease else None
+        )
         _lease_transferred = False
         try:
             _team_note_client(account)
@@ -10578,13 +10673,18 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     pass
                 if _team_lease:
                     # 关闭/退出时自动释放租约（handler 都走 with resp / resp.close）
-                    wrapped = _TeamLeaseResp(resp, account, _team_lease)
+                    wrapped = _TeamLeaseResp(
+                        resp, account, _team_lease, heartbeat_token=_lease_hb_token)
+                    _lease_hb_token = None
                     _lease_transferred = True
                     return wrapped, account, encoded
                 return resp, account, encoded
         finally:
             # 无论异常上抛（含 UpstreamQueued / _queue_probe_once）还是本轮失败，
             # 只要租约未移交给 _TeamLeaseResp，就必须归还，避免重试自锁。
+            if _lease_hb_token is not None and not _lease_transferred:
+                qoder_traffic_guard.unregister_heartbeat(_lease_hb_token)
+                _lease_hb_token = None
             if _team_lease is not None and not _lease_transferred:
                 _team_release(account, _team_lease)
                 _team_lease = None
@@ -10758,7 +10858,7 @@ def _upstream_stream_source(source):
         raise UpstreamStreamError("upstream stream read failed (%s)" % type(exc).__name__) from exc
 
 
-def sse_with_heartbeat(source, send, interval=None, idle_limit=None):
+def sse_with_heartbeat(source, send, interval=None, idle_limit=None, maxsize=None):
     """在等待上游数据的空档里发送 SSE 注释心跳（`: ping`），并原样转发数据。
 
     背景：`xhigh` 长上下文请求的上游首字延迟可达 40–71 秒（实测日志），
@@ -10770,10 +10870,12 @@ def sse_with_heartbeat(source, send, interval=None, idle_limit=None):
     send       : 发送函数（接收 bytes）
     interval   : 空闲多久发一次心跳（秒），默认 5（可用 QD_SSE_HEARTBEAT 覆盖）
     idle_limit : 单次等待上限（秒），默认 900；超过抛 TimeoutError
+    maxsize    : 有界队列容量（默认 64，可用 QD_SSE_QUEUE_MAXSIZE 覆盖），对慢客户端提供背压
 
-    读线程把上游数据放入队列，主线程只在“队列空闲”时补心跳，保证顺序与
+    读线程把上游数据放入有界队列，主线程只在“队列空闲”时补心跳，保证顺序与
     错误传播（上游状态异常保留；源读取异常统一标记，避免误判客户端断开）。
     """
+    raw_source = source
     source = _upstream_stream_source(source)
     if interval is None:
         try:
@@ -10787,42 +10889,84 @@ def sse_with_heartbeat(source, send, interval=None, idle_limit=None):
         return
     if idle_limit is None:
         idle_limit = 900.0
+    if maxsize is None:
+        try:
+            maxsize = int(os.environ.get("QD_SSE_QUEUE_MAXSIZE", "64") or 64)
+        except Exception:
+            maxsize = 64
+    maxsize = max(1, min(1024, int(maxsize)))
 
     import queue as _queue
     import threading as _threading
 
-    box = _queue.Queue()
+    box = _queue.Queue(maxsize=maxsize)
     done = object()
+    cancel = _threading.Event()
+
+    def _put_cancellable(val):
+        while not cancel.is_set():
+            try:
+                box.put(val, timeout=0.1)
+                return True
+            except _queue.Full:
+                continue
+        return False
+
+    def _close_iter(obj):
+        closer = getattr(obj, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
 
     def _reader():
         try:
             for item in source:
-                box.put(item)
+                if cancel.is_set():
+                    break
+                if not _put_cancellable(item):
+                    break
         except BaseException as exc:          # 上游错误/断连也要送主线程
-            box.put(exc)
+            if not cancel.is_set():
+                _put_cancellable(exc)
         finally:
-            box.put(done)
+            if cancel.is_set():
+                _close_iter(source)
+                _close_iter(raw_source)
+            else:
+                _put_cancellable(done)
 
     reader = _threading.Thread(target=_reader, daemon=True)
     reader.start()
 
     waited = 0.0
-    while True:
-        try:
-            item = box.get(timeout=interval)
-        except _queue.Empty:
-            send(b": ping\n\n")               # SSE 注释：客户端忽略
-            waited += interval
-            if waited >= idle_limit:
-                raise UpstreamStreamError(
-                    "upstream stream idle timeout after %.0fs" % waited)
-            continue
-        if item is done:
-            return
-        if isinstance(item, BaseException):
-            raise item
-        waited = 0.0
-        yield item
+    try:
+        while True:
+            try:
+                item = box.get(timeout=interval)
+            except _queue.Empty:
+                send(b": ping\n\n")               # SSE 注释：客户端忽略
+                waited += interval
+                if waited >= idle_limit:
+                    raise UpstreamStreamError(
+                        "upstream stream idle timeout after %.0fs" % waited)
+                continue
+            if item is done:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            waited = 0.0
+            yield item
+    finally:
+        cancel.set()
+        while True:
+            try:
+                box.get_nowait()
+            except _queue.Empty:
+                break
+        _close_iter(raw_source)
+        reader.join(timeout=1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -12935,7 +13079,7 @@ class Handler(BaseHTTPRequestHandler):
             return ""
         if not qoder_settings._clean_model_patterns(entry.get("models")):
             return ""
-        cands = _model_names_for_gate(model, realm=realm)
+        cands = _model_names_for_gate(model, realm=realm, include_raw_on_resolve=False)
         if cands and any(qoder_settings.key_allows_model(entry, cand) for cand in cands):
             return ""
         return key_model_message(entry, model)
@@ -12974,9 +13118,17 @@ class Handler(BaseHTTPRequestHandler):
             return blocked
         # Fail before opening a billed request, including web-tools/bridges.
         try:
-            resolve_request_model(model, realm=realm)
+            resolved = resolve_request_model(model, realm=realm)
         except ValueError as exc:
             return str(exc)
+        # Re-check permissions if an unknown model fell back (e.g. QD_UNKNOWN_MODEL=auto).
+        raw_str = str(model or "").strip()
+        if resolved and resolved.lower() != raw_str.lower():
+            blocked = (self._cross_realm_error(resolved, realm)
+                       or self._banned_model_error(resolved, realm)
+                       or self._key_model_error(resolved, realm))
+            if blocked:
+                return blocked
         return None
 
     def _apply_context_header(self, target):
@@ -14055,6 +14207,14 @@ class Handler(BaseHTTPRequestHandler):
                     ACCOUNTS_DIR, payload["identity_guard"])
             except OSError as exc:
                 return self._error(500, "save failed: %s" % exc)
+        if "team_max_concurrency" in payload:
+            try:
+                qoder_settings.set_team_max_concurrency(
+                    ACCOUNTS_DIR, payload["team_max_concurrency"])
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            except OSError as exc:
+                return self._error(500, "save failed: %s" % exc)
         if payload.get("restart_scheduler"):
             if SCHEDULER:
                 SCHEDULER.stop()
@@ -14074,26 +14234,24 @@ class Handler(BaseHTTPRequestHandler):
                                    "permission_error")
             client_ip = self.client_address[0]
             now = time.time()
-            with _login_lock:
-                _prune_login_attempts(now)
-                attempts = [t for t in _login_attempts.get(client_ip, [])
-                            if now - t < 60]
-                _login_attempts[client_ip] = attempts
-                if len(attempts) >= 5:
-                    wait_sec = int(60 - (now - attempts[0]))
-                    return self._error(429,
-                                       "too many login attempts, please wait %ds"
-                                       % max(1, wait_sec),
-                                       "rate_limit_error")
-            binding = qoder_settings.verified_panel_password_binding(ACCOUNTS_DIR, payload.get("password"))
+            allowed, wait_sec = _reserve_login_slot(client_ip, now)
+            if not allowed:
+                return self._error(429,
+                                   "too many login attempts, please wait %ds"
+                                   % max(1, wait_sec),
+                                   "rate_limit_error")
+            binding = ""
+            completed = False
+            try:
+                binding = qoder_settings.verified_panel_password_binding(
+                    ACCOUNTS_DIR, payload.get("password"))
+                completed = True
+            finally:
+                _finish_login_slot(client_ip, bool(binding), now, record_failure=completed)
             if not binding:
-                with _login_lock:
-                    _login_attempts.setdefault(client_ip, []).append(now)
                 time.sleep(0.5)   # 撞库缓解
                 return self._error(401, "invalid panel password",
                                    "invalid_request_error")
-            with _login_lock:
-                _login_attempts.pop(client_ip, None)
             return self._json(200, {"ok": True, "token": PANEL.create(binding),
                                     "using_default_password": False},
                               extra_headers={"Cache-Control": "no-store"})
@@ -14104,11 +14262,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._panel_ok():
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
-            # 退出登录不能只往内存黑名单里写一笔：那份 dict 重启即丢，已退出的
-            # token 会活到 TTL（7 天）结束——比改动前的「重启全清」更差。
-            # 直接换密钥：本 token 与其它浏览器的会话一起作废。本地单人面板无感，
-            # 多人/局域网场景反而更安全。
-            PANEL.revoke_all()
+            if PANEL.revoke_all() is False:
+                return self._error(500, "failed to persist session revocation",
+                                   "server_error")
             return self._json(200, {"ok": True})
         # 之后所有路由都要面板会话
         if not self._panel_ok():
@@ -14622,10 +14778,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": False, "msg": "调度器未初始化"})
         if path == "/scheduler/toggle":
             if SCHEDULER:
-                SCHEDULER.enabled = not SCHEDULER.enabled
-                SCHEDULER.log("用户切换调度器状态为: %s"
-                              % ("启用" if SCHEDULER.enabled else "暂停"))
-                return self._json(200, SCHEDULER.status())
+                return self._json(200, SCHEDULER.toggle())
             return self._json(200, {"ok": False, "msg": "调度器未初始化"})
         if path == "/logs/clear":
             clear_logs()
@@ -15892,6 +16045,12 @@ class Handler(BaseHTTPRequestHandler):
                                        min(attempts + 1, _queue_budget()),
                                        _queue_budget()),
                                     level="WARN", tag="chat")
+                                # 决定放弃当前上游后先无条件关闭 cur（含原始 upstream），
+                                # 立刻释放旧连接和并发租约，防止重试等待与重开期间自阻塞。
+                                try:
+                                    cur.close()
+                                except Exception:
+                                    pass
                                 if not self._wait_for_upstream_retry(
                                         _envelope_retry_wait(exc, attempts)):
                                     record_error(model, 499, "client disconnected while waiting in queue",
@@ -15899,8 +16058,6 @@ class Handler(BaseHTTPRequestHandler):
                                                  stream=True, account=account.uid if account else None,
                                                  key_id=self._key_id_for_usage())
                                     return
-                                if _is_image_conversion_timeout(exc.detail):
-                                    cur.close()  # Release team concurrency before reopening.
                                 try:
                                     # 必须用转换后的 chat 请求体重开：原始
                                     # Responses 体的会话在 input 字段里，而
@@ -15916,11 +16073,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:160], level="WARN")
                                     pump_exc = exc
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             # issue #71：排队耗尽 -> 先试另一区（同一模型、区域级排队），
@@ -15933,6 +16085,10 @@ class Handler(BaseHTTPRequestHandler):
                                     % _alt71, level="WARN", tag="chat")
                                 _switched71 = True
                                 try:
+                                    cur.close()
+                                except Exception:
+                                    pass
+                                try:
                                     cur2, account, _ = open_upstream(
                                         chat_req, session_key=session_key,
                                         target_realm=_alt71,
@@ -15942,11 +16098,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:120], level="WARN")
                                     pump_exc = _as_rate_limited_for_queue(exc, model)
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             pump_exc = _as_rate_limited_for_queue(exc, model)
@@ -16174,6 +16325,7 @@ class Handler(BaseHTTPRequestHandler):
             if hit is None:
                 return self._error(404, "account not found: %s" % uid,
                                    "invalid_request_error")
+            old_proxy = str(getattr(hit, "proxy_url", "") or "").strip()
             try:
                 hit.set_proxy(proxy_raw)
             except ValueError as exc:
@@ -16182,6 +16334,11 @@ class Handler(BaseHTTPRequestHandler):
                 hit.save(ACCOUNTS_DIR)
             except Exception as exc:
                 return self._error(500, "save failed: %s" % exc)
+            if old_proxy and old_proxy != str(getattr(hit, "proxy_url", "") or "").strip():
+                try:
+                    qoder_http_pool.evict_proxy(old_proxy)
+                except Exception:
+                    pass
             return self._json(200, {
                 "ok": True,
                 "uid": uid,
@@ -16600,6 +16757,12 @@ class Handler(BaseHTTPRequestHandler):
                                        min(attempts + 1, _queue_budget()),
                                        _queue_budget()),
                                     level="WARN", tag="chat")
+                                # 决定放弃当前上游后先无条件关闭 cur（含原始 upstream），
+                                # 立刻释放旧连接和并发租约，防止退避等待与重开期间自阻塞。
+                                try:
+                                    cur.close()
+                                except Exception:
+                                    pass
                                 # 排队要按 retryAfterSeconds 等：可见模式下先把流开起来并
                                 # 告知客户端，等待期间持续发心跳（否则空闲连接会被掐断）。
                                 _notice = None
@@ -16617,8 +16780,6 @@ class Handler(BaseHTTPRequestHandler):
                                                  stream=True, account=account.uid if account else None,
                                                  key_id=self._key_id_for_usage())
                                     return
-                                if _is_image_conversion_timeout(exc.detail):
-                                    cur.close()  # Release team concurrency before reopening.
                                 try:
                                     cur2, account, _ = open_upstream(
                                         payload, session_key=session_key,
@@ -16631,11 +16792,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:160], level="WARN")
                                     pump_exc = exc
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             # issue #71：排队耗尽 -> 先试另一区（同一模型、区域级排队），
@@ -16648,6 +16804,10 @@ class Handler(BaseHTTPRequestHandler):
                                     % _alt71, level="WARN", tag="chat")
                                 _switched71 = True
                                 try:
+                                    cur.close()
+                                except Exception:
+                                    pass
+                                try:
                                     cur2, account, _ = open_upstream(
                                         payload, session_key=session_key,
                                         target_realm=_alt71,
@@ -16657,11 +16817,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:120], level="WARN")
                                     pump_exc = _as_rate_limited_for_queue(exc, model)
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             pump_exc = _as_rate_limited_for_queue(exc, model)
@@ -16802,6 +16957,32 @@ def acc_realm(account):
     return account.realm if account else CURRENT_REALM
 
 
+def open_upstream_for_ready_account(payload, account, session_key=None,
+                                    target_realm=None, usage_ctx=None):
+    """指定账号且必须就绪的独立建流入口（供缓存保活使用，不走诊断绕过语义）。
+
+    校验池内当前对象身份、未失效标记、启用状态以及完整 ready(model) 护栏
+    （含冷却、熔断、余额停放与预算护栏）；不就绪则直接抛 LookupError 拒绝建流。
+    """
+    model = str((payload or {}).get("model") or "")
+    live = POOL.get(account.uid) if (POOL is not None and account is not None) else account
+    if (account is None
+            or live is not account
+            or getattr(account, "_superseded", False)
+            or not account.enabled
+            or not account.ready(model=model, allow_refresh=True)):
+        uid_prefix = (getattr(account, "uid", "") or "")[:8]
+        raise LookupError("account %s unavailable or not ready" % uid_prefix)
+    ctx = {} if usage_ctx is None else usage_ctx
+    ctx["_only_account_require_ready"] = True
+    try:
+        return open_upstream(payload, session_key=session_key,
+                             target_realm=target_realm, usage_ctx=ctx,
+                             only_account=account)
+    finally:
+        ctx.pop("_only_account_require_ready", None)
+
+
 def _keepalive_send(entry):
     """保温一次：同 payload、同账号、同 session_id，stream=False + max_tokens=1。
 
@@ -16812,16 +16993,19 @@ def _keepalive_send(entry):
     记账 key_id=keepalive，面板可见可审计。失败抛异常由 tick 淘汰该会话。
     """
     acc = POOL.get(entry["account_uid"]) if POOL else None
-    if acc is None:
-        raise LookupError("keepalive: account %s unavailable"
+    if (acc is None
+            or getattr(acc, "_superseded", False)
+            or not acc.enabled
+            or not acc.ready(model=entry["model"], allow_refresh=True)):
+        raise LookupError("keepalive: account %s unavailable or not ready"
                           % (entry["account_uid"] or "")[:8])
     payload = dict(entry["payload"])
     payload["stream"] = False
     payload["max_tokens"] = 1
     usage_ctx = {}
-    resp, used, _enc = open_upstream(payload, session_key=entry["session_id"],
-                                     target_realm=entry["realm"] or None,
-                                     only_account=acc, usage_ctx=usage_ctx)
+    resp, used, _enc = open_upstream_for_ready_account(
+        payload, acc, session_key=entry["session_id"],
+        target_realm=entry["realm"] or None, usage_ctx=usage_ctx)
     try:
         obj = aggregate_stream(resp, entry["model"], holder={"usage": None})
     finally:

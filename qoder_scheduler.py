@@ -55,6 +55,7 @@ class Scheduler(object):
         self.cron = ""                   # 可选：5 段 cron，覆盖 checkin_times
         self.jitter_secs = 8             # 账号之间的随机间隔上限（秒）
         self._fired = {}                 # target_ts -> True（已触发过）
+        self._state_lock = threading.RLock()
         self._apply_schedule({})
         self._stop_event = threading.Event()
         self._thread = None
@@ -66,7 +67,6 @@ class Scheduler(object):
                           or os.environ.get("ACCOUNTS_DIR")
                           or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                           "accounts"))
-        self._state_lock = threading.Lock()
         st = self._load_state()
         migrated_legacy_default = False
         if st:
@@ -166,21 +166,25 @@ class Scheduler(object):
             out.update(x for x in rng if (x - lo) % step == 0)
         return out or None
 
-    def _cron_fields(self):
-        parts = str(self.cron or "").split()
+    @classmethod
+    def _cron_fields_for(cls, cron_str):
+        parts = str(cron_str or "").split()
         if len(parts) != 5:
             return None
-        minute = self._cron_field(parts[0], 0, 59)
-        hour = self._cron_field(parts[1], 0, 23)
-        dom = self._cron_field(parts[2], 1, 31)
-        mon = self._cron_field(parts[3], 1, 12)
-        dow = self._cron_field(parts[4], 0, 6)
+        minute = cls._cron_field(parts[0], 0, 59)
+        hour = cls._cron_field(parts[1], 0, 23)
+        dom = cls._cron_field(parts[2], 1, 31)
+        mon = cls._cron_field(parts[3], 1, 12)
+        dow = cls._cron_field(parts[4], 0, 6)
         if None in (minute, hour, dom, mon, dow):
             return None
         return minute, hour, dom, mon, dow
 
-    def _cron_matches(self, tm):
-        f = self._cron_fields()
+    def _cron_fields(self):
+        return self._cron_fields_for(self.cron)
+
+    def _cron_matches(self, tm, fields=None):
+        f = fields if fields is not None else self._cron_fields()
         if not f:
             return False
         minute, hour, dom, mon, dow = f
@@ -192,26 +196,35 @@ class Scheduler(object):
             return False
         return ((tm.tm_wday + 1) % 7) in dow     # Python 0=周一 -> cron 0=周日
 
-    def _occurrences(self, day_offset):
+    def _occurrences(self, day_offset, *, checkin_times=None, keepalive_times=None, cron=None):
         """某一天的所有排程时刻 -> [(kind, label, ts)]。"""
+        if checkin_times is None or keepalive_times is None or cron is None:
+            with self._state_lock:
+                if checkin_times is None:
+                    checkin_times = list(self.checkin_times)
+                if keepalive_times is None:
+                    keepalive_times = list(self.keepalive_times)
+                if cron is None:
+                    cron = self.cron
         base = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
         base += day_offset * 86400
         out = []
-        if self.cron:
+        if cron:
+            fields = self._cron_fields_for(cron)
             start = time.localtime(base)
             for i in range(24 * 60):
                 ts = base + i * 60
                 tm = time.localtime(ts)
                 if tm.tm_mday != start.tm_mday and i > 0:
                     break
-                if self._cron_matches(tm):
+                if self._cron_matches(tm, fields=fields):
                     out.append((CYCLE_HOUR, "cron %02d:%02d" % (tm.tm_hour, tm.tm_min),
                                 ts))
         else:
-            for (h, mi) in self.checkin_times:
+            for (h, mi) in checkin_times:
                 ts = base + h * 3600 + mi * 60
                 out.append((CYCLE_HOUR, "签到期 %02d:%02d" % (h, mi), ts))
-        for (h, mi) in self.keepalive_times:
+        for (h, mi) in keepalive_times:
             ts = base + h * 3600 + mi * 60
             out.append((CYCLE_HOUR, "保活期 %02d:%02d" % (h, mi), ts))
         return out
@@ -219,52 +232,82 @@ class Scheduler(object):
     def _next_target(self):
         """下一个应触发但还没触发的排程时刻 -> (kind, label, ts) 或 None。"""
         now = time.time()
-        cands = []
-        for off in (-1, 0, 1):
-            cands.extend(self._occurrences(off))
-        cands.sort(key=lambda x: x[2])
-        for kind, label, ts in cands:
-            if ts > now:
-                break
-            if ts in self._fired:
-                continue
-            if now - ts > 3 * 3600:      # 超过 3 小时的历史点不再补跑
-                self._fired[ts] = True
-                continue
-            return kind, label, ts
+        with self._state_lock:
+            checkin_times = list(self.checkin_times)
+            keepalive_times = list(self.keepalive_times)
+            cron = self.cron
+            cands = []
+            for off in (-1, 0, 1):
+                cands.extend(self._occurrences(
+                    off, checkin_times=checkin_times,
+                    keepalive_times=keepalive_times, cron=cron))
+            cands.sort(key=lambda x: x[2])
+            for kind, label, ts in cands:
+                if ts > now:
+                    break
+                if ts in self._fired:
+                    continue
+                if now - ts > 3 * 3600:      # 超过 3 小时的历史点不再补跑
+                    self._fired[ts] = True
+                    continue
+                return kind, label, ts
         return None
 
-    def _apply_schedule(self, st):
-        self.checkin_times = self._parse_times(st.get("checkin_times"),
-                                              DEFAULT_CHECKIN_TIMES)
-        self.keepalive_times = self._parse_times(st.get("keepalive_times"),
-                                                DEFAULT_KEEPALIVE_TIMES)
-        self.cron = str(st.get("cron") or "").strip()
-        if self.cron and not self._cron_fields():
-            self.log("排程 cron 表达式无效，已忽略: %s" % self.cron)
-            self.cron = ""
+    def _apply_schedule_locked(self, st):
+        new_checkin = self._parse_times(st.get("checkin_times"),
+                                        DEFAULT_CHECKIN_TIMES)
+        new_keepalive = self._parse_times(st.get("keepalive_times"),
+                                          DEFAULT_KEEPALIVE_TIMES)
+        new_cron = str(st.get("cron") or "").strip()
+        warn_msg = ""
+        if new_cron and not self._cron_fields_for(new_cron):
+            warn_msg = "排程 cron 表达式无效，已忽略: %s" % new_cron
+            new_cron = ""
         try:
-            self.jitter_secs = max(0, min(60, int(st.get("jitter_secs") or 8)))
+            new_jitter = max(0, min(60, int(st.get("jitter_secs") or 8)))
         except Exception:
-            self.jitter_secs = 8
+            new_jitter = 8
+        # 原子发布完整排程快照，避免并发部分更新交错或读者看到半更新状态。
+        self.checkin_times = new_checkin
+        self.keepalive_times = new_keepalive
+        self.cron = new_cron
+        self.jitter_secs = new_jitter
         # issue #130：**不要**清空 _fired —— 改排程/热重载时清空会让 3 小时
         # 内的排程点再触发一次（重复签到）。新排程点有新的 ts，天然不会被误挡。
         self._calc_next_fire()
+        return warn_msg
+
+    def _apply_schedule(self, st):
+        with self._state_lock:
+            warn_msg = self._apply_schedule_locked(st)
+        if warn_msg:
+            self.log(warn_msg)
 
     def set_schedule(self, checkin_times=None, keepalive_times=None,
                      cron=None, jitter_secs=None):
-        """面板改排程（issue #70）：校验后套用并落盘。"""
-        st = {
-            "checkin_times": checkin_times if checkin_times is not None
-            else self._fmt_times(self.checkin_times),
-            "keepalive_times": keepalive_times if keepalive_times is not None
-            else self._fmt_times(self.keepalive_times),
-            "cron": cron if cron is not None else self.cron,
-            "jitter_secs": jitter_secs if jitter_secs is not None
-            else self.jitter_secs,
-        }
-        self._apply_schedule(st)
-        self._save_state()
+        """面板改排程（issue #70）：在事务锁内完成读取-合并-校验-发布-落盘。"""
+        with self._state_lock:
+            st = {
+                "checkin_times": checkin_times if checkin_times is not None
+                else self._fmt_times(self.checkin_times),
+                "keepalive_times": keepalive_times if keepalive_times is not None
+                else self._fmt_times(self.keepalive_times),
+                "cron": cron if cron is not None else self.cron,
+                "jitter_secs": jitter_secs if jitter_secs is not None
+                else self.jitter_secs,
+            }
+            warn_msg = self._apply_schedule_locked(st)
+            self._save_state()
+            result = self.status()
+        if warn_msg:
+            self.log(warn_msg)
+        return result
+
+    def toggle(self):
+        with self._state_lock:
+            self.enabled = not self.enabled
+            enabled_now = self.enabled
+        self.log("用户切换调度器状态为: %s" % ("启用" if enabled_now else "暂停"))
         return self.status()
 
     # -- 状态持久化 ---------------------------------------------------------
@@ -278,7 +321,9 @@ class Scheduler(object):
         """导出近 3 天的已触发点（更老的既不会被回补，留着只占空间）。"""
         now = time.time()
         out = []
-        for ts, flag in (self._fired or {}).items():
+        with self._state_lock:
+            items = list((self._fired or {}).items())
+        for ts, flag in items:
             if not flag:
                 continue
             try:
@@ -294,14 +339,15 @@ class Scheduler(object):
         if not isinstance(values, (list, tuple)):
             return
         now = time.time()
-        for v in values:
-            try:
-                ts = float(v)
-            except (TypeError, ValueError):
-                continue
-            # 只恢复「过去 3 天内、且不在未来」的点；异常值一律丢弃
-            if -self._FIRED_RETAIN_SECS <= ts - now <= 0:
-                self._fired[ts] = True
+        with self._state_lock:
+            for v in values:
+                try:
+                    ts = float(v)
+                except (TypeError, ValueError):
+                    continue
+                # 只恢复「过去 3 天内、且不在未来」的点；异常值一律丢弃
+                if -self._FIRED_RETAIN_SECS <= ts - now <= 0:
+                    self._fired[ts] = True
 
     def _load_state(self):
         """读状态文件；不存在/损坏都返回 {}（按全新进程处理）。"""
@@ -437,25 +483,33 @@ class Scheduler(object):
                 due = self._next_target()
                 if due is not None:
                     kind, label, ts = due
-                    self._fired[ts] = True
-                    self._pending_focus = label
                     try:
-                        self._execute_cycle("整点排程命中 (%s)" % label, kind)
+                        # 只有成功取得 _run_lock 才登记 _fired[ts]，并显式传 focus，
+                        # 避免撞锁被跳过时吞掉该排程点，或把 _pending_focus 串到下一轮。
+                        self._execute_cycle(
+                            "整点排程命中 (%s)" % label, kind,
+                            focus=label, fired_ts=ts)
                     except Exception as exc:
                         self.log("排程执行异常: %s" % exc)
             ev.wait(15)
 
     def _calc_next_fire(self):
         now = time.time()
-        cands = []
-        for off in (-1, 0, 1, 2):
-            cands.extend(self._occurrences(off))
-        future = [ts for _k, _l, ts in cands if ts > now + 1]
-        if future:
-            self.next_run_time = time.strftime("%Y-%m-%d %H:%M:%S",
-                                              time.localtime(min(future)))
-        else:
-            self.next_run_time = None
+        with self._state_lock:
+            checkin_times = list(self.checkin_times)
+            keepalive_times = list(self.keepalive_times)
+            cron = self.cron
+            cands = []
+            for off in (-1, 0, 1, 2):
+                cands.extend(self._occurrences(
+                    off, checkin_times=checkin_times,
+                    keepalive_times=keepalive_times, cron=cron))
+            future = [ts for _k, _l, ts in cands if ts > now + 1]
+            if future:
+                self.next_run_time = time.strftime("%Y-%m-%d %H:%M:%S",
+                                                  time.localtime(min(future)))
+            else:
+                self.next_run_time = None
 
     def trigger_now(self):
         """手动立即触发一次调度检查（不受"启动补签当日一次"闸门限制）。"""
@@ -466,14 +520,19 @@ class Scheduler(object):
                          daemon=True).start()
         return {"ok": True, "msg": "已触发后台调度执行"}
 
-    def _execute_cycle(self, trigger_reason="周期巡检", cycle_kind=CYCLE_HOUR):
+    def _execute_cycle(self, trigger_reason="周期巡检", cycle_kind=CYCLE_HOUR,
+                       focus="", fired_ts=None):
         if cycle_kind != CYCLE_MANUAL and (not self.enabled or self._stop_event.is_set()):
-            return  # Recheck at execution time, including pause/stop during startup delay.
+            return False  # Recheck at execution time, including pause/stop during startup delay.
         if not self._run_lock.acquire(blocking=False):
             self.log("跳过本次巡检 (%s)：上一轮仍在执行" % trigger_reason)
-            return
+            return False
         try:
-            self._run_cycle(trigger_reason, cycle_kind)
+            if fired_ts is not None:
+                with self._state_lock:
+                    self._fired[fired_ts] = True
+            self._run_cycle(trigger_reason, cycle_kind, focus=focus)
+            return True
         finally:
             self._run_lock.release()
 
@@ -500,7 +559,7 @@ class Scheduler(object):
         self._save_state()
         return True
 
-    def _run_cycle(self, trigger_reason="周期巡检", cycle_kind=CYCLE_HOUR):
+    def _run_cycle(self, trigger_reason="周期巡检", cycle_kind=CYCLE_HOUR, focus=""):
         self.last_run_time = time.strftime("%Y-%m-%d %H:%M:%S")
         self.last_cycle_date = time.strftime("%Y-%m-%d")
         self.log("开始执行任务 (%s)..." % trigger_reason)
@@ -510,8 +569,12 @@ class Scheduler(object):
             return
 
         cur_hour = time.localtime().tm_hour
-        focus = getattr(self, "_pending_focus", "") or ""
-        self._pending_focus = ""
+        if not focus:
+            focus = getattr(self, "_pending_focus", "") or ""
+            self._pending_focus = ""
+        with self._state_lock:
+            keepalive_times = list(self.keepalive_times)
+            checkin_times = list(self.checkin_times)
         # issue #70：排程可配置后，靠标签判断本轮该做什么（cron 只覆盖签到）。
         if focus.startswith("保活期"):
             keepalive_due, checkin_due = True, False
@@ -522,8 +585,8 @@ class Scheduler(object):
             # 防止启动时刻恰好落在排程小时内时每次重启都绕过防重闸门重复打上游。
             keepalive_due, checkin_due = False, False
         else:
-            keepalive_due = cur_hour in {h for h, _m in self.keepalive_times}
-            checkin_due = cur_hour in {h for h, _m in self.checkin_times}
+            keepalive_due = cur_hour in {h for h, _m in keepalive_times}
+            checkin_due = cur_hour in {h for h, _m in checkin_times}
         allow_complement = self._allow_complement_checkin(cycle_kind)
 
         # 1. Token 保活：整点 22:00 全量刷新；其余巡检只刷新临近过期的
@@ -609,28 +672,37 @@ class Scheduler(object):
 
     def status(self):
         with self._state_lock:
+            enabled = self.enabled
+            checkin_times = list(self.checkin_times)
+            keepalive_times = list(self.keepalive_times)
+            cron = self.cron
+            jitter_secs = self.jitter_secs
+            last_run_time = self.last_run_time
+            next_run_time = self.next_run_time
+            startup_claim_date = self.startup_claim_date
+            last_cycle_date = self.last_cycle_date
             logs_tail = list(self.logs[-20:])
+        checkin_fmt = self._fmt_times(checkin_times)
+        keepalive_fmt = self._fmt_times(keepalive_times)
         return {
-            "enabled": self.enabled,
-            "checkin_times": self._fmt_times(self.checkin_times),
-            "keepalive_times": self._fmt_times(self.keepalive_times),
-            "cron": self.cron,
-            "jitter_secs": self.jitter_secs,
+            "enabled": enabled,
+            "checkin_times": checkin_fmt,
+            "keepalive_times": keepalive_fmt,
+            "cron": cron,
+            "jitter_secs": jitter_secs,
             "timezone": time.strftime("%Z %z"),
             "mode": "排程：签到 %s · 保活 %s%s"
-                    % (self._fmt_times(self.checkin_times),
-                       self._fmt_times(self.keepalive_times),
-                       (" · cron %s" % self.cron) if self.cron else ""),
+                    % (checkin_fmt,
+                       keepalive_fmt,
+                       (" · cron %s" % cron) if cron else ""),
             "mode_cn": "排程：每日签到 %s · Token 保活 %s"
-                         % (self._fmt_times(self.checkin_times),
-                            self._fmt_times(self.keepalive_times)),
+                         % (checkin_fmt, keepalive_fmt),
             "mode_intl": "排程：每日签到 %s · Token 保活 %s"
-                           % (self._fmt_times(self.checkin_times),
-                              self._fmt_times(self.keepalive_times)),
-            "last_run_time": self.last_run_time or "尚未运行",
-            "next_run_time": self.next_run_time or "待调度",
-            "startup_claim_date": self.startup_claim_date or "",
-            "last_cycle_date": self.last_cycle_date or "",
+                           % (checkin_fmt, keepalive_fmt),
+            "last_run_time": last_run_time or "尚未运行",
+            "next_run_time": next_run_time or "待调度",
+            "startup_claim_date": startup_claim_date or "",
+            "last_cycle_date": last_cycle_date or "",
             "state_file": self._state_path(),
             "logs": logs_tail,
         }

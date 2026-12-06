@@ -644,10 +644,21 @@ def extract_cookie_token(headers):
         return ""
 
 
-def _cookie_header(token, max_age=7 * 86400):
+def _is_cookie_secure(px):
+    try:
+        fn = getattr(getattr(px, "qoder_settings", None), "cookie_secure", None)
+        if callable(fn):
+            return bool(fn(px.ACCOUNTS_DIR))
+    except Exception:
+        pass
+    return False
+
+
+def _cookie_header(token, max_age=7 * 86400, *, secure=False):
+    sec = "; Secure" if secure else ""
     if not token:
-        return "%s=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" % COOKIE_NAME
-    return "%s=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d" % (COOKIE_NAME, token, max_age)
+        return "%s=; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=0" % (COOKIE_NAME, sec)
+    return "%s=%s; Path=/; HttpOnly; SameSite=Lax%s; Max-Age=%d" % (COOKIE_NAME, token, sec, max_age)
 
 
 # ---------------------------------------------------------------------------
@@ -1168,7 +1179,7 @@ def _map_account(px, acc, usage_stats=None, checkin_map=None):
         "realm": to_ui_realm(getattr(acc, "realm", "cn")),
         "checkin_supported": True,
         "domain": domain,
-        "proxy": str(getattr(acc, "proxy_url", "") or ""),
+        "proxy": px.qoder_accounts.sanitize_proxy_url(getattr(acc, "proxy_url", "") or ""),
         "weight": 1,
         "skip_tasks": not bool(getattr(acc, "checkin_when_disabled", False)) if not enabled else False,
         "group": str(getattr(acc, "group", "") or ""),
@@ -1600,10 +1611,21 @@ def _known_key_model_names(px, ui_realm=""):
     return known
 
 
+def _mask_key_prefix(raw_key):
+    """Mask an API key for list responses without ever exposing the full secret."""
+    if not raw_key:
+        return ""
+    if len(raw_key) >= 16:
+        return raw_key[:8] + "..." + raw_key[-4:]
+    if len(raw_key) > 6:
+        return raw_key[:2] + "..." + raw_key[-2:]
+    return "*" * len(raw_key)
+
+
 def _map_key_entry(entry, usage_map, include_plain=False):
     raw_id = str(entry.get("id") or "")
     raw_key = str(entry.get("key") or "")
-    prefix = (raw_key[:8] + "..." + raw_key[-4:]) if len(raw_key) > 12 else raw_key[:6]
+    prefix = _mask_key_prefix(raw_key)
     u = usage_map.get(raw_id) or {}
     created = _parse_epoch(entry.get("created_at")) or time.time()
     realm_raw = str(entry.get("realm") or "").strip().lower()
@@ -2497,49 +2519,53 @@ def _handle_api_inner(px, handler, method, path, query):
 
         client_ip = handler.client_address[0]
         now = time.time()
-        with px._login_lock:
-            px._prune_login_attempts(now)
-            attempts = [t for t in px._login_attempts.get(client_ip, []) if now - t < 60]
-            px._login_attempts[client_ip] = attempts
-            if len(attempts) >= 5:
-                wait_sec = max(1, int(60 - (now - attempts[0])))
-                _detail_error(handler, 429, "登录尝试过多，请等待 %d 秒" % wait_sec)
+        reserve = getattr(px, "_reserve_login_slot", None)
+        finish = getattr(px, "_finish_login_slot", None)
+        if callable(reserve) and callable(finish):
+            allowed, wait_sec = reserve(client_ip, now)
+            if not allowed:
+                _detail_error(handler, 429, "登录尝试过多，请等待 %d 秒" % max(1, wait_sec))
                 return True
-
-        binding = px.qoder_settings.verified_panel_password_binding(
-            px.ACCOUNTS_DIR, body.get("password"))
-        if not binding:
+            binding = ""
+            completed = False
+            try:
+                binding = px.qoder_settings.verified_panel_password_binding(
+                    px.ACCOUNTS_DIR, body.get("password"))
+                completed = True
+            finally:
+                finish(client_ip, bool(binding), now, record_failure=completed)
+            if not binding:
+                time.sleep(0.5)
+                _detail_error(handler, 401, "面板密码不正确")
+                return True
+        else:
             with px._login_lock:
-                px._login_attempts.setdefault(client_ip, []).append(now)
-            time.sleep(0.5)
-            _detail_error(handler, 401, "面板密码不正确")
-            return True
+                px._prune_login_attempts(now)
+                attempts = [t for t in px._login_attempts.get(client_ip, []) if now - t < 60]
+                px._login_attempts[client_ip] = attempts
+                if len(attempts) >= 5:
+                    wait_sec = max(1, int(60 - (now - attempts[0])))
+                    _detail_error(handler, 429, "登录尝试过多，请等待 %d 秒" % wait_sec)
+                    return True
+            binding = px.qoder_settings.verified_panel_password_binding(
+                px.ACCOUNTS_DIR, body.get("password"))
+            if not binding:
+                with px._login_lock:
+                    px._login_attempts.setdefault(client_ip, []).append(now)
+                time.sleep(0.5)
+                _detail_error(handler, 401, "面板密码不正确")
+                return True
+            with px._login_lock:
+                px._login_attempts.pop(client_ip, None)
 
-        with px._login_lock:
-            px._login_attempts.pop(client_ip, None)
         token = px.PANEL.create(binding)
+        sec_cookie = _is_cookie_secure(px)
         handler._json(
             200,
             {"ok": True, "username": str(body.get("username") or "admin").strip() or "admin", "role": "admin"},
             extra_headers={
                 "Cache-Control": "no-store",
-                "Set-Cookie": _cookie_header(token),
-            },
-        )
-        return True
-
-    if path == "/api/logout" and method == "POST":
-        tok = handler._panel_token()
-        if tok and getattr(px, "PANEL", None) is not None:
-            try:
-                px.PANEL.revoke(tok)
-            except Exception:
-                pass
-        handler._json(
-            200, {"ok": True},
-            extra_headers={
-                "Cache-Control": "no-store",
-                "Set-Cookie": _cookie_header(""),
+                "Set-Cookie": _cookie_header(token, secure=sec_cookie),
             },
         )
         return True
@@ -2549,13 +2575,37 @@ def _handle_api_inner(px, handler, method, path, query):
         _detail_error(handler, 401, "panel password required")
         return True
 
+    if path == "/api/logout" and method == "POST":
+        tok = handler._panel_token()
+        if tok and getattr(px, "PANEL", None) is not None:
+            try:
+                revoked = px.PANEL.revoke(tok)
+            except OSError as exc:
+                _detail_error(handler, 500, "退出会话落盘失败: %s" % exc)
+                return True
+            if revoked is False:
+                _detail_error(handler, 401, "panel password required")
+                return True
+        sec_cookie = _is_cookie_secure(px)
+        handler._json(
+            200, {"ok": True},
+            extra_headers={
+                "Cache-Control": "no-store",
+                "Set-Cookie": _cookie_header("", secure=sec_cookie),
+            },
+        )
+        return True
+
     if path == "/api/sessions/revoke" and method == "POST":
-        px.PANEL.revoke_all()
+        if px.PANEL.revoke_all() is False:
+            _detail_error(handler, 500, "吊销全部会话落盘失败，请稍后重试")
+            return True
+        sec_cookie = _is_cookie_secure(px)
         handler._json(
             200, {"ok": True, "relogin_required": True},
             extra_headers={
                 "Cache-Control": "no-store",
-                "Set-Cookie": _cookie_header(""),
+                "Set-Cookie": _cookie_header("", secure=sec_cookie),
             },
         )
         return True
@@ -2581,11 +2631,12 @@ def _handle_api_inner(px, handler, method, path, query):
             _detail_error(handler, 500, str(exc))
             return True
         token = px.PANEL.create(binding)
+        sec_cookie = _is_cookie_secure(px)
         handler._json(
             200, {"ok": True},
             extra_headers={
                 "Cache-Control": "no-store",
-                "Set-Cookie": _cookie_header(token),
+                "Set-Cookie": _cookie_header(token, secure=sec_cookie),
             },
         )
         return True
@@ -3245,13 +3296,25 @@ def _handle_api_inner(px, handler, method, path, query):
                 raw_proxy = str(body.get("proxy") or "").strip()
                 if raw_proxy.lower() == "__direct__":
                     raw_proxy = "direct"
+                cur_proxy = str(getattr(acc, "proxy_url", "") or "").strip()
+                if raw_proxy and cur_proxy and raw_proxy == px.qoder_accounts.sanitize_proxy_url(cur_proxy):
+                    raw_proxy = cur_proxy
                 try:
                     acc.set_proxy(raw_proxy)
                     acc.save(px.ACCOUNTS_DIR)
                 except ValueError as exc:
                     _detail_error(handler, 400, str(exc))
                     return True
-                handler._json(200, {"ok": True, "proxy": acc.proxy_url, "reload_triggered": False})
+                if cur_proxy and cur_proxy != str(getattr(acc, "proxy_url", "") or "").strip():
+                    try:
+                        px.qoder_http_pool.evict_proxy(cur_proxy)
+                    except Exception:
+                        pass
+                handler._json(200, {
+                    "ok": True,
+                    "proxy": px.qoder_accounts.sanitize_proxy_url(acc.proxy_url),
+                    "reload_triggered": False,
+                })
                 return True
             if action == "weight" and method in ("PUT", "POST"):
                 handler._json(200, {"ok": True, "weight": 1, "reload_triggered": False})
@@ -4085,6 +4148,10 @@ def _handle_api_inner(px, handler, method, path, query):
                     px.qoder_settings.set_banned_models(px.ACCOUNTS_DIR, body["banned_models"])
                 if "auth_disabled" in body and not px.NETWORK_AUTH_REQUIRED:
                     px.qoder_settings.set_auth_disabled(px.ACCOUNTS_DIR, bool(body["auth_disabled"]))
+                if "cookie_secure" in body:
+                    px.qoder_settings.set_cookie_secure(px.ACCOUNTS_DIR, bool(body["cookie_secure"]))
+                if "team_max_concurrency" in body:
+                    px.qoder_settings.set_team_max_concurrency(px.ACCOUNTS_DIR, body["team_max_concurrency"])
                 if "realm" in body:
                     qr = to_qoder_realm(body["realm"])
                     if qr in ("cn", "intl"):

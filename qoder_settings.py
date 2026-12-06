@@ -7,6 +7,7 @@ password is never stored in clear text - only a PBKDF2-SHA256 digest.
 Only the Python standard library is required.
 """
 
+import contextlib
 import copy
 import fnmatch
 import hashlib
@@ -20,13 +21,85 @@ import tempfile
 import time
 from pathlib import Path
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 DEFAULT_PANEL_PASSWORD = "admin"
 PBKDF2_ROUNDS = 120_000
 SESSION_TTL = 7 * 24 * 3600
 
 _lock = threading.RLock()
+_FILE_LOCK_STATE = threading.local()
 _LOAD_CACHE = {}
 _LOAD_CACHE_MAX = 32
+
+
+@contextlib.contextmanager
+def _file_lock(accounts_dir, timeout=15.0):
+    """Cross-process + intra-process reentrant lock covering settings RMW transactions."""
+    if not accounts_dir:
+        with _lock:
+            yield
+        return
+    with _lock:
+        base = Path(accounts_dir).resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        lock_path = str(base / ".settings.lock")
+        depths = getattr(_FILE_LOCK_STATE, "depths", None)
+        if depths is None:
+            depths = {}
+            _FILE_LOCK_STATE.depths = depths
+        depth = depths.get(lock_path, 0)
+        if depth > 0:
+            depths[lock_path] = depth + 1
+            try:
+                yield
+            finally:
+                depths[lock_path] = depth
+            return
+
+        fh = open(lock_path, "a+b")
+        locked = False
+        try:
+            fd = fh.fileno()
+            if os.name == "nt":
+                # Mandatory byte-range lock on Windows: never read/write byte 0 while another
+                # process may hold the lock (that raises PermissionError). Locking byte 0
+                # directly works even on a 0-byte file.
+                deadline = time.monotonic() + max(0.5, float(timeout or 15.0))
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise OSError("timed out waiting for settings lock: %s" % lock_path)
+                        time.sleep(0.01)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            depths[lock_path] = 1
+            yield
+        finally:
+            if depths.get(lock_path):
+                depths.pop(lock_path, None)
+            if locked:
+                try:
+                    if os.name == "nt":
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
 
 
 def settings_path(accounts_dir):
@@ -93,7 +166,7 @@ def load(accounts_dir):
 
 def save(accounts_dir, data):
     """Atomic write so a crash cannot leave a half-written settings file."""
-    with _lock:
+    with _file_lock(accounts_dir):
         base = Path(accounts_dir).resolve()
         base.mkdir(parents=True, exist_ok=True)
         path = base / "settings.json"
@@ -181,7 +254,7 @@ def set_panel_password(accounts_dir, password, *, expected_binding=None):
         digest = _digest(password, salt)
     except UnicodeError as exc:
         raise ValueError("invalid characters in panel password") from exc
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         record = _parse_panel_password_record(data)
         if expected_binding is not None and (not record or expected_binding != record[0]):
@@ -201,7 +274,7 @@ def api_key_override(accounts_dir):
 
 
 def set_api_key(accounts_dir, key):
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         data["api_key"] = key or ""
         data["api_key_set"] = True
@@ -217,7 +290,7 @@ def ensure_launcher_key(accounts_dir):
     restarts. Returns (key, created) so the caller can tell the user whether
     this run minted a fresh credential.
     """
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         existing = str(data.get("launcher_key") or "").strip()
         if existing:
@@ -261,7 +334,7 @@ def model_context(accounts_dir):
 
 def set_model_context(accounts_dir, model, label):
     """设置/清除单个模型的上下文档（label 空串 = 回到官方默认）。"""
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         cur = data.get("model_context")
         cur = dict(cur) if isinstance(cur, dict) else {}
@@ -293,7 +366,7 @@ def tool_echo_mode(accounts_dir):
 
 def set_tool_echo_mode(accounts_dir, mode):
     """写入收尾策略；传空串表示清除（回落到环境变量/内置默认）。"""
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         val = str(mode or "").strip().lower()
         if val in ("strict", "lenient"):
@@ -312,7 +385,7 @@ def anthropic_thinking(accounts_dir):
 
 def set_anthropic_thinking(accounts_dir, mode):
     """设置全局 Anthropic thinking 输出策略；传空串清除（回落到环境变量）。"""
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         val = str(mode or "").strip().lower()
         if val in ("empty", "off"):
@@ -408,9 +481,27 @@ def api_keys(accounts_dir):
     return []
 
 
+def api_keys_configured(accounts_dir):
+    """True once panel API-key authentication has been provisioned.
+
+    Distinguishes a fresh install (no keys ever configured) from an installation
+    where the operator created keys and later disabled or deleted all of them,
+    so disabling the last key never silently opens anonymous inference.
+    """
+    data = load(accounts_dir)
+    if data.get("api_auth_managed") is True:
+        return True
+    stored = data.get("api_keys")
+    if isinstance(stored, list) and len(stored) > 0:
+        return True
+    if data.get("api_key_set") and str(data.get("api_key") or "").strip():
+        return True
+    return False
+
+
 def set_api_keys(accounts_dir, keys):
     """Replace the whole key list. Returns the stored list."""
-    with _lock:
+    with _file_lock(accounts_dir):
         cleaned = []
         seen = set()
         for raw in keys or []:
@@ -419,7 +510,14 @@ def set_api_keys(accounts_dir, keys):
                 seen.add(entry["key"])
                 cleaned.append(entry)
         data = _load_for_update(accounts_dir)
+        had_keys = bool(
+            data.get("api_auth_managed") is True
+            or (isinstance(data.get("api_keys"), list) and len(data.get("api_keys")) > 0)
+            or (data.get("api_key_set") and str(data.get("api_key") or "").strip())
+        )
         data["api_keys"] = cleaned
+        if cleaned or had_keys:
+            data["api_auth_managed"] = True
         # The single-key fields are now derived; drop them so there is one
         # source of truth and the list survives a restart.
         data.pop("api_key", None)
@@ -463,10 +561,103 @@ def auth_disabled(accounts_dir):
 
 
 def set_auth_disabled(accounts_dir, disabled):
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         data["auth_disabled"] = bool(disabled)
         save(accounts_dir, data)
+
+
+def cookie_secure(accounts_dir):
+    """Whether panel session cookies include the Secure flag (HTTPS deployments).
+
+    Controlled only by explicit server-side config (QD_COOKIE_SECURE env var or
+    persisted settings.cookie_secure) — never trusts client X-Forwarded-Proto.
+    """
+    env_val = str(os.environ.get("QD_COOKIE_SECURE") or "").strip().lower()
+    if env_val in ("1", "on", "true", "yes", "enable", "enabled"):
+        return True
+    if env_val in ("0", "off", "false", "no", "disable", "disabled"):
+        return False
+    return load(accounts_dir).get("cookie_secure") is True
+
+
+def set_cookie_secure(accounts_dir, enabled):
+    with _file_lock(accounts_dir):
+        data = _load_for_update(accounts_dir)
+        data["cookie_secure"] = bool(enabled)
+        save(accounts_dir, data)
+    return bool(enabled)
+
+
+TEAM_MAX_CONCURRENCY_MIN = 1
+TEAM_MAX_CONCURRENCY_MAX = 16
+
+
+def team_max_concurrency_env():
+    """Return (parsed_int_or_None, raw_str) from QD_TEAM_MAX_CONCURRENCY."""
+    raw = str(os.environ.get("QD_TEAM_MAX_CONCURRENCY") or "").strip()
+    if not raw:
+        return None, ""
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None, raw
+    if val < TEAM_MAX_CONCURRENCY_MIN:
+        return TEAM_MAX_CONCURRENCY_MIN, raw
+    return val, raw
+
+
+def team_max_concurrency(accounts_dir):
+    """Persisted per-account concurrency limit (1..16), or None to follow env/default."""
+    raw = load(accounts_dir).get("team_max_concurrency")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if TEAM_MAX_CONCURRENCY_MIN <= val <= TEAM_MAX_CONCURRENCY_MAX:
+        return val
+    return None
+
+
+def set_team_max_concurrency(accounts_dir, value):
+    """Persist per-account concurrency limit (1..16); 0/None/empty clears override."""
+    if isinstance(value, bool):
+        raise ValueError("team_max_concurrency must be an integer between %d and %d (or 0 to reset)"
+                         % (TEAM_MAX_CONCURRENCY_MIN, TEAM_MAX_CONCURRENCY_MAX))
+    clear = False
+    parsed = None
+    if value is None:
+        clear = True
+    elif isinstance(value, str):
+        s = value.strip().lower()
+        if s in ("", "0", "auto", "default"):
+            clear = True
+        elif re.fullmatch(r"\d+", s):
+            parsed = int(s)
+        else:
+            raise ValueError("team_max_concurrency must be an integer between %d and %d (or 0 to reset)"
+                             % (TEAM_MAX_CONCURRENCY_MIN, TEAM_MAX_CONCURRENCY_MAX))
+    elif isinstance(value, int):
+        if value == 0:
+            clear = True
+        else:
+            parsed = value
+    else:
+        raise ValueError("team_max_concurrency must be an integer between %d and %d (or 0 to reset)"
+                         % (TEAM_MAX_CONCURRENCY_MIN, TEAM_MAX_CONCURRENCY_MAX))
+    if not clear and not (TEAM_MAX_CONCURRENCY_MIN <= parsed <= TEAM_MAX_CONCURRENCY_MAX):
+        raise ValueError("team_max_concurrency must be an integer between %d and %d (or 0 to reset)"
+                         % (TEAM_MAX_CONCURRENCY_MIN, TEAM_MAX_CONCURRENCY_MAX))
+    with _file_lock(accounts_dir):
+        data = _load_for_update(accounts_dir)
+        if clear:
+            data.pop("team_max_concurrency", None)
+        else:
+            data["team_max_concurrency"] = parsed
+        save(accounts_dir, data)
+    return None if clear else parsed
 
 
 def omit_default_system_prompt(accounts_dir):
@@ -483,14 +674,14 @@ def identity_guard(accounts_dir):
 
 
 def set_identity_guard(accounts_dir, enabled):
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         data["identity_guard"] = bool(enabled)
         save(accounts_dir, data)
 
 
 def set_omit_default_system_prompt(accounts_dir, enabled):
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         data["omit_default_system_prompt"] = enabled
         save(accounts_dir, data)
@@ -566,7 +757,7 @@ def set_web_tools_config(accounts_dir, updates):
         raise ValueError("web tools settings must be an object")
     if set(updates) - {"enabled", "backend", "external", "fetch_backend", "external_fetch"}:
         raise ValueError("unknown web tools setting")
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         enabled_env, _, backend_env = web_tools_environment()
         if "enabled" in updates:
@@ -683,7 +874,7 @@ def banned_models(accounts_dir):
 def set_banned_models(accounts_dir, value):
     """落盘全局封禁列表（清洗后存储；空 = 不封禁任何模型）。返回清洗结果。"""
     patterns = _clean_model_patterns(value)
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         data["banned_models"] = patterns
         save(accounts_dir, data)
@@ -692,21 +883,57 @@ def set_banned_models(accounts_dir, value):
 
 # ------------------------------------------------------- panel sessions
 PANEL_SECRET_KEY = "panel_session_secret"
+PANEL_REVOKED_KEY = "panel_revoked_sessions"
+PANEL_REVOKED_MAX = 256
+_PANEL_TOKEN_MAX_LEN = 256
 _SAFE_TOKEN_PART = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _token_digest(token):
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()[:32]
+
+
+def _parse_panel_token(token):
+    if not isinstance(token, str) or not token or len(token) > _PANEL_TOKEN_MAX_LEN:
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    expiry_s, nonce, signature = parts
+    # 先做字符/长度白名单：hmac.compare_digest 遇到非 ASCII 会抛 TypeError
+    if not expiry_s.isdigit() or len(expiry_s) > 12:
+        return None
+    if not (1 <= len(nonce) <= 64 and _SAFE_TOKEN_PART.match(nonce)):
+        return None
+    if len(signature) != 64 or not _SAFE_TOKEN_PART.match(signature):
+        return None
+    return int(expiry_s), nonce, signature
+
+
+def _prune_revoked_map(raw, now=None):
+    now = time.time() if now is None else now
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for k, v in raw.items():
+        if not isinstance(k, str) or not (1 <= len(k) <= 64):
+            continue
+        try:
+            exp = float(v)
+        except (TypeError, ValueError):
+            continue
+        if exp > now:
+            out[k] = exp
+    return out
 
 
 def panel_session_secret(accounts_dir):
     """面板会话签名密钥：首次生成后持久化，重启后旧 token 仍能验证。
 
-    早期 PanelSessions 把 token 存在进程内存里，网关一重启（launchd 拉活、
-    崩溃自愈、升级后 restart）浏览器就得重新登录——「更安全」的默认值在
-    本机托管 + 频繁重启的场景下只换来重复登录。密钥与其它凭证同存
-    accounts/settings.json（该目录本来就是 0600 级的凭证库），不降低等级。
-
     settings.json 存在但解析不了时**拒绝回写**（抛异常，由调用方退到进程内
     临时密钥）：宁可面板多登一次，也不能把密码哈希和 API Key 一起抹掉。
     """
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         secret = str(data.get(PANEL_SECRET_KEY) or "")
         if len(secret) >= 32:
@@ -718,15 +945,14 @@ def panel_session_secret(accounts_dir):
 
 
 class PanelSessions(object):
-    """签名式面板会话 token，**重启后仍然有效**。
+    """签名式面板会话 token，**重启后仍然有效**，且撤销/换密钥跨进程同步。
 
-    token 自校验，服务端不存会话表：`<过期秒>.<nonce>.<hmac_sha256>`。
-    验证时使用持久化密钥和当前密码摘要。同一密码版本跨重启有效；
-    更换密码或签名密钥都会令旧会话失效。旧版签名格式不再接受。
-
-    已知取舍：revoke(token) 的黑名单只在**本进程**生效。因此「退出登录」端点
-    改调 revoke_all()（换密钥）——否则重启后那个已退出的 token 会复活到 TTL
-    结束（比旧实现更差：旧实现重启把所有 token 一起作废）。
+    token 自校验：`<过期秒>.<nonce>.<hmac_sha256>`。
+    验证时动态跟随 settings.json 的 stat 缓存读取签名密钥与持久化撤销表：
+    - 单个 revoke(token) 只接受已验签的未过期 token，按真实到期时间持久化到
+      settings.json，超限时自动轮换全局密钥以严格封顶内存与磁盘容量；
+    - revoke_all() 轮换持久化签名密钥并清空撤销表，其它共享目录进程在下次
+      valid() 时立即看到新密钥并拒绝旧 token。
     """
 
     def __init__(self, accounts_dir=None, ttl=SESSION_TTL):
@@ -746,18 +972,40 @@ class PanelSessions(object):
         return d or ""
 
     def _key(self):
-        if self._secret:
-            return self._secret
+        accounts_dir = self._accounts_dir()
+        if accounts_dir:
+            stored = str(load(accounts_dir).get(PANEL_SECRET_KEY) or "")
+            if len(stored) >= 32:
+                with self._lock:
+                    if self._secret != stored:
+                        self._secret = stored
+                        self._revoked.clear()
+                    self._ephemeral = False
+                return stored
         with self._lock:
-            if not self._secret:
+            if accounts_dir:
+                stored = str(load(accounts_dir).get(PANEL_SECRET_KEY) or "")
+                if len(stored) >= 32:
+                    if self._secret != stored:
+                        self._secret = stored
+                        self._revoked.clear()
+                    self._ephemeral = False
+                    return stored
+                if self._ephemeral and self._secret:
+                    return self._secret
                 try:
-                    self._secret = panel_session_secret(self._accounts_dir())
+                    self._secret = panel_session_secret(accounts_dir)
+                    self._ephemeral = False
+                    return self._secret
                 except Exception:
                     # settings.json 读不出/写不进（解析损坏、只读目录、磁盘满）：
-                    # 退回**进程内**临时密钥。面板退化成「重启需重新登录」，
-                    # 而不是所有登录都 500，也不是把凭证文件抹掉。
-                    self._secret = secrets.token_urlsafe(48)
+                    # 退回**进程内**临时密钥，不覆盖损坏文件。
+                    if not self._secret:
+                        self._secret = secrets.token_urlsafe(48)
                     self._ephemeral = True
+                    return self._secret
+            if not self._secret:
+                self._secret = secrets.token_urlsafe(48)
             return self._secret
 
     def _sign(self, expiry, nonce, binding=None):
@@ -774,61 +1022,109 @@ class PanelSessions(object):
         nonce = secrets.token_urlsafe(12)
         return "%d.%s.%s" % (expiry, nonce, self._sign(expiry, nonce, binding))
 
+    def _is_revoked_digest(self, digest, now):
+        with self._lock:
+            exp = self._revoked.get(digest)
+            if exp is not None:
+                if exp > now:
+                    return True
+                self._revoked.pop(digest, None)
+        accounts_dir = self._accounts_dir()
+        if accounts_dir and not self._ephemeral:
+            raw = load(accounts_dir).get(PANEL_REVOKED_KEY)
+            if isinstance(raw, dict):
+                try:
+                    if float(raw.get(digest, 0)) > now:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        return False
+
     def valid(self, token, binding=None):
-        if not token:
+        parsed = _parse_panel_token(token)
+        if parsed is None:
             return False
-        parts = str(token).split(".")
-        if len(parts) != 3:
-            return False
-        expiry_s, nonce, signature = parts
-        # 先做字符/长度白名单：hmac.compare_digest 遇到非 ASCII 会抛
-        # TypeError（"comparing strings with non-ASCII characters…"），
-        # 一个粘贴坏掉的 token 就能把连接打断 500/断连，而不是干净地 401。
-        if not expiry_s.isdigit() or len(expiry_s) > 12:
-            return False
-        if not (1 <= len(nonce) <= 64 and _SAFE_TOKEN_PART.match(nonce)):
-            return False
-        if len(signature) != 64 or not _SAFE_TOKEN_PART.match(signature):
-            return False
-        expiry = int(expiry_s)
-        if expiry < time.time():
+        expiry, nonce, signature = parsed
+        now = time.time()
+        if expiry < now:
             return False
         if not hmac.compare_digest(signature, self._sign(expiry, nonce, binding)):
             return False
-        with self._lock:
-            return token not in self._revoked
+        return not self._is_revoked_digest(_token_digest(token), now)
 
-    def revoke(self, token):
-        if not token:
-            return
+    def revoke(self, token, binding=None):
+        """Revoke one verified, unexpired token persistently and with bounded storage.
+
+        Rejects malformed, expired, or invalidly signed tokens without touching
+        the revocation table (prevents unauthenticated memory/CPU DoS).
+        Returns True when revoked (and persisted if backed by accounts_dir),
+        False when the token was not valid/active.
+        Raises OSError if persisting to settings.json fails on a non-ephemeral store.
+        """
+        parsed = _parse_panel_token(token)
+        if parsed is None:
+            return False
+        expiry, nonce, signature = parsed
+        now = time.time()
+        if expiry < now:
+            return False
+        if not hmac.compare_digest(signature, self._sign(expiry, nonce, binding)):
+            return False
+
+        digest = _token_digest(token)
+        accounts_dir = self._accounts_dir()
+        if accounts_dir and not self._ephemeral:
+            with _file_lock(accounts_dir):
+                data = _load_for_update(accounts_dir)
+                revoked = _prune_revoked_map(data.get(PANEL_REVOKED_KEY), now)
+                revoked[digest] = float(expiry)
+                if len(revoked) > PANEL_REVOKED_MAX:
+                    # Strictly bound storage without resurrecting any active revoked token.
+                    new_secret = secrets.token_urlsafe(48)
+                    data[PANEL_SECRET_KEY] = new_secret
+                    data.pop(PANEL_REVOKED_KEY, None)
+                    save(accounts_dir, data)
+                    with self._lock:
+                        self._secret = new_secret
+                        self._revoked.clear()
+                    return True
+                data[PANEL_REVOKED_KEY] = revoked
+                save(accounts_dir, data)
+
         with self._lock:
-            now = time.time()
-            if len(self._revoked) > 256:      # 惰性清理，避免无限增长
-                self._revoked = {k: v for k, v in self._revoked.items() if v > now}
-            self._revoked[token] = now + self.ttl
+            self._revoked = _prune_revoked_map(self._revoked, now)
+            self._revoked[digest] = float(expiry)
+            if len(self._revoked) > PANEL_REVOKED_MAX:
+                self._secret = secrets.token_urlsafe(48)
+                self._revoked.clear()
+        return True
 
     def revoke_all(self):
-        """换密钥 -> 所有已发 token 立即失效（改密码后的踢出语义靠这个）。
+        """换密钥 -> 所有已发 token 立即失效，且跨进程/跨重启同步。
 
-        文件 IO 放在锁外：这把锁的语义是「保护几微秒的内存查询」，而 save()
-        要 mkdir+write+replace（还再取一次模块级 _lock）。带着它做磁盘写会让
-        并发进来的每个 valid() 排队等 IO。新密钥先算好、锁内只换内存里的值，
-        落盘失败也不影响本次进程内的作废效果。
+        返回 True 表示新密钥已持久化（或纯内存实例无 accounts_dir）；
+        返回 False 表示落盘失败（本进程已失效，但调用方不应宣称跨重启已完全生效）。
         """
         new_secret = secrets.token_urlsafe(48)
         accounts_dir = self._accounts_dir()
+        persisted = True
+        if accounts_dir:
+            try:
+                with _file_lock(accounts_dir):
+                    data = _load_for_update(accounts_dir)
+                    data[PANEL_SECRET_KEY] = new_secret
+                    data.pop(PANEL_REVOKED_KEY, None)
+                    save(accounts_dir, data)
+            except Exception:
+                persisted = False
         with self._lock:
             self._secret = new_secret
             self._revoked.clear()
-        try:
-            with _lock:
-                data = _load_for_update(accounts_dir)
-                data[PANEL_SECRET_KEY] = new_secret
-                save(accounts_dir, data)
-        except Exception:
-            # 写盘失败：本进程已换密钥（旧 token 立即作废）；重启后读回旧密钥
-            # 会让旧 token 复活，但这已经优于「改密码却踢不掉任何会话」。
-            pass
+            if not persisted:
+                self._ephemeral = True
+            elif accounts_dir:
+                self._ephemeral = False
+        return persisted
 
 
 # ---------------------------------------------------------------- limits
@@ -937,7 +1233,7 @@ def set_limit(accounts_dir, key, scope, value):
         raise ValueError("unknown limit: %s" % key)
     if scope not in LIMIT_SCOPES:
         raise ValueError("unknown scope: %s" % scope)
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         raw = data.get(LIMITS_KEY)
         limits = _normalize_limits(raw if isinstance(raw, dict) else {})
@@ -970,7 +1266,7 @@ def ensure_machine_salt(accounts_dir):
     existing = machine_salt(accounts_dir)
     if existing:
         return existing
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         cur = data.get(MACHINE_SALT_KEY)
         if isinstance(cur, str) and re.fullmatch(r"[0-9a-f]{32}", cur.strip()):
@@ -982,14 +1278,14 @@ def ensure_machine_salt(accounts_dir):
 
 
 # ---------------------------------------------------------------------------
-# 全局出站代理配置（支持直连 / 跟随系统代理 / 自定义 HTTP(S) 代理 / 继承环境变量）
+# 全局出站代理配置（支持直连 / 跟随系统代理 / 自定义 HTTP 代理 / 继承环境变量）
 # ---------------------------------------------------------------------------
 OUTBOUND_PROXY_KEY = "outbound_proxy"
 OUTBOUND_PROXY_MODES = ("env", "direct", "system", "custom")
 
 
 def _validate_http_proxy_url(raw):
-    """校验全局出站代理 URL（仅允许 http:// 与 https://，拒绝控制字符与越界端口）。"""
+    """校验全局出站代理 URL（仅允许 http://，拒绝 https://、socks5://、控制字符与越界端口）。"""
     import urllib.parse
     text = str(raw or "").strip()
     if not text:
@@ -1000,8 +1296,10 @@ def _validate_http_proxy_url(raw):
         text = "http://" + text
     parsed = urllib.parse.urlsplit(text)
     scheme = (parsed.scheme or "").lower()
-    if scheme not in ("http", "https"):
-        return text, "不支持的代理协议 %r（仅支持 http:// 或 https://）" % (scheme or "")
+    if scheme == "https":
+        return text, "暂不支持 https:// 代理（当前传输层会在 TLS 前明文发送 CONNECT 与代理凭据，请改用 http:// 代理地址）"
+    if scheme != "http":
+        return text, "不支持的代理协议 %r（仅支持 http://）" % (scheme or "")
     if not parsed.hostname:
         return text, "代理地址缺少主机名"
     try:
@@ -1053,7 +1351,7 @@ def set_outbound_proxy(accounts_dir, mode, url=None):
     m = str(mode or "env").strip().lower()
     if m not in OUTBOUND_PROXY_MODES:
         raise ValueError("不支持的代理模式: %s（仅支持 env/direct/system/custom）" % m)
-    with _lock:
+    with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         prev = data.get(OUTBOUND_PROXY_KEY)
         prev_url = str(prev.get("url") or "").strip() if isinstance(prev, dict) else ""
@@ -1070,6 +1368,14 @@ def set_outbound_proxy(accounts_dir, mode, url=None):
                 final_url = norm
             else:
                 final_url = ""
+        if final_url:
+            norm_final, err_final = _validate_http_proxy_url(final_url)
+            if err_final:
+                if m == "custom":
+                    raise ValueError(err_final)
+                final_url = ""
+            else:
+                final_url = norm_final
         if m == "custom" and not final_url:
             raise ValueError("自定义代理模式下必须填写代理地址（例如 http://127.0.0.1:7890）")
         data[OUTBOUND_PROXY_KEY] = {"mode": m, "url": final_url}

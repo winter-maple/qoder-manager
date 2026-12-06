@@ -56,11 +56,12 @@ def _proxy_auth_header(parsed_proxy):
 class PooledHTTPResponse(object):
     """包装 http.client.HTTPResponse，流读完关闭时自动归还底层 Keep-Alive 连接。"""
 
-    def __init__(self, pool, key, conn, resp, url):
+    def __init__(self, pool, key, conn, resp, url, pool_gen=None):
         self._pool = pool
         self._key = key
         self._conn = conn
         self._resp = resp
+        self._pool_gen = pool_gen
         self.url = url
         self.status = resp.status
         self.code = resp.status
@@ -226,7 +227,7 @@ class PooledHTTPResponse(object):
             if self._drained:
                 with self._pool._lock:
                     self._pool._stats["drained"] += 1
-            self._pool._release(self._key, self._conn)
+            self._pool._release(self._key, self._conn, pool_gen=self._pool_gen)
         else:
             self._pool._discard(self._conn)
         self._conn = None
@@ -235,11 +236,15 @@ class PooledHTTPResponse(object):
 class UpstreamHTTPPool(object):
     """线程安全的按 (scheme, host, port, proxy_url) 分桶 Keep-Alive 连接池。"""
 
-    def __init__(self, max_idle_per_key=8, idle_ttl=60.0):
+    def __init__(self, max_idle_per_key=8, idle_ttl=60.0, max_total_idle=64):
         self.max_idle_per_key = max(1, int(max_idle_per_key))
         self.idle_ttl = max(5.0, float(idle_ttl))
+        self.max_total_idle = max(self.max_idle_per_key, int(max_total_idle))
         self._lock = threading.Lock()
         self._idle = {}  # key -> list[(conn, idle_since)]
+        self._gen = 0
+        self._proxy_gens = {}  # proxy_url -> int
+        self._last_sweep = time.monotonic()
         self._ssl_ctx = ssl.create_default_context()
         self._stats = {
             "hits": 0,
@@ -250,9 +255,50 @@ class UpstreamHTTPPool(object):
             "drained": 0,
         }
 
-    def _checkout(self, key):
+    @staticmethod
+    def _close_conns(conns):
+        for c in conns:
+            if c is None:
+                continue
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def _key_gen_locked(self, key):
+        proxy_url = key[3] if isinstance(key, tuple) and len(key) >= 4 else ""
+        return (self._gen, self._proxy_gens.get(proxy_url, 0))
+
+    def _sweep_idle_locked(self, now):
+        """跨桶扫描过期与已断开连接，清空死桶并返回待在锁外关闭的连接列表。"""
+        to_close = []
+        dead_keys = []
+        for k, bucket in self._idle.items():
+            alive = []
+            for c, ts in bucket:
+                if now - ts <= self.idle_ttl and getattr(c, "sock", None) is not None:
+                    alive.append((c, ts))
+                else:
+                    to_close.append(c)
+                    self._stats["discarded"] += 1
+            if alive:
+                self._idle[k] = alive
+            else:
+                dead_keys.append(k)
+        for k in dead_keys:
+            self._idle.pop(k, None)
+        self._last_sweep = now
+        return to_close
+
+    def _checkout_with_gen(self, key):
         now = time.monotonic()
+        to_close = []
+        picked = None
+        reused = False
         with self._lock:
+            if now - self._last_sweep >= min(self.idle_ttl, 15.0):
+                to_close.extend(self._sweep_idle_locked(now))
+            gen = self._key_gen_locked(key)
             bucket = self._idle.get(key)
             while bucket:
                 conn, ts = bucket.pop()
@@ -260,47 +306,75 @@ class UpstreamHTTPPool(object):
                     self._idle.pop(key, None)
                 if now - ts <= self.idle_ttl and getattr(conn, "sock", None) is not None:
                     self._stats["hits"] += 1
-                    return conn, True
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                    picked = conn
+                    reused = True
+                    break
+                to_close.append(conn)
                 self._stats["discarded"] += 1
-            if bucket is not None and not bucket:
-                self._idle.pop(key, None)
-            self._stats["misses"] += 1
-            return None, False
+            if not reused:
+                if bucket is not None and not bucket:
+                    self._idle.pop(key, None)
+                self._stats["misses"] += 1
+        if to_close:
+            self._close_conns(to_close)
+        return picked, reused, gen
 
-    def _release(self, key, conn):
+    def _checkout(self, key):
+        conn, reused, _gen = self._checkout_with_gen(key)
+        return conn, reused
+
+    def _release(self, key, conn, *, pool_gen=None):
         if conn is None or getattr(conn, "sock", None) is None:
             self._discard(conn)
             return
         now = time.monotonic()
-        evict = None
+        to_close = []
         with self._lock:
-            bucket = self._idle.setdefault(key, [])
-            # 顺带清理该桶过期空闲连接
-            alive = []
-            for c, ts in bucket:
-                if now - ts <= self.idle_ttl and getattr(c, "sock", None) is not None:
-                    alive.append((c, ts))
-                else:
-                    try:
-                        c.close()
-                    except Exception:
-                        pass
-                    self._stats["discarded"] += 1
-            if len(alive) >= self.max_idle_per_key:
-                evict = alive.pop(0)[0]
+            if pool_gen is not None and pool_gen != self._key_gen_locked(key):
+                # 借出后连接池已 clear() 或对应代理已被驱逐：直接关闭，防止旧连接回流。
                 self._stats["discarded"] += 1
-            alive.append((conn, now))
-            self._idle[key] = alive
-            self._stats["returned"] += 1
-        if evict is not None:
-            try:
-                evict.close()
-            except Exception:
-                pass
+                to_close.append(conn)
+            else:
+                if now - self._last_sweep >= min(self.idle_ttl, 15.0):
+                    to_close.extend(self._sweep_idle_locked(now))
+                bucket = self._idle.setdefault(key, [])
+                alive = []
+                for c, ts in bucket:
+                    if now - ts <= self.idle_ttl and getattr(c, "sock", None) is not None:
+                        alive.append((c, ts))
+                    else:
+                        to_close.append(c)
+                        self._stats["discarded"] += 1
+                if len(alive) >= self.max_idle_per_key:
+                    to_close.append(alive.pop(0)[0])
+                    self._stats["discarded"] += 1
+                alive.append((conn, now))
+                self._idle[key] = alive
+                self._stats["returned"] += 1
+
+                # 强制全局空闲总连接数上限：先跨桶清过期，仍超上限则按最旧时间戳跨桶淘汰。
+                total_idle = sum(len(b) for b in self._idle.values())
+                if total_idle > self.max_total_idle:
+                    to_close.extend(self._sweep_idle_locked(now))
+                    total_idle = sum(len(b) for b in self._idle.values())
+                while total_idle > self.max_total_idle and self._idle:
+                    oldest_key = None
+                    oldest_ts = None
+                    for k, b in self._idle.items():
+                        if b and (oldest_ts is None or b[0][1] < oldest_ts):
+                            oldest_ts = b[0][1]
+                            oldest_key = k
+                    if oldest_key is None:
+                        break
+                    ev_bucket = self._idle[oldest_key]
+                    ev_conn, _ = ev_bucket.pop(0)
+                    if not ev_bucket:
+                        self._idle.pop(oldest_key, None)
+                    to_close.append(ev_conn)
+                    self._stats["discarded"] += 1
+                    total_idle -= 1
+        if to_close:
+            self._close_conns(to_close)
 
     def _discard(self, conn):
         if conn is not None:
@@ -311,22 +385,44 @@ class UpstreamHTTPPool(object):
         with self._lock:
             self._stats["discarded"] += 1
 
+    def evict_proxy(self, proxy_url):
+        """驱逐指定代理出口的全部空闲桶并递增该代理代际，阻止在飞旧连接回流。"""
+        target = str(proxy_url or "").strip()
+        to_close = []
+        with self._lock:
+            if len(self._proxy_gens) >= 256 and target not in self._proxy_gens:
+                self._gen += 1
+                self._proxy_gens.clear()
+            else:
+                self._proxy_gens[target] = self._proxy_gens.get(target, 0) + 1
+            for k in [k for k in self._idle if isinstance(k, tuple) and len(k) >= 4 and k[3] == target]:
+                bucket = self._idle.pop(k, None) or []
+                for c, _ in bucket:
+                    to_close.append(c)
+                    self._stats["discarded"] += 1
+        if to_close:
+            self._close_conns(to_close)
+
     def clear(self):
         with self._lock:
+            self._gen += 1
+            self._proxy_gens.clear()
             all_conns = [c for bucket in self._idle.values() for c, _ in bucket]
             self._idle.clear()
-        for c in all_conns:
-            try:
-                c.close()
-            except Exception:
-                pass
+        self._close_conns(all_conns)
 
     def _make_conn(self, scheme, host, port, proxy_url, timeout):
         if proxy_url:
             p = urllib.parse.urlsplit(proxy_url)
             pscheme = (p.scheme or "http").lower()
+            if pscheme != "http":
+                raise urllib.error.URLError(
+                    "unsupported proxy scheme %r (only http:// proxy is supported; "
+                    "https:// proxy is rejected to prevent cleartext CONNECT/auth leakage)"
+                    % pscheme
+                )
             phost = p.hostname
-            pport = p.port or (443 if pscheme == "https" else 80)
+            pport = p.port or 80
             if not phost:
                 raise urllib.error.URLError("invalid proxy url (missing host)")
             auth_hdrs = _proxy_auth_header(p)
@@ -336,12 +432,8 @@ class UpstreamHTTPPool(object):
                     phost, pport, timeout=timeout, context=self._ssl_ctx)
                 conn.set_tunnel(host, port, headers=auth_hdrs or None)
                 return conn, False, auth_hdrs
-            # HTTP target via HTTP/HTTPS proxy: use absolute-form request target
-            if pscheme == "https":
-                conn = http.client.HTTPSConnection(
-                    phost, pport, timeout=timeout, context=self._ssl_ctx)
-            else:
-                conn = http.client.HTTPConnection(phost, pport, timeout=timeout)
+            # HTTP target via HTTP proxy: use absolute-form request target
+            conn = http.client.HTTPConnection(phost, pport, timeout=timeout)
             return conn, True, auth_hdrs
 
         if scheme == "https":
@@ -388,7 +480,7 @@ class UpstreamHTTPPool(object):
             hdrs["Content-Length"] = str(len(body))
 
         for attempt in range(2):
-            conn, reused = self._checkout(key)
+            conn, reused, gen = self._checkout_with_gen(key)
             if conn is None:
                 conn, abs_target, proxy_auth = self._make_conn(
                     scheme, host, port, proxy_url, timeout)
@@ -428,23 +520,20 @@ class UpstreamHTTPPool(object):
                     err_body = b""
                     reusable = False
                 if reusable:
-                    self._release(key, conn)
+                    self._release(key, conn, pool_gen=gen)
                 else:
                     self._discard(conn)
                 raise urllib.error.HTTPError(
                     url, resp.status, resp.reason, resp.headers, io.BytesIO(err_body))
 
-            return PooledHTTPResponse(self, key, conn, resp, url)
+            return PooledHTTPResponse(self, key, conn, resp, url, pool_gen=gen)
 
     def status(self):
         now = time.monotonic()
         with self._lock:
-            idle_count = 0
-            for bucket in self._idle.values():
-                for c, ts in bucket:
-                    if now - ts <= self.idle_ttl and getattr(c, "sock", None) is not None:
-                        idle_count += 1
-            return {
+            to_close = self._sweep_idle_locked(now)
+            idle_count = sum(len(bucket) for bucket in self._idle.values())
+            snapshot = {
                 "enabled": pool_enabled(),
                 "idle_connections": idle_count,
                 "idle_keys": len(self._idle),
@@ -455,6 +544,9 @@ class UpstreamHTTPPool(object):
                 "discarded": self._stats["discarded"],
                 "drained": self._stats["drained"],
             }
+        if to_close:
+            self._close_conns(to_close)
+        return snapshot
 
 
 _DEFAULT_POOL = UpstreamHTTPPool()
@@ -470,3 +562,7 @@ def status():
 
 def clear():
     _DEFAULT_POOL.clear()
+
+
+def evict_proxy(proxy_url):
+    _DEFAULT_POOL.evict_proxy(proxy_url)
