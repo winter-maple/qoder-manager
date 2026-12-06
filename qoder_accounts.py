@@ -1921,6 +1921,21 @@ def _host_boundary_violation(ip, allow_local):
     return False
 
 
+_ORIG_GETADDRINFO = socket.getaddrinfo
+_OFFICIAL_QODER_HOSTS = frozenset({
+    "api.qoder.sh",
+    "api1.qoder.sh",
+    "api2.qoder.sh",
+    "api3.qoder.sh",
+    "openapi.qoder.sh",
+    "gateway.qoder.com.cn",
+    "openapi.qoder.com.cn",
+})
+_DNS_PUBLIC_CACHE = {}
+_DNS_PUBLIC_CACHE_LOCK = threading.Lock()
+_DNS_PUBLIC_CACHE_TTL = 60.0
+
+
 def validate_public_http_url(url, allow_local=False):
     """SSRF 防护：仅允许 http/https，且 host 不得指向本机/私有/保留网段。
 
@@ -1953,10 +1968,17 @@ def validate_public_http_url(url, allow_local=False):
                 "requests to private/reserved address %s are not allowed" % literal)
         return url
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    use_cache = (not allow_local and host in _OFFICIAL_QODER_HOSTS
+                 and socket.getaddrinfo is _ORIG_GETADDRINFO)
+    if use_cache:
+        with _DNS_PUBLIC_CACHE_LOCK:
+            exp_ts = _DNS_PUBLIC_CACHE.get((host, port), 0.0)
+        if exp_ts > time.monotonic():
+            return url
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        raise ValueError("cannot resolve URL host %r: %s" % (host, exc))
+        raise ValueError("cannot resolve URL host %r: %s" % (host, exc)) from exc
     addrs = []
     for info in infos:
         addr = str(info[4][0]).strip("[]")
@@ -1965,22 +1987,34 @@ def validate_public_http_url(url, allow_local=False):
         except ValueError:
             raise ValueError("URL host resolved to a non-IP address: %r" % addr)
     if addrs and all(_is_fake_ip(ip) for ip in addrs):
+        if use_cache:
+            with _DNS_PUBLIC_CACHE_LOCK:
+                _DNS_PUBLIC_CACHE[(host, port)] = time.monotonic() + _DNS_PUBLIC_CACHE_TTL
         return url  # fake-IP DNS：真实 IP 不可见，名称级校验已通过
     for ip in addrs:
         if _host_boundary_violation(ip, allow_local):
             raise ValueError(
                 "requests to private/reserved address %s are not allowed" % ip)
+    if use_cache and addrs:
+        with _DNS_PUBLIC_CACHE_LOCK:
+            _DNS_PUBLIC_CACHE[(host, port)] = time.monotonic() + _DNS_PUBLIC_CACHE_TTL
     return url
 
 
 def _retryable(exc):
-    """Transient network faults worth another attempt (TLS resets, timeouts, 5xx)."""
+    """Transient network faults worth another attempt (TLS resets, timeouts, DNS, 5xx)."""
     if isinstance(exc, ssl.SSLError):
         return True
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code >= 500
     if isinstance(exc, urllib.error.URLError):
         return True
+    if isinstance(exc, ValueError):
+        if isinstance(getattr(exc, "__cause__", None), socket.gaierror):
+            return True
+        if str(exc).lower().startswith("cannot resolve url host "):
+            return True
+        return False
     if isinstance(exc, (TimeoutError, ConnectionResetError, ConnectionAbortedError, OSError)):
         return True
     return False
@@ -2176,17 +2210,17 @@ def http_json(url, data=None, method=None, headers=None, timeout=30,
               retries=3, backoff=1.0, log=None, *, follow_redirects=True,
               proxy_map=None):
     """urlopen + json decode with retries. 所有 openapi 调用统一走这里。"""
-    validate_public_http_url(url)
     attempts = max(1, int(retries or 1))
     last = None
     for attempt in range(1, attempts + 1):
-        req = urllib.request.Request(
-            url,
-            data=data,
-            method=method or ("POST" if data is not None else "GET"),
-            headers=headers or {},
-        )
         try:
+            validate_public_http_url(url)
+            req = urllib.request.Request(
+                url,
+                data=data,
+                method=method or ("POST" if data is not None else "GET"),
+                headers=headers or {},
+            )
             if proxy_map is None:
                 opener = _opener_for_request(follow_redirects=follow_redirects)
             else:

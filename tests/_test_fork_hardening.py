@@ -623,7 +623,7 @@ try:
     check("start-qoder-proxy.bat 包含 A+B 与第三轮收口增强配置",
           "QD_COSY_CLI_PROFILE=modern" in _bat
           and "QD_COSY_NATIVE_UMID=auto" in _bat
-          and "QD_INTL_GATEWAY=https://api1.qoder.sh" in _bat
+          and "QD_INTL_GATEWAY=https://api.qoder.sh" in _bat
           and "QD_PASSTHROUGH_PARAMS=1" in _bat
           and "QD_SESSION_CACHE=memory" in _bat
           and "QD_PROXY_DEFAULT_REALM=intl" in _bat)

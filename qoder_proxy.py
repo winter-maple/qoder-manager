@@ -217,6 +217,21 @@ def _host_boundary_violation(ip, allow_local):
     return False
 
 
+_ORIG_GETADDRINFO = socket.getaddrinfo
+_OFFICIAL_QODER_HOSTS = frozenset({
+    "api.qoder.sh",
+    "api1.qoder.sh",
+    "api2.qoder.sh",
+    "api3.qoder.sh",
+    "openapi.qoder.sh",
+    "gateway.qoder.com.cn",
+    "openapi.qoder.com.cn",
+})
+_DNS_PUBLIC_CACHE = {}
+_DNS_PUBLIC_CACHE_LOCK = threading.Lock()
+_DNS_PUBLIC_CACHE_TTL = 60.0
+
+
 def validate_public_http_url(url, allow_local=False):
     """SSRF 防护：仅允许 http/https，且 host 不得指向本机/私有/保留网段。
 
@@ -249,10 +264,17 @@ def validate_public_http_url(url, allow_local=False):
                 "requests to private/reserved address %s are not allowed" % literal)
         return url
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    use_cache = (not allow_local and host in _OFFICIAL_QODER_HOSTS
+                 and socket.getaddrinfo is _ORIG_GETADDRINFO)
+    if use_cache:
+        with _DNS_PUBLIC_CACHE_LOCK:
+            exp_ts = _DNS_PUBLIC_CACHE.get((host, port), 0.0)
+        if exp_ts > time.monotonic():
+            return url
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        raise ValueError("cannot resolve URL host %r: %s" % (host, exc))
+        raise ValueError("cannot resolve URL host %r: %s" % (host, exc)) from exc
     addrs = []
     for info in infos:
         addr = str(info[4][0]).strip("[]")
@@ -261,11 +283,17 @@ def validate_public_http_url(url, allow_local=False):
         except ValueError:
             raise ValueError("URL host resolved to a non-IP address: %r" % addr)
     if addrs and all(_is_fake_ip(ip) for ip in addrs):
+        if use_cache:
+            with _DNS_PUBLIC_CACHE_LOCK:
+                _DNS_PUBLIC_CACHE[(host, port)] = time.monotonic() + _DNS_PUBLIC_CACHE_TTL
         return url  # fake-IP DNS：真实 IP 不可见，名称级校验已通过
     for ip in addrs:
         if _host_boundary_violation(ip, allow_local):
             raise ValueError(
                 "requests to private/reserved address %s are not allowed" % ip)
+    if use_cache and addrs:
+        with _DNS_PUBLIC_CACHE_LOCK:
+            _DNS_PUBLIC_CACHE[(host, port)] = time.monotonic() + _DNS_PUBLIC_CACHE_TTL
     return url
 
 
@@ -8764,13 +8792,20 @@ def _is_transient_upstream(code, detail):
 
 
 def _is_transient_transport(exc):
-    """传输层瞬时故障（对 qoder.sh 的 TLS/连接抖动很常见）：可同账号重试。
+    """传输层瞬时故障（对 qoder.sh 的 TLS/连接/DNS 抖动很常见）：可同账号重试与换域。
 
-    覆盖 SSL EOF/重置、连接重置/中止、超时、以及 URLError 包装的上述原因
-    （含按字符串描述判断的情形，如 "SSL: UNEXPECTED_EOF_WHILE_READING"）。
+    覆盖 SSL EOF/重置、连接重置/中止、超时、瞬时 DNS 解析失败（含
+    validate_public_http_url 包装的 ValueError(cannot resolve URL host)），
+    以及 URLError 包装的上述原因（含按字符串描述判断的情形）。
     """
     if isinstance(exc, urllib.error.URLError):
         return _is_transient_transport(getattr(exc, "reason", None))
+    if isinstance(exc, ValueError):
+        if isinstance(getattr(exc, "__cause__", None), socket.gaierror):
+            return True
+        if str(exc).lower().startswith("cannot resolve url host "):
+            return True
+        return False
     if isinstance(exc, (ssl.SSLError, ConnectionResetError,
                         ConnectionAbortedError, TimeoutError,
                         ConnectionError, OSError)):
@@ -8778,7 +8813,8 @@ def _is_transient_transport(exc):
     if isinstance(exc, str):
         low = exc.lower()
         return any(k in low for k in ("ssl", "eof", "reset", "timed out",
-                                      "broken pipe", "connection"))
+                                      "broken pipe", "connection",
+                                      "getaddrinfo", "temporary failure in name resolution"))
     return False
 
 

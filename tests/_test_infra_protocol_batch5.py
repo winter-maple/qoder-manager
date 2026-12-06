@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """Batch 5 regressions: streaming/Anthropic/proxy-bypass protocol edges, Docker/scripts/CI/docs hardening."""
+import io
 import json
 import os
 import re
 import socket
 import sys
 import types
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -180,5 +182,102 @@ check("documentation & template drift fixed (no start-qoder-proxy-lan.bat, port 
       "start-qoder-proxy-lan.bat" not in _deploy_doc
       and "8790" in _env_ex and "7864" not in _env_ex and "FastAPI" not in _env_ex
       and "Python 3.9+" in _webui_md and "原创双环 Q 图标" in _desk_md and "--devtools" in _desk_md)
+
+# ---------------------------------------------------------------- 6) DNS transient failover & aligned INTL default gateway
+print("[6] DNS transient failover, launcher INTL gateway default & SSRF preservation")
+check("QoderManager.cs and start-qoder-proxy.bat default QD_INTL_GATEWAY to https://api.qoder.sh",
+      'SetEnvDefault(envMap, "QD_INTL_GATEWAY", "https://api.qoder.sh");' in _cs
+      and 'QD_INTL_GATEWAY=https://api.qoder.sh' in _start_bat
+      and "api1.qoder.sh" not in _cs and "api1.qoder.sh" not in _start_bat)
+
+_dns_err = ValueError("cannot resolve URL host 'api.qoder.sh': [Errno 11001] getaddrinfo failed")
+_dns_err.__cause__ = socket.gaierror(11001, "getaddrinfo failed")
+_ssrf_err = ValueError("requests to private/reserved address 10.0.0.1 are not allowed")
+check("_is_transient_transport treats DNS resolve ValueError as transient and keeps SSRF/generic ValueError non-transient",
+      P._is_transient_transport(_dns_err) is True
+      and P._is_transient_transport(ValueError("cannot resolve URL host 'api1.qoder.sh': fail")) is True
+      and P._is_transient_transport(_ssrf_err) is False
+      and P._is_transient_transport(ValueError("nope")) is False)
+check("qoder_accounts._retryable treats DNS resolve ValueError as retryable and SSRF ValueError as non-retryable",
+      A._retryable(_dns_err) is True and A._retryable(_ssrf_err) is False)
+
+# Real open_upstream DNS failover: hosts[0] raises gaierror -> switches to hosts[1] and returns 200
+_acc_dns = A.Account({"uid": "dns-failover-1", "nickname": "dns", "realm": "intl", "accessToken": "tok"})
+_acc_dns.enabled = True
+_dns_seen_hosts = []
+
+
+def _fake_validate_dns(url):
+    host = P.urllib.parse.urlsplit(url).hostname
+    _dns_seen_hosts.append(host)
+    if host == "api.qoder.sh":
+        raise ValueError("cannot resolve URL host 'api.qoder.sh': [Errno 11001] getaddrinfo failed") from socket.gaierror(11001, "getaddrinfo failed")
+    return url
+
+
+class _FakeSess:
+    def headers(self, encoded, url, model_key="", sse=True):
+        return {"Authorization": "Bearer tok"}
+
+
+class _FakeResp(io.BytesIO):
+    status = 200
+
+
+with mock.patch.object(P, "POOL", SimpleNamespace(accounts=[_acc_dns], pick=lambda **k: _acc_dns, affinity=SimpleNamespace(unbind=lambda *a: None))), \
+     mock.patch.object(P, "gateway_candidates", return_value=["https://api.qoder.sh", "https://api3.qoder.sh"]), \
+     mock.patch.object(P, "validate_public_http_url", side_effect=_fake_validate_dns), \
+     mock.patch.object(P, "_get_cosy_session", return_value=_FakeSess()), \
+     mock.patch.object(P.urllib.request, "urlopen", return_value=_FakeResp(b"data: {}\n\n")), \
+     mock.patch.object(P.time, "sleep"):
+    _resp_dns, _acct_dns, _ = P.open_upstream(
+        {"model": "DeepSeek-Flash", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+        target_realm="intl", only_account=_acc_dns,
+    )
+    check("open_upstream fails over from DNS-failing api.qoder.sh to api3.qoder.sh without 502 or cooldown",
+          _resp_dns is not None and _dns_seen_hosts == ["api.qoder.sh", "api3.qoder.sh"]
+          and _acc_dns.cooldown_until == 0,
+          (_dns_seen_hosts, _acc_dns.cooldown_until))
+
+# Real http_json DNS retry: fails once with gaierror, succeeds on attempt 2; SSRF rejected immediately
+_hj_calls = [0]
+
+
+def _fake_gai_flaky(host, port, **kw):
+    _hj_calls[0] += 1
+    if _hj_calls[0] == 1:
+        raise socket.gaierror(11001, "transient dns")
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.212.120.142", port))]
+
+
+class _FakeOpener:
+    def open(self, req, timeout=30):
+        return io.BytesIO(b'{"ok": true}')
+
+
+with mock.patch.object(socket, "getaddrinfo", side_effect=_fake_gai_flaky), \
+     mock.patch.object(A, "_opener_for_request", return_value=_FakeOpener()), \
+     mock.patch.object(A.time, "sleep"):
+    _hj_res = A.http_json("https://openapi.qoder.sh/api/v2/user/plan", retries=2, backoff=0)
+    check("http_json retries transient DNS gaierror and succeeds on attempt 2",
+          _hj_res == {"ok": True} and _hj_calls[0] == 2, (_hj_res, _hj_calls[0]))
+
+_ssrf_calls = [0]
+
+
+def _fake_gai_priv(host, port, **kw):
+    _ssrf_calls[0] += 1
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))]
+
+
+_ssrf_blocked = False
+with mock.patch.object(socket, "getaddrinfo", side_effect=_fake_gai_priv), \
+     mock.patch.object(A.time, "sleep"):
+    try:
+        A.http_json("https://openapi.qoder.sh/api/v2/user/plan", retries=3, backoff=0)
+    except ValueError:
+        _ssrf_blocked = True
+check("http_json does NOT retry SSRF private-IP rejection (fails on attempt 1)",
+      _ssrf_blocked and _ssrf_calls[0] == 1, (_ssrf_blocked, _ssrf_calls[0]))
 
 finish()

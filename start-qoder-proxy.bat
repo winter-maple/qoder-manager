@@ -31,7 +31,7 @@ if not defined QD_STRUCTURED_TOOL_HISTORY_REALMS set "QD_STRUCTURED_TOOL_HISTORY
 if not defined QD_COSY_VERSION set "QD_COSY_VERSION=auto"
 if not defined QD_COSY_CLI_PROFILE set "QD_COSY_CLI_PROFILE=modern"
 if not defined QD_COSY_NATIVE_UMID set "QD_COSY_NATIVE_UMID=auto"
-if not defined QD_INTL_GATEWAY set "QD_INTL_GATEWAY=https://api1.qoder.sh"
+if not defined QD_INTL_GATEWAY set "QD_INTL_GATEWAY=https://api.qoder.sh"
 if not defined QD_PASSTHROUGH_PARAMS set "QD_PASSTHROUGH_PARAMS=1"
 if not defined QD_SESSION_CACHE set "QD_SESSION_CACHE=memory"
 if not defined QD_PROXY_DEFAULT_REALM set "QD_PROXY_DEFAULT_REALM=intl"

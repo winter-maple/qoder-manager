@@ -520,7 +520,7 @@ namespace QoderManagerDesktop
                 SetEnvDefault(envMap, "QD_COSY_VERSION", "auto");
                 SetEnvDefault(envMap, "QD_COSY_CLI_PROFILE", "modern");
                 SetEnvDefault(envMap, "QD_COSY_NATIVE_UMID", "auto");
-                SetEnvDefault(envMap, "QD_INTL_GATEWAY", "https://api1.qoder.sh");
+                SetEnvDefault(envMap, "QD_INTL_GATEWAY", "https://api.qoder.sh");
                 SetEnvDefault(envMap, "QD_PASSTHROUGH_PARAMS", "1");
                 SetEnvDefault(envMap, "QD_SESSION_CACHE", "memory");
                 SetEnvDefault(envMap, "QD_PROXY_DEFAULT_REALM", "intl");
