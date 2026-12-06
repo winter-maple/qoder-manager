@@ -7,6 +7,14 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.106`；下方保留历史内核演进记录以供追溯。
 
+## v1.0.5 — Windows 单文件一键安装包与高 DPI 安装向导（2026-12-06）
+
+### 新增
+
+- **Windows 单文件一键安装包（`QoderManagerSetup.exe`）**：内置完整便携版应用与官方 **Python 3.12.10 Embeddable x64** 运行时，用户免装 Python / Node.js、默认用户级安装至 `%LocalAppData%\QoderManager`（零 UAC 弹窗），开箱即用；自动创建桌面与开始菜单快捷方式、注册 Windows「设置 → 应用」一键卸载（卸载时可选保留 `accounts` 与 `logs`），并支持 `--self-test` 与 `--silent` 无头安装。
+- **高 DPI 深色 Fluent 图形化安装向导**：全面适配 100%–200%+ 系统缩放，内置圆角卡片、聚焦高亮输入框、暗色复选框与蓝青渐变进度条；首次安装可直接图形化设置或一键生成并复制 16 位高强度面板密码（经 UTF-8 stdin 传给内嵌 Python 写 PBKDF2-SHA256 哈希，明文不入命令行也不落盘）；覆盖升级自动识别现有安装、停止目标目录进程并完整保留账号、面板密码、API Key 与历史日志。
+- **CI 自动构建与发布**：`release.yml` 在每次打 `v*` 标签时自动构建并校验 `QoderManagerSetup.exe` 与 `.sha256`，随便携 ZIP 一并上传 GitHub Releases；`tests.yml` 新增安装器编译自检与全项目 6 处版本号同步校验。
+
 ## v1.0.4 — 国际版主域对齐与瞬时 DNS 502 根治（2026-12-06）
 
 ### 修复
