@@ -1,6 +1,7 @@
 import axios, {AxiosError} from 'axios';
 import {BASE_PATH} from './base-path';
 import {t, tp} from './i18n';
+import {translateBackendMessage} from './i18n/tasklog';
 import type {Realm} from './realm-context';
 import type {
   Account,
@@ -137,7 +138,7 @@ export function errText(e: unknown): string {
       if (typeof msg === 'string' && msg) raw = msg;
     }
   }
-  if (raw) return tp(raw);
+  if (raw) return translateBackendMessage(raw);
   if (ax?.response?.status === 403) return t('error.forbidden');
   const fallback = ax?.message || '';
   return fallback ? tp(fallback) : tp('请求失败');

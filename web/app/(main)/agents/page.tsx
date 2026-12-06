@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useRealm} from '@/lib/realm-context';
+import {useI18n} from '@/lib/i18n/provider';
 import {keyApi, qoderApi, errText} from '@/lib/api';
 import {notify} from '@/lib/toast';
 import {PageHeader} from '@/components/common/layout/PageHeader';
@@ -61,6 +62,7 @@ interface ClientRow {
 
 export default function AgentsPage() {
   const {realm} = useRealm();
+  const {t, tp} = useI18n();
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'automatic' | 'installed' | 'configured'>('all');
   const [baseUrl, setBaseUrl] = useState(() =>
@@ -101,10 +103,12 @@ export default function AgentsPage() {
         c.id.toLowerCase().includes(kw) ||
         (c.label || '').toLowerCase().includes(kw) ||
         (c.category || '').toLowerCase().includes(kw) ||
-        (c.desc || '').toLowerCase().includes(kw)
+        (c.category ? tp(c.category).toLowerCase().includes(kw) : false) ||
+        (c.desc || '').toLowerCase().includes(kw) ||
+        (c.desc ? tp(c.desc).toLowerCase().includes(kw) : false)
       );
     });
-  }, [clients, filterMode, search]);
+  }, [clients, filterMode, search, tp]);
 
   async function resolveApiKey(): Promise<string> {
     if (customKey.trim()) return customKey.trim();
@@ -129,7 +133,7 @@ export default function AgentsPage() {
         model: selectedModel === 'auto' ? undefined : selectedModel,
         fetch_models: true,
       });
-      notify.ok(`已一键接入 ${client.label}`, '写入前已自动备份原配置，可随时还原');
+      notify.ok(t('agents.applyOk', {label: client.label}), t('agents.applyOkHint'));
       await reload();
     } catch (e) {
       notify.err(errText(e));
@@ -142,7 +146,7 @@ export default function AgentsPage() {
     setBusyId(client.id);
     try {
       await qoderApi.restoreAgent(client.id);
-      notify.ok(`已还原 ${client.label} 原有配置`);
+      notify.ok(t('agents.restoreOk', {label: client.label}));
       await reload();
     } catch (e) {
       notify.err(errText(e));
@@ -169,9 +173,9 @@ export default function AgentsPage() {
           .join('\n\n');
       }
       if (!text && typeof res.guide === 'string' && res.guide.trim()) {
-        text = res.guide.trim();
+        text = tp(res.guide.trim());
       } else if (text && typeof res.guide === 'string' && res.guide.trim()) {
-        text = `# 说明: ${res.guide.trim()}\n\n${text}`;
+        text = `${t('agents.guideCommentPrefix', {guide: tp(res.guide.trim())})}\n\n${text}`;
       }
       if (!text) {
         text = typeof res.snippet === 'string'
@@ -190,12 +194,12 @@ export default function AgentsPage() {
 
   const header = (
     <PageHeader
-      title="智能体一键配置"
-      description="检测本机 AI 编程客户端，支持一键写入配置与备份还原（含 Claude Code / Codex / OpenCode / Aider 等）"
+      title={t('agents.title')}
+      description={t('agents.description')}
       actions={
         <Button variant="outline" size="sm" className="rounded-full" onClick={() => void reload()}>
           <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-          重新检测
+          {t('agents.rescan')}
         </Button>
       }
     />
@@ -224,27 +228,27 @@ export default function AgentsPage() {
   return (
     <div className="flex flex-col gap-4 md:gap-6" aria-busy={isRefreshing}>
       {header}
-      {Object.keys(errors).length > 0 && <LoadError message="部分数据刷新失败" onRetry={reload} />}
+      {Object.keys(errors).length > 0 && <LoadError message={t('state.partialFailed')} onRetry={reload} />}
 
       <section className="grid grid-cols-2 gap-3 lg:grid-cols-4 md:gap-4">
-        <StatCard label="覆盖客户端" value={String(clients.length)} hint="支持检测与指引" icon={Terminal} tone="info" />
-        <StatCard label="支持一键接入" value={String(autoCount)} hint="写入前自动备份" icon={Wand2} tone="accent" />
-        <StatCard label="本机已安装" value={String(installedCount)} hint={loopback ? '本机模式可直接写入' : '远程访问仅提供模板'} icon={Sparkles} tone="warning" />
-        <StatCard label="已接入网关" value={String(configuredCount)} hint="随时可一键还原" icon={CheckCircle2} tone="success" />
+        <StatCard label={t('agents.statCovered')} value={String(clients.length)} hint={t('agents.statCoveredHint')} icon={Terminal} tone="info" />
+        <StatCard label={t('agents.statAuto')} value={String(autoCount)} hint={t('agents.statAutoHint')} icon={Wand2} tone="accent" />
+        <StatCard label={t('agents.statInstalled')} value={String(installedCount)} hint={loopback ? t('agents.statInstalledLocalHint') : t('agents.statInstalledRemoteHint')} icon={Sparkles} tone="warning" />
+        <StatCard label={t('agents.statConfigured')} value={String(configuredCount)} hint={t('agents.statConfiguredHint')} icon={CheckCircle2} tone="success" />
       </section>
 
       <section className="rounded-[20px] bg-muted p-4">
         <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
           <div className="space-y-1.5">
-            <Label className="text-[11px] text-muted-foreground">网关地址 (Base URL)</Label>
+            <Label className="text-[11px] text-muted-foreground">{t('agents.baseUrl')}</Label>
             <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} className="bg-background font-mono text-xs" />
           </div>
           <div className="space-y-1.5">
-            <Label className="text-[11px] text-muted-foreground">使用已有密钥</Label>
+            <Label className="text-[11px] text-muted-foreground">{t('agents.existingKey')}</Label>
             <Select value={selectedKeyId} onValueChange={setSelectedKeyId}>
               <SelectTrigger className="bg-background"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="__none__">留空 / 手动填写</SelectItem>
+                <SelectItem value="__none__">{t('agents.existingKeyNone')}</SelectItem>
                 {keys.map((k) => (
                   <SelectItem key={k.id} value={String(k.id)}>{k.name} ({k.prefix})</SelectItem>
                 ))}
@@ -252,20 +256,20 @@ export default function AgentsPage() {
             </Select>
           </div>
           <div className="space-y-1.5">
-            <Label className="text-[11px] text-muted-foreground">手动指定 API Key（可选）</Label>
+            <Label className="text-[11px] text-muted-foreground">{t('agents.manualKey')}</Label>
             <Input
               value={customKey}
               onChange={(e) => setCustomKey(e.target.value)}
-              placeholder="留空则使用左侧所选密钥"
+              placeholder={t('agents.manualKeyPlaceholder')}
               className="bg-background font-mono text-xs"
             />
           </div>
           <div className="space-y-1.5">
-            <Label className="text-[11px] text-muted-foreground">默认预填模型</Label>
+            <Label className="text-[11px] text-muted-foreground">{t('agents.defaultModel')}</Label>
             <Select value={selectedModel} onValueChange={setSelectedModel}>
               <SelectTrigger className="bg-background"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="auto">auto (自动路由)</SelectItem>
+                <SelectItem value="auto">{t('agents.autoModel')}</SelectItem>
                 {modelList.map((m) => (
                   <SelectItem key={m} value={m}>{m}</SelectItem>
                 ))}
@@ -281,16 +285,16 @@ export default function AgentsPage() {
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索客户端名称或类型…"
+            placeholder={t('agents.searchPlaceholder')}
             className="h-8 rounded-full bg-muted pl-8 text-xs"
           />
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {([
-            ['all', `全部 (${clients.length})`],
-            ['automatic', `支持一键 (${autoCount})`],
-            ['installed', `已安装 (${installedCount})`],
-            ['configured', `已接入 (${configuredCount})`],
+            ['all', t('agents.filterAll', {n: clients.length})],
+            ['automatic', t('agents.filterAuto', {n: autoCount})],
+            ['installed', t('agents.filterInstalled', {n: installedCount})],
+            ['configured', t('agents.filterConfigured', {n: configuredCount})],
           ] as const).map(([val, label]) => (
             <Button
               key={val}
@@ -315,14 +319,14 @@ export default function AgentsPage() {
                     <span className="truncate text-sm font-medium">{c.label}</span>
                     {c.configured && (
                       <Badge variant="secondary" className="h-4 rounded-full bg-emerald-500/15 px-1.5 text-[10px] text-emerald-500">
-                        已接入
+                        {t('agents.badgeConfigured')}
                       </Badge>
                     )}
                   </div>
                   <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
-                    {c.category && <span>{c.category}</span>}
+                    {c.category && <span>{tp(c.category)}</span>}
                     {c.protocol && <Badge variant="outline" className="h-4 rounded-full px-1.5 font-mono text-[10px]">{c.protocol}</Badge>}
-                    {c.installed && <Badge variant="secondary" className="h-4 rounded-full px-1.5 text-[10px]">已安装</Badge>}
+                    {c.installed && <Badge variant="secondary" className="h-4 rounded-full px-1.5 text-[10px]">{t('agents.badgeInstalled')}</Badge>}
                   </div>
                 </div>
                 {c.docs_url && (
@@ -331,13 +335,13 @@ export default function AgentsPage() {
                     target="_blank"
                     rel="noopener noreferrer"
                     className="text-muted-foreground hover:text-foreground"
-                    title="官方文档"
+                    title={t('agents.officialDocs')}
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
                   </a>
                 )}
               </div>
-              <p className="text-xs leading-5 text-muted-foreground">{c.desc || c.guide || ''}</p>
+              <p className="text-xs leading-5 text-muted-foreground">{tp(c.desc || c.guide || '')}</p>
               {c.config_paths && c.config_paths.length > 0 && (
                 <div className="truncate font-mono text-[10px] text-muted-foreground/80" title={c.config_paths[0]}>
                   {c.config_paths[0]}
@@ -354,7 +358,7 @@ export default function AgentsPage() {
                   onClick={() => void handleApply(c)}
                 >
                   {busyId === c.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Wand2 className="h-3 w-3" />}
-                  {c.configured ? '重新写入' : '一键接入'}
+                  {c.configured ? t('agents.reapply') : t('agents.apply')}
                 </Button>
               )}
               {c.configured && loopback && (
@@ -366,7 +370,7 @@ export default function AgentsPage() {
                   onClick={() => void handleRestore(c)}
                 >
                   <RotateCcw className="h-3 w-3" />
-                  还原
+                  {t('agents.restore')}
                 </Button>
               )}
               <Button
@@ -377,7 +381,7 @@ export default function AgentsPage() {
                 onClick={() => void handleViewTemplate(c)}
               >
                 <FileCode2 className="h-3 w-3" />
-                配置示例
+                {t('agents.template')}
               </Button>
             </div>
           </div>
@@ -387,12 +391,12 @@ export default function AgentsPage() {
       <Dialog open={!!tplDialog} onOpenChange={(v) => !v && setTplDialog(null)}>
         <DialogContent className="max-w-[640px]" showCloseButton>
           <DialogHeader>
-            <DialogTitle>{tplDialog?.label} — 配置示例</DialogTitle>
-            <DialogDescription>可复制后手动写入对应客户端配置文件</DialogDescription>
+            <DialogTitle>{t('agents.templateTitle', {label: tplDialog?.label ?? ''})}</DialogTitle>
+            <DialogDescription>{t('agents.templateDesc')}</DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-3 px-5 pb-5">
             <div className="flex justify-end">
-              {tplDialog && <CopyButton value={tplDialog.content} label="复制配置" className="h-7 rounded-full px-3 text-xs" />}
+              {tplDialog && <CopyButton value={tplDialog.content} label={t('agents.copyConfig')} className="h-7 rounded-full px-3 text-xs" />}
             </div>
             <pre className="scroll-slim max-h-[60vh] overflow-auto rounded-xl bg-muted p-3 font-mono text-[11px] leading-5">
               {tplDialog?.content}

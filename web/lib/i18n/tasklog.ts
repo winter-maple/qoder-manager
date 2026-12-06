@@ -57,6 +57,28 @@ const RULES: ResultRule[] = [
     new RegExp(`^(${STAGE_LABELS})[:：]\\s*([\\s\\S]+)$`),
     (m) => tStatic('tasks.stageLine', {label: tpStatic(m[1]), detail: tpStatic(m[2])}),
   ],
+
+  // ── Qoder 后端常见模板句（签到 / 活动 / 冷却 / 错误）────────────────
+  [/^登录尝试过多，请等待\s*(\d+)\s*秒$/, (m) => tStatic('error.loginRateLimited', {n: m[1]})],
+  [/^上游返回 HTTP\s*(\d+)$/, (m) => tStatic('error.upstreamHttp', {code: m[1]})],
+  [/^手动冷却[:：]\s*([\s\S]+)$/, (m) => tStatic('error.manualCoolingReason', {reason: tpStatic(m[1].trim())})],
+  [/^活动领取成功\s*\+(\d+)\s*Credits（([\s\S]+)）$/, (m) => tStatic('tasks.tplClaimSuccess', {n: m[1], name: tpStatic(m[2])})],
+  [/^签到成功\s*\+(\d+)\s*积分$/, (m) => tStatic('tasks.tplCheckinOkPoints', {n: m[1]})],
+  [/^签到成功\s*\+(\S+)$/, (m) => tStatic('tasks.tplCheckinOkCredits', {n: m[1]})],
+  [/^领取成功\s*\+(\d+)\s*积分$/, (m) => tStatic('tasks.tplProClaimOk', {n: m[1]})],
+  [/^今日活动奖励已领取（([\s\S]+)）$/, (m) => tStatic('tasks.tplClaimAlready', {name: tpStatic(m[1])})],
+  [/^可领取\s*(\S+)\s*Credits（([\s\S]+)）——\s*点「一键签到」自动领取$/, (m) => tStatic('tasks.tplClaimableHint', {n: m[1], name: tpStatic(m[2])})],
+  [/^今日已领取(.*?)（([\s\S]+)），明日再来$/, (m) => tStatic('tasks.tplClaimedTodayHint', {reward: m[1], name: tpStatic(m[2])})],
+  [/^上游确认处理（([\s\S]+)），本次未新增积分$/, (m) => tStatic('tasks.tplUpstreamHandledNoCredit', {name: tpStatic(m[1])})],
+  [/^同人已领取：同一设备\/身份下的其他账号本轮已领过（服务端按人去重，failureCode=([^）]+)）$/, (m) => tStatic('tasks.tplSamePersonDedup', {code: m[1]})],
+  [/^名额已发完，次日 10:00 后可再领：([\s\S]+?)（活动\s*([^）]+)）$/, (m) => tStatic('tasks.tplQuotaExhausted', {name: tpStatic(m[1]), code: m[2]})],
+  [/^需先在官方桌面端完成新人任务后可领：([\s\S]+?)（活动\s*([^）]+)）$/, (m) => tStatic('tasks.tplNeedNewcomer', {name: tpStatic(m[1]), code: m[2]})],
+  [/^活动领取未成功[:：]\s*([\s\S]+)$/, (m) => tStatic('tasks.tplClaimFailed', {reason: tpStatic(m[1])})],
+  [/^已领取[:：]\s*([\s\S]+)$/, (m) => tStatic('tasks.tplClaimedItem', {name: tpStatic(m[1])})],
+  [/^可领取[:：]\s*([\s\S]+?)\s*——\s*点「一键签到」自动领取$/, (m) => tStatic('tasks.tplClaimableItem', {name: tpStatic(m[1])})],
+  [/^今日名额已发完（每日 10:00 刷新，次日再来）[:：]\s*([\s\S]+)$/, (m) => tStatic('tasks.tplExhaustedItem', {name: tpStatic(m[1])})],
+  [/^活动已结束\/未开始[:：]\s*([\s\S]+)$/, (m) => tStatic('tasks.tplEndedOrNotStartedItem', {name: tpStatic(m[1])})],
+  [/^活动已结束[:：]\s*([\s\S]+)$/, (m) => tStatic('tasks.tplEndedItem', {name: tpStatic(m[1])})],
 ];
 
 /**
@@ -70,6 +92,15 @@ export function translateTaskLogText(message: string): string | null {
     if (hit) return build(hit);
   }
   return null;
+}
+
+/**
+ * 通用后端文案本地化：先试参数化模板，再查短语表，未收录时原样返回。
+ */
+export function translateBackendMessage(message: string): string {
+  const body = (message || '').trim();
+  if (!body) return '';
+  return translateTaskLogText(body) ?? tpStatic(body);
 }
 
 /**

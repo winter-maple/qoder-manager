@@ -835,7 +835,7 @@ export default function LogsPage() {
                 ['latency', t('logs.rowLatency'), fmtLatency(detail.latency_ms)],
                 [
                   'tps',
-                  '输出速率',
+                  t('logs.rowTps'),
                   typeof detail.tokens_per_sec === 'number' && detail.tokens_per_sec > 0
                     ? `${detail.tokens_per_sec.toFixed(1)} tok/s`
                     : '—',

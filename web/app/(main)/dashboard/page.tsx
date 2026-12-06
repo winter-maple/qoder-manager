@@ -654,9 +654,9 @@ export default function DashboardPage() {
                     {dedicatedTotal > 0 && (
                       <span
                         className="rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-medium leading-3 tracking-normal text-sky-600 dark:text-sky-400"
-                        title="专属积分包合计（如 SOTA / QBot 专属积分，仅限特定模型/功能优先抵扣，不计入通用余额）"
+                        title={t('dashboard.dedicatedTitle')}
                       >
-                        +{fmtNumber(dedicatedTotal)} 专属
+                        {t('dashboard.dedicatedBadge', {n: fmtNumber(dedicatedTotal)})}
                       </span>
                     )}
                     <CreditCountdown expiries={expiryShown} />

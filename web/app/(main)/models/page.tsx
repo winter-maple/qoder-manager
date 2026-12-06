@@ -111,7 +111,7 @@ function sourceLabel(source: string, fallback: string, t: (key: string) => strin
 /** 一张统计卡（统一的 StatCard）：模型页只关心数值与副文案。 */
 
 export default function ModelsPage() {
-  const {t, locale} = useI18n();
+  const {t, tp, locale} = useI18n();
   const {realm, label: realmName} = useRealm();
 
   const [q, setQ] = useState('');
@@ -458,7 +458,7 @@ export default function ModelsPage() {
                     <TableRow key={m.id} className="border-b border-border/40">
                       <TableCell className="pl-4">
                         {/* 模型描述挂在名称上做悬浮提示：避免多行文案把行高撑开 */}
-                        <div className="flex flex-col gap-0.5 py-0.5" title={m.description || undefined}>
+                        <div className="flex flex-col gap-0.5 py-0.5" title={m.description ? tp(m.description) : undefined}>
                           {titles.secondary ? (
                             <>
                               <span className="text-xs font-medium">{titles.primary}</span>
@@ -547,15 +547,20 @@ export default function ModelsPage() {
                                   key={tag}
                                   variant="secondary"
                                   className="rounded-md bg-muted text-[10px] text-muted-foreground"
-                                  title={m.disabled_reason || undefined}
+                                  title={m.disabled_reason ? tp(m.disabled_reason) : undefined}
                                 >
-                                  已禁用
+                                  {t('models.badgeDisabled')}
                                 </Badge>
                               );
                             }
-                            const label = tag.startsWith('badge:') ? tag.slice(6) : tag;
-                            if (!label) return null;
-                            const isBan = label === '已封禁';
+                            const rawLabel = tag.startsWith('badge:') ? tag.slice(6) : tag;
+                            if (!rawLabel) return null;
+                            const isBan = rawLabel === '已封禁';
+                            const displayLabel = isBan
+                              ? t('models.badgeBanned')
+                              : rawLabel === '限时免费'
+                                ? t('models.badgeFreeLimited')
+                                : tp(rawLabel);
                             return (
                               <Badge
                                 key={tag}
@@ -567,7 +572,7 @@ export default function ModelsPage() {
                                     : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400',
                                 )}
                               >
-                                {label}
+                                {displayLabel}
                               </Badge>
                             );
                           })}

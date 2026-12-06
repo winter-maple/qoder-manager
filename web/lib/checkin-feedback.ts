@@ -45,9 +45,51 @@ export interface CheckinFeedback {
   description?: string;
 }
 
-function rowLabel(row: CheckinResultRow): string {
+export type CheckinTFn = (key: string, params?: Record<string, string | number>) => string;
+
+export interface CheckinI18nOptions {
+  t?: CheckinTFn;
+  translateMessage?: (msg: string) => string;
+}
+
+const DEFAULT_STRINGS: Record<string, string> = {
+  'tasks.fbJoinMore': '{items} 等 {total} 个账号',
+  'tasks.fbSuffixAlready': '另有 {n} 个本轮已签',
+  'tasks.fbSuffixSkipped': '另有 {n} 个不可签到',
+  'tasks.fbSuffixSkipTasks': '另有 {n} 个已设置不参与任务',
+  'tasks.fbClaimedPart': '到账 {n} 个',
+  'tasks.fbNoCreditPart': '无新增 {n} 个',
+  'tasks.fbFailedPart': '失败 {n} 个',
+  'tasks.fbPartialTitle': '签到部分完成 +{earned} Credits',
+  'tasks.fbSuccessTitle': '签到成功 +{earned} Credits',
+  'tasks.fbSuccessFallback': '{n} 个账号领取成功',
+  'tasks.fbFailedAllTitle': '签到失败（{n} 个账号）',
+  'tasks.fbFailedFallback': '请查看「任务」页日志排查原因',
+  'tasks.fbNoCreditFallback': '当前账号暂无可领取的官方活动',
+  'tasks.fbNoCreditTitle': '本次未新增积分（+0 Credits）',
+  'tasks.fbNextWindow': '下次可签到 {note}',
+  'tasks.fbAlreadyFallback': '{n} 个账号本轮已签到',
+  'tasks.fbAlreadyTitle': '本轮已签到（+0 Credits）',
+  'tasks.fbNoAccountTitle': '没有可签到的账号',
+  'tasks.fbSingleFailedTitle': '签到失败',
+  'tasks.fbSingleAlreadyFallback': '本轮活动奖励已领取',
+  'tasks.dailyRefreshDefault': '每日 10:00（UTC+8）刷新',
+  'common.listSeparator': '，',
+};
+
+function defaultT(key: string, params?: Record<string, string | number>): string {
+  const tpl = DEFAULT_STRINGS[key] ?? key;
+  if (!params) return tpl;
+  return tpl.replace(/\{(\w+)\}/g, (raw, name: string) => {
+    const v = params[name];
+    return v === undefined ? raw : String(v);
+  });
+}
+
+function rowLabel(row: CheckinResultRow, trMsg?: (msg: string) => string): string {
   const name = (row.nickname || row.uid?.slice(0, 8) || '').trim();
-  const msg = (row.message || '').trim();
+  const rawMsg = (row.message || '').trim();
+  const msg = rawMsg && trMsg ? trMsg(rawMsg) : rawMsg;
   if (name && msg) return `${name}: ${msg}`;
   return msg || name;
 }
@@ -75,11 +117,16 @@ function pickNextNote(r: {next_available_note?: string | null; results?: Checkin
   return '';
 }
 
-function joinDetails(rows: CheckinResultRow[], maxItems = 2): string {
-  const texts = rows.map(rowLabel).filter(Boolean);
+function joinDetails(
+  rows: CheckinResultRow[],
+  tFn: CheckinTFn,
+  trMsg?: (msg: string) => string,
+  maxItems = 2,
+): string {
+  const texts = rows.map((row) => rowLabel(row, trMsg)).filter(Boolean);
   if (texts.length === 0) return '';
-  if (texts.length <= maxItems) return texts.join('；');
-  return `${texts.slice(0, maxItems).join('；')} 等 ${texts.length} 个账号`;
+  if (texts.length <= maxItems) return texts.join(' · ');
+  return tFn('tasks.fbJoinMore', {items: texts.slice(0, maxItems).join(' · '), total: texts.length});
 }
 
 /**
@@ -91,7 +138,13 @@ function joinDetails(rows: CheckinResultRow[], maxItems = 2): string {
  *   · 上游未报错但未新增积分（no_credit）报警告并透出原因，绝不写成「签到成功」；
  *   · 失败报错误或部分警告。
  */
-export function classifyCheckinAllResult(r: CheckinAllPayload): CheckinFeedback {
+export function classifyCheckinAllResult(
+  r: CheckinAllPayload,
+  opts?: CheckinI18nOptions,
+): CheckinFeedback {
+  const tFn = opts?.t ?? defaultT;
+  const trMsg = opts?.translateMessage;
+  const listSep = tFn('common.listSeparator');
   const rows = Array.isArray(r.results) ? r.results : [];
   const claimedRows = rows.filter(isRowClaimed);
   const alreadyRows = rows.filter(isRowAlready);
@@ -111,77 +164,83 @@ export function classifyCheckinAllResult(r: CheckinAllPayload): CheckinFeedback 
 
   const suffixParts: string[] = [];
   if (alreadyCount > 0 && (claimedCount > 0 || noCreditCount > 0 || failedCount > 0)) {
-    suffixParts.push(`另有 ${alreadyCount} 个本轮已签`);
+    suffixParts.push(tFn('tasks.fbSuffixAlready', {n: alreadyCount}));
   }
-  if (skippedCount > 0) suffixParts.push(`另有 ${skippedCount} 个不可签到`);
-  if (skipTasksCount > 0) suffixParts.push(`另有 ${skipTasksCount} 个已设置不参与任务`);
-  const suffix = suffixParts.length ? `（${suffixParts.join('，')}）` : '';
+  if (skippedCount > 0) suffixParts.push(tFn('tasks.fbSuffixSkipped', {n: skippedCount}));
+  if (skipTasksCount > 0) suffixParts.push(tFn('tasks.fbSuffixSkipTasks', {n: skipTasksCount}));
+  const suffix = suffixParts.length ? ` (${suffixParts.join(listSep)})` : '';
 
   if (earned > 0 || claimedCount > 0) {
-    const detail = joinDetails(claimedRows.length ? claimedRows : rows);
+    const detail = joinDetails(claimedRows.length ? claimedRows : rows, tFn, trMsg);
     if (failedCount > 0 || noCreditCount > 0) {
-      const parts = [`到账 ${claimedCount} 个`];
-      if (noCreditCount > 0) parts.push(`无新增 ${noCreditCount} 个`);
-      if (failedCount > 0) parts.push(`失败 ${failedCount} 个`);
-      const issueDetail = joinDetails([...failedRows, ...noCreditRows]);
+      const parts = [tFn('tasks.fbClaimedPart', {n: claimedCount})];
+      if (noCreditCount > 0) parts.push(tFn('tasks.fbNoCreditPart', {n: noCreditCount}));
+      if (failedCount > 0) parts.push(tFn('tasks.fbFailedPart', {n: failedCount}));
+      const issueDetail = joinDetails([...failedRows, ...noCreditRows], tFn, trMsg);
       return {
         level: 'warn',
-        title: `签到部分完成 +${earned} Credits`,
-        description: `${parts.join(' · ')}${suffix}${issueDetail ? `；${issueDetail}` : ''}`,
+        title: tFn('tasks.fbPartialTitle', {earned}),
+        description: `${parts.join(' · ')}${suffix}${issueDetail ? ` · ${issueDetail}` : ''}`,
       };
     }
     return {
       level: 'ok',
-      title: `签到成功 +${earned} Credits`,
-      description: `${detail || `${claimedCount} 个账号领取成功`}${suffix}`,
+      title: tFn('tasks.fbSuccessTitle', {earned}),
+      description: `${detail || tFn('tasks.fbSuccessFallback', {n: claimedCount})}${suffix}`,
     };
   }
 
   if (failedCount > 0) {
-    const detail = joinDetails(failedRows);
+    const detail = joinDetails(failedRows, tFn, trMsg);
     return {
       level: 'err',
-      title: `签到失败（${failedCount} 个账号）`,
-      description: `${detail || '请查看「任务」页日志排查原因'}${suffix}`,
+      title: tFn('tasks.fbFailedAllTitle', {n: failedCount}),
+      description: `${detail || tFn('tasks.fbFailedFallback')}${suffix}`,
     };
   }
 
   if (noCreditCount > 0) {
-    const detail = joinDetails(noCreditRows) || '当前账号暂无可领取的官方活动';
+    const detail = joinDetails(noCreditRows, tFn, trMsg) || tFn('tasks.fbNoCreditFallback');
     return {
       level: 'warn',
-      title: '本次未新增积分（+0 Credits）',
-      description: `${detail}${nextNote ? `；下次可签到 ${nextNote}` : ''}${suffix}`,
+      title: tFn('tasks.fbNoCreditTitle'),
+      description: `${detail}${nextNote ? ` · ${tFn('tasks.fbNextWindow', {note: nextNote})}` : ''}${suffix}`,
     };
   }
 
   if (alreadyCount > 0) {
-    const detail = joinDetails(alreadyRows) || `${alreadyCount} 个账号本轮已签到`;
+    const detail = joinDetails(alreadyRows, tFn, trMsg) || tFn('tasks.fbAlreadyFallback', {n: alreadyCount});
     return {
       level: 'info',
-      title: '本轮已签到（+0 Credits）',
-      description: `${detail}${nextNote ? `；下次可签到 ${nextNote}` : '；每日 10:00（UTC+8）刷新'}${suffix}`,
+      title: tFn('tasks.fbAlreadyTitle'),
+      description: `${detail} · ${nextNote ? tFn('tasks.fbNextWindow', {note: nextNote}) : tFn('tasks.dailyRefreshDefault')}${suffix}`,
     };
   }
 
   return {
     level: 'info',
-    title: '没有可签到的账号',
-    description: suffixParts.length ? suffixParts.join('，') : undefined,
+    title: tFn('tasks.fbNoAccountTitle'),
+    description: suffixParts.length ? suffixParts.join(listSep) : undefined,
   };
 }
 
 /** 将单账号签到接口结果映射为准确的用户提示级别与文案。 */
-export function classifySingleCheckinResult(res: SingleCheckinPayload): CheckinFeedback {
+export function classifySingleCheckinResult(
+  res: SingleCheckinPayload,
+  opts?: CheckinI18nOptions,
+): CheckinFeedback {
+  const tFn = opts?.t ?? defaultT;
+  const trMsg = opts?.translateMessage;
   const earned = Math.max(0, Number(res.earned_credit || 0));
   const state = String(res.state || '').toLowerCase();
-  const msg = (res.message || '').trim();
+  const rawMsg = (res.message || '').trim();
+  const msg = rawMsg && trMsg ? trMsg(rawMsg) : rawMsg;
   const nextNote = (res.next_available_note || '').trim();
 
   if (res.ok === false || state === 'failed') {
     return {
       level: 'err',
-      title: '签到失败',
+      title: tFn('tasks.fbSingleFailedTitle'),
       description: msg || undefined,
     };
   }
@@ -189,25 +248,25 @@ export function classifySingleCheckinResult(res: SingleCheckinPayload): CheckinF
   if (earned > 0 || state === 'claimed') {
     return {
       level: 'ok',
-      title: `签到成功 +${earned} Credits`,
+      title: tFn('tasks.fbSuccessTitle', {earned}),
       description: msg || undefined,
     };
   }
 
   if (res.already === true || state === 'already_claimed' || state === 'already' || state === 'blocked') {
-    const base = msg || '本轮活动奖励已领取';
+    const base = msg || tFn('tasks.fbSingleAlreadyFallback');
     return {
       level: 'info',
-      title: '本轮已签到（+0 Credits）',
-      description: nextNote ? `${base}；下次可签到 ${nextNote}` : base,
+      title: tFn('tasks.fbAlreadyTitle'),
+      description: nextNote ? `${base} · ${tFn('tasks.fbNextWindow', {note: nextNote})}` : base,
     };
   }
 
-  const base = msg || '当前账号暂无可领取的官方活动';
+  const base = msg || tFn('tasks.fbNoCreditFallback');
   return {
     level: 'warn',
-    title: '本次未新增积分（+0 Credits）',
-    description: nextNote ? `${base}；下次可签到 ${nextNote}` : base,
+    title: tFn('tasks.fbNoCreditTitle'),
+    description: nextNote ? `${base} · ${tFn('tasks.fbNextWindow', {note: nextNote})}` : base,
   };
 }
 

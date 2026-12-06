@@ -181,6 +181,26 @@ function check(name, cond, detail = '') {
     JSON.stringify(stats));
 }
 
+// 8. Custom i18n translator hooks localize titles, suffixes, and row messages
+{
+  const enMap = {
+    'tasks.fbSuccessTitle': 'Check-in succeeded +{earned} Credits',
+    'tasks.fbAlreadyTitle': 'Already checked in (+0 Credits)',
+    'tasks.fbNextWindow': 'Next window: {note}',
+    'common.listSeparator': ', ',
+  };
+  const enT = (k, p) => (enMap[k] || k).replace(/\{(\w+)\}/g, (_, n) => String(p?.[n] ?? ''));
+  const trMsg = (s) => (s === '今日已签到' ? 'Already checked in today' : s);
+  const fb = classifySingleCheckinResult(
+    {ok: true, state: 'already_claimed', already: true, message: '今日已签到', next_available_note: '12-07 10:00'},
+    {t: enT, translateMessage: trMsg},
+  );
+  check('localized single already_claimed -> English title & message',
+    fb.title === 'Already checked in (+0 Credits)'
+      && fb.description === 'Already checked in today · Next window: 12-07 10:00',
+    JSON.stringify(fb));
+}
+
 if (failed > 0) {
   console.error(`\n${failed} failed`);
   process.exit(1);

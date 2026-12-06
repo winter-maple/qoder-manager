@@ -11,6 +11,7 @@ import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
 import {Label} from '@/components/ui/label';
 import {LanguageToggle} from '@/components/common/layout/LanguageToggle';
+import {RichText} from '@/lib/i18n/rich-text';
 import {useT} from '@/lib/i18n/provider';
 
 export default function LoginPage() {
@@ -100,7 +101,7 @@ export default function LoginPage() {
           <div className="space-y-1">
             <h1 className="text-lg font-semibold tracking-[-0.01em]">Qoder Manager</h1>
             <p className="text-xs text-muted-foreground">
-              Qoder 双区账号池与 OpenAI / Anthropic 兼容网关
+              {t('login.subtitle')}
             </p>
           </div>
         </div>
@@ -149,7 +150,7 @@ export default function LoginPage() {
                 永远看不到这行，所以不打扰老用户。 */}
             {error && (
               <p className="text-xs text-muted-foreground">
-                首次使用请先在终端执行 <code className="font-mono">python qoder_proxy.py --set-panel-password</code> 设置面板密码。
+                <RichText text={t('login.initialPwdHint')} />
               </p>
             )}
 

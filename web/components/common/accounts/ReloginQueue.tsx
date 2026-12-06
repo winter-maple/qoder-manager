@@ -4,6 +4,7 @@ import {useEffect, useMemo, useState} from 'react';
 import {RefreshCw, TriangleAlert, Users, Zap, CheckCircle2} from 'lucide-react';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
+import {translateBackendMessage} from '@/lib/i18n/tasklog';
 import {accountApi, errText} from '@/lib/api';
 import type {Account} from '@/lib/types';
 import {availabilityLabelKey, availabilityOf, needsRelogin} from '@/lib/account-status';
@@ -167,7 +168,7 @@ export function ReloginQueueDialog({
                     </div>
                     {current.disabled_reason ? (
                       <div className="text-xs text-muted-foreground truncate">
-                        {t('accounts.reloginQueueReason')}{String(current.disabled_reason)}
+                        {t('accounts.reloginQueueReason')}{translateBackendMessage(String(current.disabled_reason))}
                       </div>
                     ) : null}
                   </div>

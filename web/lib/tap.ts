@@ -25,6 +25,8 @@ export function fmtMs(n: number | null | undefined): string {
   return `${(v / 1000).toFixed(1)}s`;
 }
 
+export type TapTFn = (key: string, params?: Record<string, string | number>) => string;
+
 /**
  * 会话标题：模型 + 首轮概要。
  *
@@ -32,9 +34,11 @@ export function fmtMs(n: number | null | undefined): string {
  * 让人认出「这是哪一次任务」。指纹前 6 位给一个稳定的短标识，便于在 issue 里
  * 引用具体某条会话。
  */
-export function sessionTitle(s: TapSession): string {
+export function sessionTitle(s: TapSession, tFn?: TapTFn): string {
   const model = s.model || '—';
-  return `${model} · ${s.turns} 轮 · ${s.fingerprint.slice(0, 6)}`;
+  const fp = s.fingerprint.slice(0, 6);
+  if (typeof tFn === 'function') return tFn('trace.sessionTitle', {model, turns: s.turns, fp});
+  return `${model} · ${s.turns} 轮 · ${fp}`;
 }
 
 /**
@@ -51,7 +55,8 @@ export function clientVersion(ua: string | null | undefined): string {
 }
 
 /** 客户端家族 → 展示名。未知值原样返回（上游改了 UA 归类也不该显示空白）。 */
-export function clientLabel(client: string | null | undefined): string {
+export function clientLabel(client: string | null | undefined, tFn?: TapTFn): string {
+  const tr = typeof tFn === 'function' ? tFn : undefined;
   const key = (client || '').toLowerCase();
   const map: Record<string, string> = {
     claude: 'Claude Code',
@@ -60,12 +65,12 @@ export function clientLabel(client: string | null | undefined): string {
     cursor: 'Cursor',
     vscode: 'VS Code',
     cli: 'CLI',
-    other: '其它',
-    unknown: '未知',
+    other: tr ? tr('trace.clientOther') : '其它',
+    unknown: tr ? tr('trace.clientUnknown') : '未知',
   };
   // 认不出的家族：后端现在会回落成 UA 的 product token（如 `my-agent`），
   // 原样显示比「其它」有用 —— 至少知道是什么东西在调用。
-  return map[key] || client || '未知';
+  return map[key] || client || (tr ? tr('trace.clientUnknown') : '未知');
 }
 
 /**
@@ -74,8 +79,15 @@ export function clientLabel(client: string | null | undefined): string {
  * 只统计**结构规模**，不评判内容：用户看这三个数字就知道上下文有没有按预期
  * 增长（例如工具定义突然从 12 个涨到 40 个）。
  */
-export function summaryText(s: TapTurnSummary | undefined): string {
+export function summaryText(s: TapTurnSummary | undefined, tFn?: TapTFn): string {
   if (!s) return '—';
+  if (typeof tFn === 'function') {
+    return tFn('trace.summaryText', {
+      messages: s.messages,
+      tools: s.tools,
+      chars: s.system_chars,
+    });
+  }
   return `${s.messages} 条消息 / ${s.tools} 个工具 / system ${s.system_chars} 字`;
 }
 

@@ -20,6 +20,8 @@ import {
 import {usePathname} from 'next/navigation';
 import {notify} from '@/lib/toast';
 import {useI18n} from '@/lib/i18n/provider';
+import {RichText} from '@/lib/i18n/rich-text';
+import {translateBackendMessage} from '@/lib/i18n/tasklog';
 import {proxyApi, qoderApi, systemApi, errText} from '@/lib/api';
 import type {OutboundProxyMode, ProxyProbe} from '@/lib/types';
 import {useAsyncAll} from '@/lib/use-async-data';
@@ -142,7 +144,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
   async function saveProxySettings() {
     if (proxyMode === 'custom' && !proxyUrl.trim()) {
-      notify.warn('请先填写代理地址（例如 http://127.0.0.1:7890）');
+      notify.warn(t('settings.outboundProxyUrlWarnSave'));
       return;
     }
     setProxySaving(true);
@@ -154,8 +156,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       });
       notify.ok(
         saved.effective
-          ? `出站代理已保存并立即生效（${saved.effective}）`
-          : '出站代理已切换为直连并立即生效',
+          ? t('settings.outboundProxySavedEffective', {url: saved.effective})
+          : t('settings.outboundProxySavedDirect'),
       );
       await reload();
     } catch (e) {
@@ -167,7 +169,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
   async function probeProxySettings() {
     if (proxyMode === 'custom' && !proxyUrl.trim()) {
-      notify.warn('请先填写代理地址再测试连通性');
+      notify.warn(t('settings.outboundProxyUrlWarnProbe'));
       return;
     }
     setProxyProbing(true);
@@ -179,9 +181,12 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       });
       setProxyProbeRes(res);
       if (res.ok) {
-        notify.ok(`连通性测试通过（${res.ms} ms）`);
+        notify.ok(t('settings.outboundProxyProbeToastOk', {ms: res.ms}));
       } else {
-        notify.warn('连通性测试失败', res.error || '请检查代理服务是否正在运行');
+        notify.warn(
+          t('settings.outboundProxyProbeToastFail'),
+          res.error ? translateBackendMessage(res.error) : t('settings.outboundProxyProbeToastFailHint'),
+        );
       }
     } catch (e) {
       notify.err(errText(e));
@@ -195,12 +200,12 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     let concPayload: number = 0;
     if (concRaw !== '') {
       if (!/^\d+$/.test(concRaw)) {
-        notify.warn('单账号并发上限必须为 1–16 的整数（留空则跟随环境变量/默认）');
+        notify.warn(t('settings.teamConcurrencyInvalidInt'));
         return;
       }
       const parsed = Number(concRaw);
       if (parsed < 1 || parsed > 16) {
-        notify.warn('单账号并发上限范围应为 1–16（留空则恢复跟随环境变量/默认）');
+        notify.warn(t('settings.teamConcurrencyInvalidRange'));
         return;
       }
       concPayload = parsed;
@@ -225,7 +230,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
         payload.anthropic_thinking = anthropicThinking === '__default__' ? '' : anthropicThinking;
       }
       await qoderApi.saveSettings(payload);
-      notify.ok('网关配置已保存并立即生效');
+      notify.ok(t('settings.gatewaySaved'));
       await reload();
     } catch (e) {
       notify.err(errText(e));
@@ -242,7 +247,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       await qoderApi.changePassword(curPwd, newPwd);
       setCurPwd('');
       setNewPwd('');
-      notify.ok('面板密码修改成功');
+      notify.ok(t('settings.pwdChanged'));
     } catch (err) {
       notify.err(errText(err));
     } finally {
@@ -272,11 +277,14 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       const res = await systemApi.checkUpdate(true);
       setFreshUpdate(res);
       if (res.manager?.error) {
-        notify.warn('版本检测失败', res.manager.error);
+        notify.warn(t('settings.checkUpdateFailed'), translateBackendMessage(res.manager.error));
       } else if (res.manager?.has_update) {
-        notify.ok(`发现新版本 v${res.manager.latest}`, `当前版本 v${res.manager.current}`);
+        notify.ok(
+          t('settings.checkUpdateFound', {latest: res.manager.latest ?? ''}),
+          t('settings.checkUpdateCurrent', {current: res.manager.current ?? ''}),
+        );
       } else {
-        notify.ok('当前已是最新版本', `v${res.manager?.current || cfg.version || ''}`);
+        notify.ok(t('settings.checkUpdateUpToDate'), `v${res.manager?.current || cfg.version || ''}`);
       }
     } catch (e) {
       notify.err(errText(e));
@@ -298,7 +306,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     <div className="flex flex-col gap-4 md:gap-6">
       <PageHeader
         title={t('nav.settings')}
-        description="管理 Qoder Manager 网关策略、模型价目与系统运维"
+        description={t('settings.qoderDesc')}
       />
 
       <SectionTabs items={navItems} active={settingsTabHref(activeTab)} />
@@ -312,71 +320,72 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
             <section className="space-y-5 rounded-[20px] bg-muted p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-medium">核心网关策略</h2>
-                  <p className="text-xs text-muted-foreground">修改后即时生效，无需重启服务</p>
+                  <h2 className="text-sm font-medium">{t('settings.corePolicyTitle')}</h2>
+                  <p className="text-xs text-muted-foreground">{t('settings.corePolicyDesc')}</p>
                 </div>
                 <Button size="sm" className="rounded-full" disabled={saving || isInitialLoading} onClick={() => void saveGatewaySettings()}>
                   {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                  保存配置
+                  {t('settings.saveConfig')}
                 </Button>
               </div>
 
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div className="space-y-1.5">
-                  <Label className="text-xs text-muted-foreground">默认全局出口区域</Label>
+                  <Label className="text-xs text-muted-foreground">{t('settings.defaultRealm')}</Label>
                   <Select value={realm} onValueChange={setRealm}>
                     <SelectTrigger className="bg-background"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="cn">国内版 (qoder.com.cn)</SelectItem>
-                      <SelectItem value="intl">国际版 (qoder.com)</SelectItem>
+                      <SelectItem value="cn">{t('settings.realmCnOption')}</SelectItem>
+                      <SelectItem value="intl">{t('settings.realmIntlOption')}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
 
                 <div className="space-y-1.5">
                   <Label className="text-xs text-muted-foreground">
-                    Anthropic Thinking 块策略
+                    {t('settings.anthropicThinkingLabel')}
                     {anthropicThinkingEnv && (
                       <span className="ml-1.5 text-[10px] text-amber-500">
-                        (环境变量 QD_ANTHROPIC_THINKING={anthropicThinkingEnv} 锁定)
+                        {t('settings.envLockedVar', {name: 'QD_ANTHROPIC_THINKING', value: anthropicThinkingEnv})}
                       </span>
                     )}
                   </Label>
                   <Select value={anthropicThinking} onValueChange={setAnthropicThinking} disabled={Boolean(anthropicThinkingEnv)}>
                     <SelectTrigger className="bg-background"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="__default__">默认（按客户端请求自动决定）</SelectItem>
-                      <SelectItem value="empty">empty（强制输出空签名 thinking 块）</SelectItem>
-                      <SelectItem value="off">off（强制关闭 thinking 块）</SelectItem>
+                      <SelectItem value="__default__">{t('settings.anthropicThinkingDefault')}</SelectItem>
+                      <SelectItem value="empty">{t('settings.anthropicThinkingEmpty')}</SelectItem>
+                      <SelectItem value="off">{t('settings.anthropicThinkingOff')}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
 
                 <div className="space-y-1.5">
                   <Label className="text-xs text-muted-foreground">
-                    工具调用残片处理策略
+                    {t('settings.toolEchoLabel')}
                     {toolEchoModeEnv && (
                       <span className="ml-1.5 text-[10px] text-amber-500">
-                        (环境变量 QD_TOOL_ECHO_MODE={toolEchoModeEnv} 锁定)
+                        {t('settings.envLockedVar', {name: 'QD_TOOL_ECHO_MODE', value: toolEchoModeEnv})}
                       </span>
                     )}
                   </Label>
                   <Select value={toolEchoMode} onValueChange={setToolEchoMode} disabled={Boolean(toolEchoModeEnv)}>
                     <SelectTrigger className="bg-background"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="__default__">默认（当前生效：{String(cfg.tool_echo_mode || 'strict')}）</SelectItem>
-                      <SelectItem value="strict">strict（检测到残片直接报错让客户端重试，推荐）</SelectItem>
-                      <SelectItem value="lenient">lenient（尽量剥离残片并保留正文继续输出）</SelectItem>
+                      <SelectItem value="__default__">{t('settings.toolEchoDefault', {mode: String(cfg.tool_echo_mode || 'strict')})}</SelectItem>
+                      <SelectItem value="strict">{t('settings.toolEchoStrict')}</SelectItem>
+                      <SelectItem value="lenient">{t('settings.toolEchoLenient')}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
 
                 <div className="space-y-1.5">
                   <Label className="text-xs text-muted-foreground">
-                    单账号并发上限
+                    {t('settings.teamConcurrencyLabel')}
                     <span className="ml-1.5 font-mono text-[10px] text-emerald-500">
-                      (当前生效：{effectiveTeamConcurrency}
-                      {teamMaxConcurrencyEnv ? ` · 环境变量=${teamMaxConcurrencyEnv}` : ''})
+                      {teamMaxConcurrencyEnv
+                        ? t('settings.teamConcurrencyEffectiveEnv', {n: effectiveTeamConcurrency, env: teamMaxConcurrencyEnv})
+                        : t('settings.teamConcurrencyEffective', {n: effectiveTeamConcurrency})}
                     </span>
                   </Label>
                   <Input
@@ -386,11 +395,11 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                     step={1}
                     value={teamMaxConcurrency}
                     onChange={(e) => setTeamMaxConcurrency(e.target.value)}
-                    placeholder={`留空跟随环境变量/默认（当前 ${effectiveTeamConcurrency}）`}
+                    placeholder={t('settings.teamConcurrencyPlaceholder', {n: effectiveTeamConcurrency})}
                     className="bg-background font-mono"
                   />
                   <p className="text-[11px] text-muted-foreground">
-                    限制单账号同时在飞请求数（1–16），保存后立即热生效，无需重启；留空则回退到 QD_TEAM_MAX_CONCURRENCY 或默认 1
+                    {t('settings.teamConcurrencyHint')}
                   </p>
                 </div>
 
@@ -398,31 +407,31 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="text-xs font-medium">
-                        出站身份句守卫
+                        {t('settings.identityGuardTitle')}
                         {identityGuardEnv && (
-                          <span className="ml-1.5 text-[10px] text-amber-500">(环境变量锁定)</span>
+                          <span className="ml-1.5 text-[10px] text-amber-500">{t('settings.envLockedShort')}</span>
                         )}
                       </div>
-                      <div className="text-[11px] text-muted-foreground">中和第三方 Agent 品牌提示词，降低 10605 拒绝风险</div>
+                      <div className="text-[11px] text-muted-foreground">{t('settings.identityGuardDesc')}</div>
                     </div>
                     <Switch checked={identityGuard} onCheckedChange={setIdentityGuard} disabled={Boolean(identityGuardEnv)} />
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="text-xs font-medium">省略默认 System Prompt</div>
-                      <div className="text-[11px] text-muted-foreground">不注入 Qoder 内置基础系统提示词</div>
+                      <div className="text-xs font-medium">{t('settings.omitSysPromptTitle')}</div>
+                      <div className="text-[11px] text-muted-foreground">{t('settings.omitSysPromptDesc')}</div>
                     </div>
                     <Switch checked={omitSysPrompt} onCheckedChange={setOmitSysPrompt} />
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="text-xs font-medium">
-                        本地 Web 工具代理 (web_search / web_fetch)
+                        {t('settings.webToolsTitle')}
                         {webToolsEnv && (
-                          <span className="ml-1.5 text-[10px] text-amber-500">(环境变量锁定)</span>
+                          <span className="ml-1.5 text-[10px] text-amber-500">{t('settings.envLockedShort')}</span>
                         )}
                       </div>
-                      <div className="text-[11px] text-muted-foreground">允许网关代跑客户端声明的内置联网搜索工具</div>
+                      <div className="text-[11px] text-muted-foreground">{t('settings.webToolsDesc')}</div>
                     </div>
                     <Switch checked={webTools} onCheckedChange={setWebTools} disabled={Boolean(webToolsEnv)} />
                   </div>
@@ -437,7 +446,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="flex items-center gap-1.5 text-sm font-medium">
                       <Globe className="h-4 w-4" />
-                      出站代理配置
+                      {t('settings.outboundProxyTitle')}
                     </h2>
                     {proxyCfg && (
                       <Badge
@@ -448,12 +457,14 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                             : 'rounded-full text-[11px] text-muted-foreground'
                         }
                       >
-                        {proxyCfg.effective ? `当前代理：${proxyCfg.effective}` : '当前直连（不走代理）'}
+                        {proxyCfg.effective
+                          ? t('settings.outboundProxyActive', {url: proxyCfg.effective})
+                          : t('settings.outboundProxyDirect')}
                       </Badge>
                     )}
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    控制网关访问上游服务器的网络出口；保存后立即热生效并清理旧连接池，无需重启
+                    {t('settings.outboundProxyDesc')}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -465,7 +476,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                     onClick={() => void probeProxySettings()}
                   >
                     {proxyProbing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Activity className="h-3.5 w-3.5" />}
-                    测试连通性
+                    {t('settings.outboundProxyTestBtn')}
                   </Button>
                   <Button
                     size="sm"
@@ -474,14 +485,14 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                     onClick={() => void saveProxySettings()}
                   >
                     {proxySaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                    保存代理
+                    {t('settings.outboundProxySaveBtn')}
                   </Button>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div className="space-y-1.5">
-                  <Label className="text-xs text-muted-foreground">出站代理模式</Label>
+                  <Label className="text-xs text-muted-foreground">{t('settings.outboundProxyModeLabel')}</Label>
                   <Select
                     value={proxyMode}
                     onValueChange={(v) => {
@@ -491,10 +502,10 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   >
                     <SelectTrigger className="bg-background"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="direct">直连模式（强制不走代理，推荐）</SelectItem>
-                      <SelectItem value="system">跟随系统代理（实时读取 Windows 系统代理）</SelectItem>
-                      <SelectItem value="custom">自定义代理地址（HTTP / HTTPS）</SelectItem>
-                      <SelectItem value="env">跟随启动环境变量（默认）</SelectItem>
+                      <SelectItem value="direct">{t('settings.outboundProxyModeDirect')}</SelectItem>
+                      <SelectItem value="system">{t('settings.outboundProxyModeSystem')}</SelectItem>
+                      <SelectItem value="custom">{t('settings.outboundProxyModeCustom')}</SelectItem>
+                      <SelectItem value="env">{t('settings.outboundProxyModeEnv')}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -502,21 +513,21 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                 {proxyMode === 'custom' ? (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <Label className="text-xs text-muted-foreground">代理地址</Label>
+                      <Label className="text-xs text-muted-foreground">{t('settings.outboundProxyUrlLabel')}</Label>
                       {proxyCfg?.system_proxy_detected && proxyUrl.trim() !== proxyCfg.system_proxy_detected && (
                         <button
                           type="button"
                           className="text-[11px] text-blue-400 hover:underline"
                           onClick={() => setProxyUrl(proxyCfg.system_proxy_detected || '')}
                         >
-                          填入系统代理 ({proxyCfg.system_proxy_detected})
+                          {t('settings.outboundProxyFillSystem', {url: proxyCfg.system_proxy_detected})}
                         </button>
                       )}
                     </div>
                     <Input
                       value={proxyUrl}
                       onChange={(e) => setProxyUrl(e.target.value)}
-                      placeholder="例如：http://127.0.0.1:7890"
+                      placeholder={t('settings.outboundProxyUrlPlaceholder')}
                       className="bg-background font-mono text-xs"
                     />
                   </div>
@@ -525,22 +536,23 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                     {proxyMode === 'system' ? (
                       proxyCfg?.system_proxy_detected ? (
                         <div className="text-emerald-400">
-                          检测到系统代理：<span className="font-mono">{proxyCfg.system_proxy_detected}</span>
+                          {t('settings.outboundProxySystemDetected')}
+                          <span className="font-mono">{proxyCfg.system_proxy_detected}</span>
                         </div>
                       ) : (
                         <div className="text-amber-400">
-                          当前未检测到已开启的系统代理（将自动直连，开启 FlClash 等系统代理后自动生效）
+                          {t('settings.outboundProxySystemNone')}
                         </div>
                       )
                     ) : proxyMode === 'direct' ? (
                       <div className="text-muted-foreground">
-                        强制直连上游服务器，忽略 Windows 系统代理与启动环境变量。
+                        {t('settings.outboundProxyDirectHint')}
                       </div>
                     ) : (
                       <div className="text-muted-foreground">
                         {proxyCfg?.env_http_proxy
-                          ? <>读取启动环境变量：<span className="font-mono text-foreground">{proxyCfg.env_http_proxy}</span></>
-                          : '启动环境变量未设置 HTTP_PROXY / HTTPS_PROXY，当前等效直连。'}
+                          ? <>{t('settings.outboundProxyEnvDetected')}<span className="font-mono text-foreground">{proxyCfg.env_http_proxy}</span></>
+                          : t('settings.outboundProxyEnvNone')}
                       </div>
                     )}
                   </div>
@@ -557,43 +569,47 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                 >
                   {proxyProbeRes.ok ? (
                     <>
-                      连通成功 · <span className="font-mono">{proxyProbeRes.ms} ms</span> ·{' '}
-                      {proxyProbeRes.effective ? `经 ${proxyProbeRes.effective}` : '直连'} →{' '}
-                      <span className="font-mono">{proxyProbeRes.target}</span>
+                      {t('settings.outboundProxyProbeOkLabel')} · <span className="font-mono">{proxyProbeRes.ms} ms</span> ·{' '}
+                      {proxyProbeRes.effective
+                        ? t('settings.outboundProxyProbeVia', {url: proxyProbeRes.effective})
+                        : t('settings.outboundProxyProbeDirect')}{' '}
+                      → <span className="font-mono">{proxyProbeRes.target}</span>
                       {proxyProbeRes.status ? ` (HTTP ${proxyProbeRes.status})` : ''}
                     </>
                   ) : (
                     <>
-                      连通失败（<span className="font-mono">{proxyProbeRes.ms} ms</span>）：{proxyProbeRes.error || '无法连接到上游'}
+                      {t('settings.outboundProxyProbeFailLabel')} (<span className="font-mono">{proxyProbeRes.ms} ms</span>):{' '}
+                      {proxyProbeRes.error
+                        ? translateBackendMessage(proxyProbeRes.error)
+                        : t('settings.outboundProxyProbeFailFallback')}
                     </>
                   )}
                 </div>
               )}
 
               <p className="text-[11px] text-muted-foreground">
-                仅支持 <code className="font-mono">http://</code> 与 <code className="font-mono">https://</code> 协议（例如 FlClash / Clash 的 mixed-port 填{' '}
-                <code className="font-mono">http://127.0.0.1:7890</code>）；若单账号已绑定独立代理，则以单账号配置优先。
+                <RichText text={t('settings.outboundProxyProtocolNote')} />
               </p>
             </section>
 
             <section className="space-y-3 rounded-[20px] bg-muted p-5">
               <div className="flex items-center gap-2 text-sm font-medium">
                 <Stethoscope className="h-4 w-4" />
-                实时排队与可用性单次诊断
+                {t('settings.queueDiagTitle')}
               </div>
               <p className="text-xs text-muted-foreground">
-                向上游发送一次真实最小探测，检查当前区域与指定模型是否触发 10605 排队或额度受限（请勿高频连点）。
+                {t('settings.queueDiagDesc')}
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <Input
                   value={diagModel}
                   onChange={(e) => setDiagModel(e.target.value)}
-                  placeholder="模型名，默认 auto"
+                  placeholder={t('settings.queueDiagModelPlaceholder')}
                   className="h-8 max-w-xs bg-background font-mono text-xs"
                 />
                 <Button size="sm" variant="outline" className="rounded-full" disabled={diagBusy} onClick={() => void runQueueDiag()}>
                   {diagBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Stethoscope className="h-3.5 w-3.5" />}
-                  执行探测
+                  {t('settings.queueDiagRun')}
                 </Button>
               </div>
               {diagRes && (
@@ -609,19 +625,19 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
             <section className="space-y-3 rounded-[20px] bg-muted p-5">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-medium">全局封禁模型名单</h2>
-                  <p className="text-xs text-muted-foreground">每行一个模型 ID 或通配符；命中即本地拒绝，不转发上游也不扣额度</p>
+                  <h2 className="text-sm font-medium">{t('settings.bannedModelsTitle')}</h2>
+                  <p className="text-xs text-muted-foreground">{t('settings.bannedModelsDesc')}</p>
                 </div>
                 <Button size="sm" className="rounded-full" disabled={saving || isInitialLoading} onClick={() => void saveGatewaySettings()}>
                   {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                  保存封禁列表
+                  {t('settings.bannedModelsSave')}
                 </Button>
               </div>
               <Textarea
                 value={bannedModels}
                 onChange={(e) => setBannedModels(e.target.value)}
                 rows={4}
-                placeholder="例如：claude-opus-4-6"
+                placeholder={t('settings.bannedModelsPlaceholder')}
                 className="bg-background font-mono text-xs"
               />
             </section>
@@ -634,21 +650,21 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
             <section className="space-y-4 rounded-[20px] bg-muted p-5">
               <div className="flex items-center gap-2 text-sm font-medium">
                 <KeyRound className="h-4 w-4" />
-                修改面板登录密码
+                {t('settings.changePwdTitle')}
               </div>
               <form onSubmit={handleChangePassword} className="grid max-w-md gap-3">
                 <div className="space-y-1">
-                  <Label className="text-xs text-muted-foreground">当前密码</Label>
+                  <Label className="text-xs text-muted-foreground">{t('settings.currentPwd')}</Label>
                   <Input type="password" autoComplete="current-password" value={curPwd} onChange={(e) => setCurPwd(e.target.value)} className="bg-background" />
                 </div>
                 <div className="space-y-1">
-                  <Label className="text-xs text-muted-foreground">新密码</Label>
+                  <Label className="text-xs text-muted-foreground">{t('settings.newPwd')}</Label>
                   <Input type="password" autoComplete="new-password" value={newPwd} onChange={(e) => setNewPwd(e.target.value)} className="bg-background" />
                 </div>
                 <div>
                   <Button type="submit" size="sm" className="rounded-full" disabled={pwdBusy || !curPwd || !newPwd}>
                     {pwdBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-                    更新密码
+                    {t('settings.updatePwd')}
                   </Button>
                 </div>
               </form>
@@ -657,43 +673,44 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
             <section className="space-y-3 rounded-[20px] bg-muted p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-medium">版本与运行路径</h2>
+                  <h2 className="text-sm font-medium">{t('settings.versionPathsTitle')}</h2>
                   <p className="text-xs text-muted-foreground">
-                    当前版本 <span className="font-mono font-medium text-foreground">v{String(cfg.version || '—')}</span>
+                    {t('settings.currentVersionLabel')}{' '}
+                    <span className="font-mono font-medium text-foreground">v{String(cfg.version || '—')}</span>
                     {updateInfo?.manager?.has_update && (
                       <Badge variant="secondary" className="ml-2 rounded-full text-amber-500">
-                        发现新版 {updateInfo.manager.latest}
+                        {t('settings.newVersionBadge', {v: String(updateInfo.manager.latest || '')})}
                       </Badge>
                     )}
                   </p>
                 </div>
                 <Button variant="outline" size="sm" className="rounded-full" disabled={checkingUpdate} onClick={() => void handleCheckUpdate()}>
                   {checkingUpdate ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                  重新检测版本
+                  {t('settings.checkUpdateBtn')}
                 </Button>
               </div>
               <div className="grid gap-1.5 rounded-xl bg-background/60 p-3 font-mono text-[11px] text-muted-foreground">
-                <div>账号目录：{String(cfg.accounts_dir || '—')}</div>
-                <div>用量目录：{String(cfg.usage_dir || '—')}</div>
-                <div>日志目录：{String(cfg.log_dir || '—')}</div>
-                <div>配置文件：{String(cfg.settings_file || '—')}</div>
+                <div>{t('settings.accountsDir')}{String(cfg.accounts_dir || '—')}</div>
+                <div>{t('settings.usageDir')}{String(cfg.usage_dir || '—')}</div>
+                <div>{t('settings.logDir')}{String(cfg.log_dir || '—')}</div>
+                <div>{t('settings.settingsFile')}{String(cfg.settings_file || '—')}</div>
               </div>
 
               {canShutdown && (
                 <div className="pt-2">
                   <ConfirmDialog
-                    title="确认关闭 Qoder Manager 网关？"
-                    description="关闭后需通过 start-qoder-proxy.bat 或启动脚本重新拉起服务。"
-                    confirmText="关闭网关"
+                    title={t('settings.shutdownConfirmTitle')}
+                    description={t('settings.shutdownConfirmDesc')}
+                    confirmText={t('settings.shutdownConfirmBtn')}
                     destructive
                     onConfirm={async () => {
                       await qoderApi.shutdown();
-                      notify.warn('网关正在安全关闭…');
+                      notify.warn(t('settings.shuttingDown'));
                     }}
                     trigger={
                       <Button variant="outline" size="sm" className="rounded-full text-red-500">
                         <Power className="h-3.5 w-3.5" />
-                        关闭网关进程
+                        {t('settings.shutdownBtn')}
                       </Button>
                     }
                   />
@@ -710,19 +727,19 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
           {/* 5. 关于 */}
           <TabsContent value="about">
             <section className="space-y-3 rounded-[20px] bg-muted p-5 text-xs leading-6 text-muted-foreground">
-              <h2 className="text-sm font-medium text-foreground">关于 Qoder Manager</h2>
+              <h2 className="text-sm font-medium text-foreground">{t('settings.aboutTitle')}</h2>
               <p>
-                <strong className="text-foreground">Qoder Manager</strong> 是内置纯 Python 零依赖双区反代网关与现代化 Web 控制台的一体化管理工具，支持 OpenAI Chat Completions、Responses API 与 Anthropic Messages 三协议转换。
+                <RichText text={t('settings.aboutBody')} />
               </p>
               <div className="flex flex-wrap gap-2 pt-2">
                 <Button variant="outline" size="sm" className="rounded-full" asChild>
                   <a href="https://github.com/winter-maple/qoder-manager" target="_blank" rel="noreferrer">
-                    GitHub 仓库 (winter-maple/qoder-manager)
+                    {t('settings.githubRepo')}
                   </a>
                 </Button>
                 <Button variant="outline" size="sm" className="rounded-full" asChild>
                   <a href="https://github.com/winter-maple/qoder-manager/releases" target="_blank" rel="noreferrer">
-                    查看 Releases
+                    {t('settings.viewReleases')}
                   </a>
                 </Button>
               </div>

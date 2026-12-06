@@ -21,6 +21,7 @@ import {useRealm, type Realm} from '@/lib/realm-context';
 import {Button} from '@/components/ui/button';
 import {CopyButton} from '@/components/ui/copy-button';
 import {useT} from '@/lib/i18n/provider';
+import {RichText} from '@/lib/i18n/rich-text';
 import {Badge} from '@/components/ui/badge';
 import {Input} from '@/components/ui/input';
 import {
@@ -220,7 +221,7 @@ export default function KeysPage() {
     <>
       <PageHeader
         title={t('keys.title')}
-        description="管理 Qoder Manager 对外访问密钥、版本归属与模型白名单"
+        description={t('keys.qoderDesc')}
         actions={
           <>
             {isAdmin && (
@@ -259,8 +260,8 @@ export default function KeysPage() {
               <TableHead className="text-[11px] text-muted-foreground">{t('keys.colPrefix')}</TableHead>
               <TableHead className="text-[11px] text-muted-foreground">{t('accounts.colStatus')}</TableHead>
               <TableHead className="text-[11px] text-muted-foreground">{t('keys.realm')}</TableHead>
-              <TableHead className="text-[11px] text-muted-foreground">模型白名单</TableHead>
-              <TableHead className="text-[11px] text-muted-foreground">累计用量</TableHead>
+              <TableHead className="text-[11px] text-muted-foreground">{t('keys.colWhitelist')}</TableHead>
+              <TableHead className="text-[11px] text-muted-foreground">{t('keys.colUsage')}</TableHead>
               <TableHead className="text-[11px] text-muted-foreground">{t('keys.colLastUsed')}</TableHead>
               {isAdmin && (
                 <TableHead className="pr-4 text-right text-[11px] text-muted-foreground">
@@ -334,7 +335,7 @@ export default function KeysPage() {
                       <span className="text-foreground">{fmtNumber(k.used_tokens)}</span>
                       {k.used_credit > 0 && (
                         <span className="text-[10px] text-muted-foreground">
-                          {k.used_credit.toFixed(2)} 积分
+                          {t('keys.usedCreditUnit', {n: k.used_credit.toFixed(2)})}
                         </span>
                       )}
                     </span>
@@ -438,7 +439,7 @@ export default function KeysPage() {
           <DialogHeader>
             <DialogTitle>{editing ? t('keys.editTitle') : t('keys.createTitle')}</DialogTitle>
             <DialogDescription>
-              {editing ? '修改该 API Key 的名称、版本归属、模型白名单或备注' : '创建新的 Qoder Manager 访问密钥'}
+              {editing ? t('keys.editDesc') : t('keys.createDesc')}
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="max-h-[min(70vh,560px)]">
@@ -473,10 +474,10 @@ export default function KeysPage() {
                     </Select>
                     <p className="text-[11px] leading-4 text-muted-foreground">
                       {form.realm === ''
-                        ? '不限制版本：国内版与国际版账号池均可调度'
+                        ? t('keys.realmUnlimitedDesc')
                         : form.realm === 'global'
-                          ? '仅限国际版（qoder.com）账号池'
-                          : '仅限国内版（qoder.com.cn）账号池'}
+                          ? t('keys.realmGlobalDesc')
+                          : t('keys.realmCnDesc')}
                     </p>
                   </>
                 ) : (
@@ -524,7 +525,7 @@ export default function KeysPage() {
                 <ModelWhitelistInput
                   value={form.models}
                   realm={form.realm}
-                  placeholder="留空不限；例如 DeepSeek-Flash, Qwen3.8-Max, deepseek-*"
+                  placeholder={t('keys.whitelistPlaceholder')}
                   onChange={(next) => {
                     setForm({...form, models: next});
                     setUnknownModels(null);
@@ -553,26 +554,26 @@ export default function KeysPage() {
                   </p>
                 )}
                 <p className="text-[11px] leading-4 text-muted-foreground">
-                  留空表示允许当前版本下的全部模型；直接填官方模型名（如 <code className="font-mono">DeepSeek-Flash</code>）或通配符（如 <code className="font-mono">deepseek-*</code>），无需加任何区域前缀。
+                  <RichText text={t('keys.whitelistHint')} />
                 </p>
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-[11px] text-muted-foreground">备注（可选）</Label>
+                <Label className="text-[11px] text-muted-foreground">{t('keys.noteLabel')}</Label>
                 <Input
                   value={form.note}
                   maxLength={120}
-                  placeholder="用途说明，例如：Claude Code 专用"
+                  placeholder={t('keys.notePlaceholder')}
                   onChange={(e) => setForm({...form, note: e.target.value})}
                 />
               </div>
 
               {!editing && (
                 <div className="space-y-1.5">
-                  <Label className="text-[11px] text-muted-foreground">自定义密钥（可选）</Label>
+                  <Label className="text-[11px] text-muted-foreground">{t('keys.customTokenLabel')}</Label>
                   <Input
                     value={form.customToken}
-                    placeholder="留空自动生成 qd- 随机密钥（自定义至少 4 位）"
+                    placeholder={t('keys.customTokenPlaceholder')}
                     onChange={(e) => setForm({...form, customToken: e.target.value})}
                   />
                 </div>
@@ -595,7 +596,7 @@ export default function KeysPage() {
         <DialogContent className="w-[min(560px,calc(100vw-2rem))] max-w-[min(560px,calc(100vw-2rem))] sm:max-w-[min(560px,calc(100vw-2rem))]">
           <DialogHeader>
             <DialogTitle>{t('keys.createdTitle')}</DialogTitle>
-            <DialogDescription>密钥已创建并生效，后续也可在列表中随时点击复制</DialogDescription>
+            <DialogDescription>{t('keys.createdDesc')}</DialogDescription>
           </DialogHeader>
           <DialogBody>
             <div className="space-y-3 px-6 pb-3">
@@ -607,12 +608,12 @@ export default function KeysPage() {
                 <div className="flex items-center gap-2">
                   <span className="w-24 shrink-0 text-muted-foreground">OpenAI Base</span>
                   <code className="min-w-0 flex-1 break-all font-mono">{baseUrl}/v1</code>
-                  <CopyButton value={`${baseUrl}/v1`} title="复制 OpenAI Base URL" />
+                  <CopyButton value={`${baseUrl}/v1`} title={t('keys.copyOpenAiBase')} />
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="w-24 shrink-0 text-muted-foreground">Anthropic Base</span>
                   <code className="min-w-0 flex-1 break-all font-mono">{baseUrl}</code>
-                  <CopyButton value={baseUrl} title="复制 Anthropic Base URL" />
+                  <CopyButton value={baseUrl} title={t('keys.copyAnthropicBase')} />
                 </div>
               </div>
             </div>

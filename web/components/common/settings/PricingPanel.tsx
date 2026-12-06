@@ -12,6 +12,7 @@ import {ExternalLink, Loader2, RefreshCw, Save, Trash2} from 'lucide-react';
 import {settingsApi, errText} from '@/lib/api';
 import {fmtMoney} from '@/lib/format';
 import {useT} from '@/lib/i18n/provider';
+import {RichText} from '@/lib/i18n/rich-text';
 import {notify} from '@/lib/toast';
 import type {PricingInfo, PricingVersion} from '@/lib/types';
 import {Button} from '@/components/ui/button';
@@ -48,7 +49,7 @@ function VersionTable({version, currency}: {version: PricingVersion; currency?: 
                   )}
                   {rate.source === 'override' && (
                     <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] leading-3 text-amber-600 dark:text-amber-400">
-                      已覆盖
+                      {t('pricing.overriddenBadge')}
                     </span>
                   )}
                 </div>
@@ -66,7 +67,7 @@ function VersionTable({version, currency}: {version: PricingVersion; currency?: 
         </tbody>
       </table>
       <p className="mt-2.5 text-[11px] text-muted-foreground">
-        单价单位：{cur} / 百万 tokens（不区分峰谷时段）；未列入本表的模型暂不折算等值费用（显示 —）。
+        {t('pricing.unitFootnote', {currency: cur})}
       </p>
     </div>
   );
@@ -171,7 +172,7 @@ export function PricingPanel() {
     <div className="space-y-4">
       <div className="rounded-[20px] bg-muted p-5 text-xs leading-6">
         <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-          <span className="text-sm font-medium">等值费用参考价目（OpenRouter 公开价）</span>
+          <span className="text-sm font-medium">{t('pricing.refTitle')}</span>
           <span
             className={
               info.has_override
@@ -179,11 +180,11 @@ export function PricingPanel() {
                 : 'rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400'
             }
           >
-            {info.has_override ? '已启用自定义覆盖' : '内置默认价目'}
+            {info.has_override ? t('pricing.customEnabled') : t('pricing.builtinDefault')}
           </span>
         </div>
         <p className="text-muted-foreground">
-          按每次调用的输入（区分缓存命中 / 未命中）与输出 Token 折算等值美元参考费用（{currency} / 百万 tokens），仅用于用量统计参考，与 Qoder 官方积分扣费口径无关。
+          {t('pricing.refDesc', {currency})}
         </p>
         {active?.source && active.source.startsWith('http') && (
           <div className="mt-2.5">
@@ -194,7 +195,7 @@ export function PricingPanel() {
               className="inline-flex items-center gap-1 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
             >
               <ExternalLink className="h-3 w-3" />
-              查看 OpenRouter 价目
+              {t('pricing.viewOpenRouter')}
             </a>
           </div>
         )}
@@ -202,15 +203,15 @@ export function PricingPanel() {
 
       <div className="rounded-[20px] bg-muted p-5">
         <div className="mb-3 text-sm font-medium">
-          当前参考单价（{currency} / 百万 tokens）
+          {t('pricing.currentRatesTitle', {currency})}
         </div>
         {active && <VersionTable version={active} currency={currency} />}
       </div>
 
       <div className="rounded-[20px] bg-muted p-5">
-        <div className="mb-1.5 text-sm font-medium">自定义价目覆盖</div>
+        <div className="mb-1.5 text-sm font-medium">{t('pricing.overrideTitle')}</div>
         <p className="mb-3 text-[11px] leading-5 text-muted-foreground">
-          写入 <code className="rounded bg-background px-1 py-0.5 font-mono">usage/pricing-overrides.json</code>，键可填模型 key（如 <code className="font-mono">qmodel_latest</code>）或模型显示名（如 <code className="font-mono">qwen3.7-max</code>），值为 <code className="font-mono">{'{"in", "cached", "out"}'}</code>（单位 USD / 百万 tokens）。保存立即生效，清空或点击还原即可恢复内置价目。
+          <RichText text={t('pricing.overrideDesc')} />
         </p>
         <Textarea
           value={draft}

@@ -426,7 +426,7 @@ export default function PlaygroundPage() {
                               className="mb-2 rounded-xl border border-border/60 bg-background/50 px-2.5 py-1.5 text-[11px] text-muted-foreground"
                             >
                               <summary className="cursor-pointer select-none font-medium">
-                                思考过程{!m.done && !m.content ? '…' : ''}
+                                {t('playground.thinking')}{!m.done && !m.content ? '…' : ''}
                               </summary>
                               <div className="mt-1.5 whitespace-pre-wrap break-words leading-5 opacity-90">
                                 {m.reasoning}

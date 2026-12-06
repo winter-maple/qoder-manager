@@ -90,7 +90,8 @@ import {ModelProbeDialog} from '@/components/common/accounts/ModelProbeDialog';
 import {AccountRiskWarnings} from '@/components/common/accounts/AccountRiskWarnings';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
-import {useT} from '@/lib/i18n/provider';
+import {useI18n} from '@/lib/i18n/provider';
+import {translateBackendMessage} from '@/lib/i18n/tasklog';
 import {Button} from '@/components/ui/button';
 import {Badge} from '@/components/ui/badge';
 import {Input} from '@/components/ui/input';
@@ -162,7 +163,7 @@ function moveWithin(
 
 export default function AccountsPage() {
   const {realm, setRealm, label: realmName} = useRealm();
-  const t = useT();
+  const {t, tp} = useI18n();
   const {isAdmin} = useAuth();
   const [addOpen, setAddOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -430,7 +431,7 @@ export default function AccountsPage() {
     setCheckinAllBusy(true);
     try {
       const r = await accountApi.checkinAll(groupId, realm);
-      const fb = classifyCheckinAllResult(r);
+      const fb = classifyCheckinAllResult(r, {t, translateMessage: translateBackendMessage});
       notify[fb.level](fb.title, fb.description);
       await reloadAll();
     } catch (e) {
@@ -438,7 +439,7 @@ export default function AccountsPage() {
     } finally {
       setCheckinAllBusy(false);
     }
-  }, [reloadAll, groupId, realm]);
+  }, [reloadAll, groupId, realm, t]);
 
   /**
    * 将本地 auths 文件与上游账号池状态按 uid 合并。
@@ -759,7 +760,7 @@ export default function AccountsPage() {
           [uid]: {...prev[uid], cached: false, cache_age: null, expiries: res.expiries},
         }));
       }
-      const fb = classifySingleCheckinResult(res);
+      const fb = classifySingleCheckinResult(res, {t, translateMessage: translateBackendMessage});
       notify[fb.level](fb.title, fb.description);
       await reloadAll();
       window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
@@ -876,7 +877,8 @@ export default function AccountsPage() {
     const label = t(availabilityLabelKey(tier, a));
 
     if (tier === 'disabled') {
-      const reason = disabledReasonText(a);
+      const rawReason = disabledReasonText(a);
+      const reason = rawReason ? translateBackendMessage(rawReason) : '';
       // 悬停提示两行：封禁原因 + （管理员）解禁出路。
       // 为什么用 Tooltip 而不是原生 title：原生提示有 1~2 秒延迟且部分环境
       // 根本不弹（用户实测「移上去没效果」）；Radix Tooltip 悬停即显。
@@ -936,7 +938,7 @@ export default function AccountsPage() {
       // 上游状态位停用（issue #45）：同样中性灰，但提示文案不同——这条是
       // 「还在池里、签到与保活照常」，与上一条「完全退出账号池」差别很大，
       // 用户看不出机制差别，必须写清楚。停用原因也一并带上。
-      const reason = String(a.manual_reason || '');
+      const reason = a.manual_reason ? translateBackendMessage(String(a.manual_reason)) : '';
       const nl = String.fromCharCode(10);
       return (
         <Badge
@@ -1151,20 +1153,20 @@ export default function AccountsPage() {
       generalBuckets.length > 1
         ? generalBuckets
             .filter((b) => (b.remain ?? 0) > 0 || (b.size ?? 0) > 0)
-            .map((b) => `${b.name.replace(/\s*Credits$/i, '')} ${fmtNumber(b.remain)}`)
+            .map((b) => `${tp(b.name).replace(/\s*Credits$/i, '')} ${fmtNumber(b.remain)}`)
             .join(' · ')
         : '';
     const formatBucketLine = (b: {name: string; remain: number; size?: number; expires_at?: number | null}) => {
       const sizeStr = b.size ? ` / ${fmtNumber(b.size)}` : '';
-      const expStr = b.expires_at ? `（到期 ${fmtDateTime(b.expires_at)}）` : '';
-      return `${b.name}: ${fmtNumber(b.remain)}${sizeStr}${expStr}`;
+      const expStr = b.expires_at ? t('accounts.bucketExpiresAt', {time: fmtDateTime(b.expires_at)}) : '';
+      return `${tp(b.name)}: ${fmtNumber(b.remain)}${sizeStr}${expStr}`;
     };
     const generalTooltip = generalBuckets.length
-      ? ['通用可用积分（不含限定专属包）', ...generalBuckets.map(formatBucketLine)].join('\n')
+      ? [t('accounts.generalCreditsHeader'), ...generalBuckets.map(formatBucketLine)].join('\n')
       : t('accounts.creditsTitle');
     const dedicatedTooltip = dedicatedBuckets.length
       ? [
-          '专属积分包（仅限特定模型/功能优先抵扣，不计入通用余额）',
+          t('accounts.dedicatedCreditsHeader'),
           ...dedicatedBuckets.map(formatBucketLine),
         ].join('\n')
       : '';
@@ -1183,7 +1185,7 @@ export default function AccountsPage() {
               className="rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-3 tabular-nums text-sky-600 dark:text-sky-400"
               title={dedicatedTooltip}
             >
-              +{fmtNumber(dedicatedTotal)} 专属
+              {t('accounts.dedicatedBadge', {n: fmtNumber(dedicatedTotal)})}
             </span>
           )}
           {fromSnapshot ? (
@@ -1890,7 +1892,7 @@ export default function AccountsPage() {
               {availabilityOf(a) === 'disabled' && (a.disabled_reason || isAdmin) && (
                 <div className="text-[11px] leading-4 text-rose-600 dark:text-rose-400">
                   {a.disabled_reason
-                    ? t('accounts.disabledReason', {reason: disabledReasonText(a)})
+                    ? t('accounts.disabledReason', {reason: translateBackendMessage(disabledReasonText(a))})
                     : t('accounts.badgeDisabled')}
                   {isAdmin && (
                     <span className="text-muted-foreground"> · {isAccountBanned(a) ? t('accounts.bannedHint') : reloginHint}</span>
