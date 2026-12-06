@@ -244,6 +244,85 @@ _OFFICIAL_QODER_HOSTS = frozenset({
 _DNS_PUBLIC_CACHE = {}
 _DNS_PUBLIC_CACHE_LOCK = threading.Lock()
 _DNS_PUBLIC_CACHE_TTL = 60.0
+_DNS_INFLIGHT = {}        # (host, port, resolver_id) -> {"event": Event, "infos": None, "err": None}
+_DNS_INFLIGHT_LOCK = threading.Lock()
+_DNS_RESOLVE_TIMEOUT_LOCAL = threading.local()
+try:
+    _HOST_DNS_TIMEOUT = max(0.0, float(os.environ.get("QD_HOST_DNS_TIMEOUT") or 2.0))
+except (TypeError, ValueError):
+    _HOST_DNS_TIMEOUT = 2.0
+
+
+class _dns_resolve_timeout:
+    """线程局部 DNS 校验超时上下文（仅在存在备用候选主机时缩短阻塞上限）。"""
+
+    def __init__(self, timeout):
+        self._timeout = timeout
+        self._prev = None
+
+    def __enter__(self):
+        self._prev = getattr(_DNS_RESOLVE_TIMEOUT_LOCAL, "timeout", None)
+        _DNS_RESOLVE_TIMEOUT_LOCAL.timeout = self._timeout
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        _DNS_RESOLVE_TIMEOUT_LOCAL.timeout = self._prev
+        return False
+
+
+def _invalidate_dns_public_cache(host_origin):
+    """清除指定主机的公网 DNS 正向校验缓存，避免故障后的恢复探测命中陈旧缓存。"""
+    parsed = urllib.parse.urlsplit(str(host_origin or ""))
+    host = (parsed.hostname or "").strip().strip("[]").lower()
+    if not host:
+        return
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    with _DNS_PUBLIC_CACHE_LOCK:
+        _DNS_PUBLIC_CACHE.pop((host, port), None)
+
+
+def _resolve_host_addrs(host, port, timeout=None):
+    """解析主机地址；提供正 timeout 时在去重守护线程中限时等待，避免 OS getaddrinfo 长时间卡死热路径。"""
+    eff_timeout = getattr(_DNS_RESOLVE_TIMEOUT_LOCAL, "timeout", None) if timeout is None else timeout
+    resolver = socket.getaddrinfo
+    if eff_timeout is None or eff_timeout <= 0.0:
+        return resolver(host, port, type=socket.SOCK_STREAM)
+    key = (host, port, id(resolver))
+    spawn = False
+    with _DNS_INFLIGHT_LOCK:
+        slot = _DNS_INFLIGHT.get(key)
+        if slot is None:
+            slot = {"event": threading.Event(), "infos": None, "err": None}
+            _DNS_INFLIGHT[key] = slot
+            spawn = True
+    if spawn:
+        def _worker():
+            try:
+                slot["infos"] = resolver(host, port, type=socket.SOCK_STREAM)
+            except Exception as exc:
+                slot["err"] = exc
+            finally:
+                with _DNS_INFLIGHT_LOCK:
+                    if _DNS_INFLIGHT.get(key) is slot:
+                        _DNS_INFLIGHT.pop(key, None)
+                slot["event"].set()
+        try:
+            threading.Thread(target=_worker, name="qd-dns-resolve", daemon=True).start()
+        except Exception:
+            with _DNS_INFLIGHT_LOCK:
+                if _DNS_INFLIGHT.get(key) is slot:
+                    _DNS_INFLIGHT.pop(key, None)
+            return resolver(host, port, type=socket.SOCK_STREAM)
+    if not slot["event"].wait(float(eff_timeout)):
+        raise socket.gaierror(
+            getattr(socket, "EAI_AGAIN", 11002),
+            "DNS lookup timed out after %.2fs" % float(eff_timeout),
+        )
+    if slot["err"] is not None:
+        raise slot["err"]
+    if slot["infos"] is None:
+        raise socket.gaierror(getattr(socket, "EAI_AGAIN", 11002), "DNS lookup failed")
+    return slot["infos"]
 
 
 def validate_public_http_url(url, allow_local=False):
@@ -286,7 +365,7 @@ def validate_public_http_url(url, allow_local=False):
         if exp_ts > time.monotonic():
             return url
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        infos = _resolve_host_addrs(host, port)
     except socket.gaierror as exc:
         raise ValueError("cannot resolve URL host %r: %s" % (host, exc)) from exc
     addrs = []
@@ -3784,13 +3863,20 @@ def read_dynamic_models(realm=None):
     sign_body = "" if modern else qoder_encode(b"{}")
     req_data = None if modern else sign_body.encode("utf-8")
     payload = None
-    for host in _order_gateway_hosts(gateway_candidates(r, qoder_accounts.account_realm_config(account))):
+    ordered_hosts = _order_gateway_hosts(
+        gateway_candidates(r, qoder_accounts.account_realm_config(account)),
+        background_probe=True)
+    for host_i, host in enumerate(ordered_hosts):
         raw_url = host + MODELS_PATH
         try:
             sess = _get_cosy_session(account)
             headers = sess.headers(sign_body, raw_url, model_key="", sse=False,
                                    accept="application/json")
-            url = validate_public_http_url(raw_url)
+            _dns_t = (_HOST_DNS_TIMEOUT
+                      if (host_i + 1 < len(ordered_hosts) and _HOST_DNS_TIMEOUT > 0.0)
+                      else None)
+            with _dns_resolve_timeout(_dns_t):
+                url = validate_public_http_url(raw_url)
             req = urllib.request.Request(url, data=req_data,
                                          method="GET", headers=headers)
             if urllib.request.urlopen is not _ORIG_URLOPEN:
@@ -9004,76 +9090,182 @@ def _is_transient_transport(exc):
     return False
 
 
-# 跨请求的候选推理主机短期降权（避免主选域持续 DNS 超时/连接失败时每次请求都重吃 11s 超时）：
-# 某候选域触发传输层/DNS 故障后短期降权到候选队尾；TTL 到期自动恢复探测，
+# 跨请求的候选推理主机短期降权（避免主选域持续 DNS 超时/连接失败时周期性重吃 11s 超时）：
+# 某候选域触发传输层/DNS 故障后按连续失败次数指数退避降权到候选队尾（默认 90s 起步，上限 1800s）；
+# 冷却到期且存在健康备用域时，在后台异步探测恢复而不阻塞用户请求热路径；
 # 所有候选均在冷却时按最早到期顺序兜底，绝不永久拉黑任何官方域。
 _HOST_DEMOTE_LOCK = threading.Lock()
 _HOST_DEMOTE_UNTIL = {}            # origin -> monotonic expiry ts
+_HOST_DEMOTE_STREAK = {}           # origin -> consecutive failure count
+_HOST_PROBE_INFLIGHT = set()       # origins currently undergoing async recovery probe
+_HOST_DEMOTE_GEN = 0               # incremented on _reset_gateway_host_health()
 try:
     _HOST_DEMOTE_TTL = max(0.0, float(os.environ.get("QD_HOST_DEMOTE_TTL") or 90.0))
 except (TypeError, ValueError):
     _HOST_DEMOTE_TTL = 90.0
+try:
+    _HOST_DEMOTE_MAX_TTL = max(
+        _HOST_DEMOTE_TTL,
+        float(os.environ.get("QD_HOST_DEMOTE_MAX_TTL") or 1800.0))
+except (TypeError, ValueError):
+    _HOST_DEMOTE_MAX_TTL = max(_HOST_DEMOTE_TTL, 1800.0)
 _HOST_DEMOTE_MAX = 64
 
 
+def _note_gateway_host_failure_locked(origin, ttl=None, now=None):
+    """在持有 _HOST_DEMOTE_LOCK 的前提下登记故障并计算指数退避冷却截止时间。"""
+    base = _HOST_DEMOTE_TTL if ttl is None else max(0.0, float(ttl))
+    if base <= 0.0:
+        return 0.0
+    ts = time.monotonic() if now is None else float(now)
+    prev_exp = _HOST_DEMOTE_UNTIL.get(origin, 0.0)
+    streak = _HOST_DEMOTE_STREAK.get(origin, 0)
+    # 同一故障窗口内的并发失败不重复翻倍；仅在首次或冷却到期后的新失败周期递增退避。
+    if prev_exp <= ts or streak <= 0:
+        streak += 1
+        _HOST_DEMOTE_STREAK[origin] = streak
+    if ttl is not None:
+        dur = base
+    else:
+        max_ttl = max(base, _HOST_DEMOTE_MAX_TTL)
+        dur = min(max_ttl, base * (2 ** min(streak - 1, 10)))
+    new_exp = ts + dur
+    if ttl is None and prev_exp > new_exp:
+        new_exp = prev_exp
+    _HOST_DEMOTE_UNTIL[origin] = new_exp
+    if len(_HOST_DEMOTE_UNTIL) > _HOST_DEMOTE_MAX:
+        expired = [k for k, exp in _HOST_DEMOTE_UNTIL.items() if exp <= ts]
+        for k in expired:
+            _HOST_DEMOTE_UNTIL.pop(k, None)
+            _HOST_DEMOTE_STREAK.pop(k, None)
+        while len(_HOST_DEMOTE_UNTIL) > _HOST_DEMOTE_MAX:
+            oldest = min(_HOST_DEMOTE_UNTIL.items(), key=lambda kv: kv[1])[0]
+            _HOST_DEMOTE_UNTIL.pop(oldest, None)
+            _HOST_DEMOTE_STREAK.pop(oldest, None)
+    return dur
+
+
 def _note_gateway_host_failure(host_origin, ttl=None, now=None):
-    """记录候选推理主机瞬时传输/DNS 失败，短期降权到候选队尾。"""
+    """记录候选推理主机瞬时传输/DNS 失败，按连续失败次数指数退避降权到候选队尾。"""
     origin = str(host_origin or "").strip().rstrip("/")
     if not origin:
         return
-    dur = _HOST_DEMOTE_TTL if ttl is None else max(0.0, float(ttl))
-    if dur <= 0.0:
-        return
-    ts = time.monotonic() if now is None else float(now)
+    _invalidate_dns_public_cache(origin)
     with _HOST_DEMOTE_LOCK:
-        _HOST_DEMOTE_UNTIL[origin] = ts + dur
-        if len(_HOST_DEMOTE_UNTIL) > _HOST_DEMOTE_MAX:
-            expired = [k for k, exp in _HOST_DEMOTE_UNTIL.items() if exp <= ts]
-            for k in expired:
-                _HOST_DEMOTE_UNTIL.pop(k, None)
-            while len(_HOST_DEMOTE_UNTIL) > _HOST_DEMOTE_MAX:
-                oldest = min(_HOST_DEMOTE_UNTIL.items(), key=lambda kv: kv[1])[0]
-                _HOST_DEMOTE_UNTIL.pop(oldest, None)
+        _note_gateway_host_failure_locked(origin, ttl=ttl, now=now)
 
 
 def _note_gateway_host_success(host_origin):
-    """候选主机成功响应后立即解除其短期降权。"""
+    """候选主机成功响应后立即解除其短期降权并清零连续失败计数。"""
     origin = str(host_origin or "").strip().rstrip("/")
     if not origin:
         return
     with _HOST_DEMOTE_LOCK:
         _HOST_DEMOTE_UNTIL.pop(origin, None)
+        _HOST_DEMOTE_STREAK.pop(origin, None)
+        _HOST_PROBE_INFLIGHT.discard(origin)
 
 
 def _reset_gateway_host_health():
     """清空候选主机降权表（供测试隔离使用）。"""
+    global _HOST_DEMOTE_GEN
     with _HOST_DEMOTE_LOCK:
+        _HOST_DEMOTE_GEN += 1
         _HOST_DEMOTE_UNTIL.clear()
+        _HOST_DEMOTE_STREAK.clear()
+        _HOST_PROBE_INFLIGHT.clear()
 
 
-def _order_gateway_hosts(hosts, now=None):
-    """在保留原有优先顺序的前提下，把处于短期降权期的主机排到队尾。"""
+def _start_gateway_host_probe(origin, gen):
+    """后台异步探测冷却到期的候选主机 DNS 连通性，避免在用户请求热路径上同步阻塞恢复探测。"""
+    def _run():
+        ok = False
+        err = None
+        try:
+            probe_timeout = _HOST_DNS_TIMEOUT if _HOST_DNS_TIMEOUT > 0.0 else None
+            with _dns_resolve_timeout(probe_timeout):
+                validate_public_http_url(origin + CHAT_PATH)
+            ok = True
+        except Exception as exc:
+            err = exc
+        extended_dur = 0.0
+        with _HOST_DEMOTE_LOCK:
+            if _HOST_DEMOTE_GEN != gen:
+                return
+            still_inflight = origin in _HOST_PROBE_INFLIGHT
+            _HOST_PROBE_INFLIGHT.discard(origin)
+            if not still_inflight:
+                return
+            if ok:
+                # DNS 已恢复：解除降权等待，保留 streak 直到真实请求成功再清零
+                _HOST_DEMOTE_UNTIL.pop(origin, None)
+                return
+            extended_dur = _note_gateway_host_failure_locked(origin)
+        _invalidate_dns_public_cache(origin)
+        if err is not None:
+            log("background gateway probe still failing on %s: %s (demoted %.0fs)"
+                % (origin, str(err)[:120], extended_dur), level="WARN", tag="chat")
+
+    try:
+        threading.Thread(target=_run, name="qd-host-probe", daemon=True).start()
+    except Exception:
+        with _HOST_DEMOTE_LOCK:
+            if _HOST_DEMOTE_GEN == gen:
+                _HOST_PROBE_INFLIGHT.discard(origin)
+                _HOST_DEMOTE_UNTIL.pop(origin, None)
+
+
+def _order_gateway_hosts(hosts, now=None, background_probe=False):
+    """在保留原有优先顺序的前提下，把处于短期降权期的主机排到队尾。
+
+    当 background_probe=True 且仍有健康备用主机时，冷却刚到期的主机不会阻塞当前用户请求，
+    而是留在队尾并触发一次去重后台探测：探测通过后下一请求自动恢复，仍失败则静默延长退避。
+    """
     seq = list(hosts or ())
     if len(seq) <= 1 or _HOST_DEMOTE_TTL <= 0.0:
         return seq
     ts = time.monotonic() if now is None else float(now)
     healthy = []
     demoted = []
+    expired_candidates = []
+    to_spawn = []
     with _HOST_DEMOTE_LOCK:
-        for h in seq:
+        gen = _HOST_DEMOTE_GEN
+        for idx, h in enumerate(seq):
             key = str(h or "").strip().rstrip("/")
             exp = _HOST_DEMOTE_UNTIL.get(key, 0.0)
             if exp > ts:
-                demoted.append((exp, h))
-            else:
-                if exp:
+                demoted.append((exp, idx, h))
+            elif key in _HOST_PROBE_INFLIGHT:
+                demoted.append((ts, idx, h))
+            elif exp > 0.0:
+                if background_probe:
+                    expired_candidates.append((exp, idx, key, h))
+                else:
                     _HOST_DEMOTE_UNTIL.pop(key, None)
-                healthy.append(h)
+                    healthy.append((idx, h))
+            else:
+                healthy.append((idx, h))
+        if expired_candidates:
+            if healthy:
+                for exp, idx, key, h in expired_candidates:
+                    demoted.append((exp, idx, h))
+                    if key not in _HOST_PROBE_INFLIGHT:
+                        _HOST_PROBE_INFLIGHT.add(key)
+                        to_spawn.append(key)
+            else:
+                for _exp, idx, key, h in expired_candidates:
+                    _HOST_DEMOTE_UNTIL.pop(key, None)
+                    healthy.append((idx, h))
+                healthy.sort(key=lambda item: item[0])
+    for key in to_spawn:
+        _start_gateway_host_probe(key, gen)
+    ordered_healthy = [h for _, h in healthy]
     if not demoted:
-        return healthy
+        return ordered_healthy
     # 多个候选都处于降权期时，优先尝试最早到期（最久未失败）的那个
-    demoted.sort(key=lambda item: item[0])
-    return healthy + [h for _, h in demoted]
+    demoted.sort(key=lambda item: (item[0], item[1]))
+    return ordered_healthy + [h for _, _, h in demoted]
 
 
 # issue #64：容器运行时的自检项。COSY 签名带时间戳，容器时钟漂移会直接 401，
@@ -10526,7 +10718,8 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         # 官方候选推理主机（国际版 api/api3/api2/api1）：近期 DNS/传输故障的主机
         # 会短期降权到队尾，签名只覆盖 path，换主机不影响签名有效性。
         hosts = _order_gateway_hosts(
-            gateway_candidates(account.realm, qoder_accounts.account_realm_config(account)))
+            gateway_candidates(account.realm, qoder_accounts.account_realm_config(account)),
+            background_probe=True)
         host_i = 0
         raw_url = hosts[host_i] + CHAT_PATH
 
@@ -10554,7 +10747,11 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     sess = _get_cosy_session(account)
                     headers = sess.headers(encoded, raw_url, model_key=model_key,
                                            sse=True)
-                    chat_url = validate_public_http_url(raw_url)
+                    _dns_t = (_HOST_DNS_TIMEOUT
+                              if (host_i + 1 < len(hosts) and _HOST_DNS_TIMEOUT > 0.0)
+                              else None)
+                    with _dns_resolve_timeout(_dns_t):
+                        chat_url = validate_public_http_url(raw_url)
                     req = urllib.request.Request(chat_url,
                                                  data=encoded.encode("utf-8"),
                                                  method="POST", headers=headers)

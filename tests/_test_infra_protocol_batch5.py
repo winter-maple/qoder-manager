@@ -6,6 +6,8 @@ import os
 import re
 import socket
 import sys
+import threading
+import time
 import types
 from types import SimpleNamespace
 from unittest import mock
@@ -296,6 +298,175 @@ try:
           and _ord_all_demoted == ["https://api.qoder.sh", "https://api3.qoder.sh", "https://api2.qoder.sh", "https://api1.qoder.sh"]
           and _ord_recovered[0] == "https://api.qoder.sh",
           (_ord_demoted, _ord_all_demoted, _ord_recovered))
+
+    # Exponential backoff on consecutive failures (no concurrent double-count, capped at max TTL, reset on success)
+    P._reset_gateway_host_health()
+    with mock.patch.object(P, "_HOST_DEMOTE_TTL", 90.0), \
+         mock.patch.object(P, "_HOST_DEMOTE_MAX_TTL", 300.0):
+        P._note_gateway_host_failure("https://api.qoder.sh", now=1000.0)
+        _exp1 = P._HOST_DEMOTE_UNTIL["https://api.qoder.sh"]
+        _str1 = P._HOST_DEMOTE_STREAK["https://api.qoder.sh"]
+        # Concurrent failure inside active cooldown window must not escalate streak
+        P._note_gateway_host_failure("https://api.qoder.sh", now=1005.0)
+        _exp1_dup = P._HOST_DEMOTE_UNTIL["https://api.qoder.sh"]
+        _str1_dup = P._HOST_DEMOTE_STREAK["https://api.qoder.sh"]
+        # Expiry then second failure escalates 90s -> 180s
+        P._note_gateway_host_failure("https://api.qoder.sh", now=1095.0)
+        _exp2 = P._HOST_DEMOTE_UNTIL["https://api.qoder.sh"]
+        _str2 = P._HOST_DEMOTE_STREAK["https://api.qoder.sh"]
+        # Expiry then third failure caps at max TTL (300s)
+        P._note_gateway_host_failure("https://api.qoder.sh", now=1280.0)
+        _exp3 = P._HOST_DEMOTE_UNTIL["https://api.qoder.sh"]
+        _str3 = P._HOST_DEMOTE_STREAK["https://api.qoder.sh"]
+        # Success resets streak back to baseline
+        P._note_gateway_host_success("https://api.qoder.sh")
+        P._note_gateway_host_failure("https://api.qoder.sh", now=2000.0)
+        _exp_reset = P._HOST_DEMOTE_UNTIL["https://api.qoder.sh"]
+        _str_reset = P._HOST_DEMOTE_STREAK["https://api.qoder.sh"]
+    check("gateway host demotion applies exponential backoff, avoids concurrent double-count, caps at max TTL, and resets on success",
+          _exp1 == 1090.0 and _str1 == 1
+          and _exp1_dup == 1095.0 and _str1_dup == 1
+          and _exp2 == 1275.0 and _str2 == 2
+          and _exp3 == 1580.0 and _str3 == 3
+          and _exp_reset == 2090.0 and _str_reset == 1,
+          (_exp1, _str1, _exp1_dup, _str1_dup, _exp2, _str2, _exp3, _str3, _exp_reset, _str_reset))
+
+    # Non-blocking background recovery probe: failing probe silently extends backoff; healthy probe restores host on next request
+    P._reset_gateway_host_health()
+    _probe_started = threading.Event()
+    _probe_release = threading.Event()
+    _probe_mode = ["fail"]
+    _probe_calls = [0]
+
+    def _fake_bg_validate(url):
+        _probe_calls[0] += 1
+        _probe_started.set()
+        _probe_release.wait(2.0)
+        if _probe_mode[0] == "fail":
+            raise ValueError("cannot resolve URL host 'api.qoder.sh': [Errno 11001] getaddrinfo failed") from socket.gaierror(11001, "getaddrinfo failed")
+        return url
+
+    with mock.patch.object(P, "validate_public_http_url", side_effect=_fake_bg_validate), \
+         mock.patch.object(P, "_HOST_DEMOTE_TTL", 90.0), \
+         mock.patch.object(P, "_HOST_DEMOTE_MAX_TTL", 1800.0):
+        _t_now = time.monotonic()
+        # Mark api.qoder.sh already expired from a prior failure (streak=1)
+        P._note_gateway_host_failure("https://api.qoder.sh", now=_t_now - 100.0)
+        _ord_bg1 = P._order_gateway_hosts(_all4, now=_t_now, background_probe=True)
+        _started_ok = _probe_started.wait(1.0)
+        # Concurrent caller during in-flight probe stays on healthy fallback and spawns no duplicate probe
+        _ord_bg_dup = P._order_gateway_hosts(_all4, now=_t_now, background_probe=True)
+        _probe_release.set()
+        for _ in range(100):
+            with P._HOST_DEMOTE_LOCK:
+                if "https://api.qoder.sh" not in P._HOST_PROBE_INFLIGHT:
+                    break
+            time.sleep(0.01)
+        _after_fail_streak = P._HOST_DEMOTE_STREAK.get("https://api.qoder.sh")
+        _after_fail_ord = P._order_gateway_hosts(_all4, background_probe=True)
+
+        # Next expiry with healthy probe: current request still goes to api3, then next request restores api.qoder.sh
+        _probe_started.clear()
+        _probe_release.clear()
+        _probe_mode[0] = "ok"
+        with P._HOST_DEMOTE_LOCK:
+            P._HOST_DEMOTE_UNTIL["https://api.qoder.sh"] = time.monotonic() - 1.0
+        _ord_bg2 = P._order_gateway_hosts(_all4, background_probe=True)
+        _started_ok2 = _probe_started.wait(1.0)
+        _probe_release.set()
+        for _ in range(100):
+            with P._HOST_DEMOTE_LOCK:
+                if "https://api.qoder.sh" not in P._HOST_PROBE_INFLIGHT:
+                    break
+            time.sleep(0.01)
+        _after_ok_ord = P._order_gateway_hosts(_all4, background_probe=True)
+        _streak_kept_until_real_ok = P._HOST_DEMOTE_STREAK.get("https://api.qoder.sh")
+    check("expired demoted host probes asynchronously without stalling user requests, backs off on failure, and restores on recovery",
+          _started_ok and _ord_bg1[0] == "https://api3.qoder.sh"
+          and _ord_bg_dup[0] == "https://api3.qoder.sh" and _probe_calls[0] == 2
+          and _after_fail_streak == 2 and _after_fail_ord[0] == "https://api3.qoder.sh"
+          and _started_ok2 and _ord_bg2[0] == "https://api3.qoder.sh"
+          and _after_ok_ord[0] == "https://api.qoder.sh"
+          and _streak_kept_until_real_ok == 2,
+          (_started_ok, _ord_bg1[:2], _probe_calls[0], _after_fail_streak, _after_fail_ord[:2],
+           _started_ok2, _ord_bg2[:2], _after_ok_ord[:2], _streak_kept_until_real_ok))
+
+    # All hosts demoted with background_probe=True: earliest expired host is NOT deferred
+    P._reset_gateway_host_health()
+    P._note_gateway_host_failure("https://api.qoder.sh", ttl=60.0, now=1000.0)
+    P._note_gateway_host_failure("https://api3.qoder.sh", ttl=60.0, now=1020.0)
+    P._note_gateway_host_failure("https://api2.qoder.sh", ttl=60.0, now=1030.0)
+    P._note_gateway_host_failure("https://api1.qoder.sh", ttl=60.0, now=1040.0)
+    _ord_all_bg = P._order_gateway_hosts(_all4, now=1065.0, background_probe=True)
+    check("background_probe=True promotes expired primary immediately when no healthy fallback exists",
+          _ord_all_bg[0] == "https://api.qoder.sh" and "https://api.qoder.sh" not in P._HOST_PROBE_INFLIGHT,
+          (_ord_all_bg, list(P._HOST_PROBE_INFLIGHT)))
+
+    # Bounded DNS timeout on multi-host open_upstream fails over fast instead of hanging on slow OS getaddrinfo
+    P._reset_gateway_host_health()
+    _slow_dns_release = threading.Event()
+    _slow_dns_hosts = []
+
+    def _fake_slow_gai(host, port, *a, **kw):
+        _slow_dns_hosts.append(host)
+        if host == "api.qoder.sh":
+            _slow_dns_release.wait(0.6)
+            raise socket.gaierror(11001, "slow timeout")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.212.20.107", port))]
+
+    try:
+        with mock.patch.object(P, "POOL", SimpleNamespace(accounts=[_acc_dns], pick=lambda **k: _acc_dns, affinity=SimpleNamespace(unbind=lambda *a: None))), \
+             mock.patch.object(P, "gateway_candidates", return_value=["https://api.qoder.sh", "https://api3.qoder.sh"]), \
+             mock.patch.object(P.socket, "getaddrinfo", side_effect=_fake_slow_gai), \
+             mock.patch.object(P, "_HOST_DNS_TIMEOUT", 0.08), \
+             mock.patch.object(P, "_get_cosy_session", return_value=_FakeSess()), \
+             mock.patch.object(P.urllib.request, "urlopen", return_value=_FakeResp(b"data: {}\n\n")):
+            with P._DNS_PUBLIC_CACHE_LOCK:
+                P._DNS_PUBLIC_CACHE.clear()
+            _t0 = time.monotonic()
+            _resp_fast, _, _ = P.open_upstream(
+                {"model": "DeepSeek-Flash", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                target_realm="intl", only_account=_acc_dns,
+            )
+            _fast_elapsed = time.monotonic() - _t0
+        check("open_upstream bounds slow primary DNS lookup and fails over to fallback quickly",
+              _resp_fast is not None and _fast_elapsed < 0.4
+              and _slow_dns_hosts == ["api.qoder.sh", "api3.qoder.sh"]
+              and "https://api.qoder.sh" in P._HOST_DEMOTE_UNTIL,
+              (_fast_elapsed, _slow_dns_hosts, list(P._HOST_DEMOTE_UNTIL.keys())))
+    finally:
+        _slow_dns_release.set()
+
+    # Deduplication of concurrent slow DNS lookups for the same (host, port)
+    _dedupe_gate = threading.Event()
+    _dedupe_calls = [0]
+
+    def _fake_dedupe_gai(host, port, *a, **kw):
+        _dedupe_calls[0] += 1
+        _dedupe_gate.wait(0.5)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.212.20.107", port))]
+
+    _dedupe_errs = []
+
+    def _run_dedupe_lookup():
+        try:
+            P._resolve_host_addrs("dedupe-test.qoder.invalid", 443, timeout=0.06)
+        except socket.gaierror as exc:
+            _dedupe_errs.append(exc)
+
+    try:
+        with mock.patch.object(P.socket, "getaddrinfo", side_effect=_fake_dedupe_gai):
+            _th1 = threading.Thread(target=_run_dedupe_lookup)
+            _th2 = threading.Thread(target=_run_dedupe_lookup)
+            _th1.start()
+            _th2.start()
+            _th1.join(1.0)
+            _th2.join(1.0)
+        check("concurrent timed DNS lookups for the same host share one in-flight resolver thread",
+              _dedupe_calls[0] == 1 and len(_dedupe_errs) == 2,
+              (_dedupe_calls[0], len(_dedupe_errs)))
+    finally:
+        _dedupe_gate.set()
 finally:
     P._reset_gateway_host_health()
 
