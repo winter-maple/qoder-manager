@@ -7,6 +7,24 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.106`；下方保留历史内核演进记录以供追溯。
 
+## v1.0.8 — 两轮安全与并发状态机加固、单账号并发上限热配置（2026-12-06）
+
+### 新增
+
+- **WebUI「设置 → 网关配置」单账号并发上限热生效**：新增 `team_max_concurrency` 持久化配置与面板输入框（范围 `1–16`，留空或设为 `0` 回退至 `QD_TEAM_MAX_CONCURRENCY` 环境变量或默认 `1`），保存后即时热生效，无需重启网关。
+
+### 安全加固
+
+- **模型白名单与认证边界加固**：修复带厂商前缀或未知模型经 `resolve_request_model()` 回落 `auto` 时绕过 Key 白名单的漏洞；`/api/logout` 改为先校验有效面板会话并持久化单 Token 吊销（支持跨进程热重载签名密钥与落盘失败返回 500）；停用或删除最后一个 API Key 时不再静默回退匿名放行。
+- **代理、配置并发写与登录限流**：在校验、测通、Opener 与 HTTP 连接池全链路拒绝 `https://` 代理以防明文 `CONNECT`/认证泄露；为 `settings.json` 读写改事务增加跨进程文件锁（`.settings.lock`）；将登录防爆破改为原子预占槽位；接口响应对代理凭据脱敏、对短 Key 掩码，并新增显式 `cookie_secure` / `QD_COOKIE_SECURE` 开关。
+- **一键更新原子化与符号链接防护**：`qoder_updater.py` 安装替换前拒绝已有符号链接与 NTFS 联接点，采用临时文件原子替换，失败回滚同步清理本轮新增文件与目录。
+
+### 并发与状态机修复
+
+- **账号生命周期与凭证刷新**：`Account.save()` 将快照构造与加密整体移入 `_SAVE_LOCK` + `_state_lock` 避免旧快照回退；删除/重导入/VPC 替换统一注销旧对象（`_superseded`）并按稳定 UID 共享刷新锁与租约状态；`AccountPool.set_vpc()` 与在飞 `Account.refresh()` 串行化，防止轮换后的 `refreshToken` 丢失。
+- **流内重试、保活与 SSE 背压**：聚合重试与 Responses/Chat 流式重开前无条件关闭旧响应释放租约，消除单槽严格模式自阻塞；缓存保活改为独立就绪入口 `open_upstream_for_ready_account()`，严守停用/冷却/熔断/预算护栏；`sse_with_heartbeat()` 改用有界队列背压与显式取消收尾。
+- **流量守卫、连接池、调度器与保活状态机**：并发租约 TTL/等待/最小间隔全面切至单调时钟并增加后台活跃心跳与锁内原子间隔校验；`SessionAffinity` 改为严格 `max_entries` LRU 硬上限；`UpstreamHTTPPool` 增加全局空闲上限、跨桶清扫与 `clear()`/`evict_proxy()` 代际校验；调度器串行化部分排程更新并在取得 `_run_lock` 后再登记 `_fired`；`qoder_keepalive` 拆分真实活跃时间、在飞状态代际隔离并加生命周期锁。
+
 ## v1.0.7 — 模型中心元数据与官方客户端精准对齐（2026-12-06）
 
 ### 修复
