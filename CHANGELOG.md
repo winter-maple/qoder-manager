@@ -7,6 +7,14 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.106`；下方保留历史内核演进记录以供追溯。
 
+## v1.0.7 — 模型中心元数据与官方客户端精准对齐（2026-12-06）
+
+### 修复
+
+- **上下文窗口与档位准确展示**：`model_entry()` 优先采用官方 `context_config` 的最大窗口作为 `context_length`（修复 `Sonus` / `Cantus` / `Qwen3.8-*` 等误显示旧 `180K`、以及 `Kimi-K2.8-Preview` 缺 `max_input_tokens` 显示 `—` 的问题，同时保留原始 `max_input_tokens` 兼容既有调用方），按升序透出 `200K / 400K / 1M` 可选档位；前端修复十进制 token 按 `1024` 换算导致的 `977K` / `195K` / `176K` 偏差，统一准确显示 `1M` / `200K` 并悬停提示默认档位。
+- **杜绝静态快照陈旧促销与免费标签泄露**：`merge_catalog()` 合并完整实时条目时清理旧版静态快照中已下线的 `is_free`、`promotion`、`original_price_factor`、`tags` 等易过期字段（及同 key 换代遗留字段），同时在目录构建层仅对 0 计费模型打「限时免费」并严格按实时窗口 `off_peak_active_now` 判断错峰态，修复 `Qwen3.8-Max` 同时出现 `x0.5` 与 `限时免费` 以及 `Qwen4-Max` 潜在继承旧错峰价的问题。
+- **列表顺序、系列归属与界面排版**：实时目录优先保留上游官方顺序，不再将新增模型（`Fast`、`MiniMax-M4`、`Step-5`、`GLM-5.4`）压至末尾；`Sonus` 与 `Cantus` 统一归属 `Qoder` 系列；当全部模型无上游 `max_output_tokens` 时自动隐藏空白「最大输出」列；中文界面对 `Ultimate` / `Fast` / `Efficient` 展示官方中文名（极致 / 快速 / 经济）并消除同名模型两行重复显示。
+
 ## v1.0.6 — 出站代理可视化热切换与候选主机短期降权冷却（2026-12-06）
 
 ### 新增
