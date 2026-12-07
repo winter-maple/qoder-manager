@@ -4890,7 +4890,7 @@ def _handle_api_inner(px, handler, method, path, query):
                 info = {
                     "latest": latest_ver,
                     "has_update": lat_t > cur_t,
-                    "url": str(rel.get("url") or "https://github.com/winter-maple/qoder-manager/releases"),
+                    "url": str(rel.get("url") or "https://github.com/winter-maple/qoder2api/releases"),
                     "error": "",
                     "notes": "",
                 }
@@ -4899,7 +4899,7 @@ def _handle_api_inner(px, handler, method, path, query):
                 info = {
                     "latest": px.VERSION,
                     "has_update": False,
-                    "url": "https://github.com/winter-maple/qoder-manager/releases",
+                    "url": "https://github.com/winter-maple/qoder2api/releases",
                     "error": "" if is_no_release else str(exc)[:200],
                     "notes": "",
                 }
@@ -4914,13 +4914,13 @@ def _handle_api_inner(px, handler, method, path, query):
             "manager": {
                 "current": px.VERSION, "latest": latest, "has_update": has_upd,
                 "error": str(info.get("error") or ""),
-                "url": str(info.get("url") or "https://github.com/winter-maple/qoder-manager/releases"),
+                "url": str(info.get("url") or "https://github.com/winter-maple/qoder2api/releases"),
                 "assets_ready": True, "release_notes": str(info.get("notes") or "")[:2000],
-                "repo": "winter-maple/qoder-manager",
+                "repo": "winter-maple/qoder2api",
             },
             "upstream": {
                 "current": px.VERSION, "latest": px.VERSION, "has_update": False,
-                "error": "", "date": "", "subject": "", "repo": "winter-maple/qoder-manager",
+                "error": "", "date": "", "subject": "", "repo": "winter-maple/qoder2api",
             },
             "has_any": has_upd,
         })

@@ -1,6 +1,6 @@
 # Qoder Manager
 
-纯 Python 零依赖双区反代网关与 Next.js 现代化 Web 控制台一体化项目（[winter-maple/qoder-manager](https://github.com/winter-maple/qoder-manager)）。
+纯 Python 零依赖双区反代网关与 Next.js 现代化 Web 控制台一体化项目（[winter-maple/qoder2api](https://github.com/winter-maple/qoder2api)）。
 
 ## 特性亮点
 
@@ -61,4 +61,4 @@ npm run dev
 
 ## 协议
 
-[MIT License](LICENSE) — 仓库地址：[winter-maple/qoder-manager](https://github.com/winter-maple/qoder-manager)
+[MIT License](LICENSE) — 仓库地址：[winter-maple/qoder2api](https://github.com/winter-maple/qoder2api)

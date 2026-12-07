@@ -1171,7 +1171,7 @@
     "shutdownBtn": "게이트웨이 종료",
     "aboutTitle": "Qoder Manager 정보",
     "aboutBody": "**Qoder Manager**는 무의존 순수 Python 듀얼 리전 프록시 게이트웨이와 모던 웹 콘솔을 결합한 올인원 관리 도구로, OpenAI Chat Completions·Responses API·Anthropic Messages 3가지 프로토콜 변환을 지원합니다.",
-    "githubRepo": "GitHub 저장소 (winter-maple/qoder-manager)",
+    "githubRepo": "GitHub 저장소 (winter-maple/qoder2api)",
     "viewReleases": "Releases 보기"
   },
   "phrases": {

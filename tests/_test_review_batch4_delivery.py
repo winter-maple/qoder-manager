@@ -67,26 +67,26 @@ check("COPY_SUFFIXES includes .webmanifest", ".webmanifest" in UPD.COPY_SUFFIXES
 
 _rel_data = {
     "tag_name": "v1.2.3",
-    "html_url": "https://github.com/winter-maple/qoder-manager/releases/tag/v1.2.3",
+    "html_url": "https://github.com/winter-maple/qoder2api/releases/tag/v1.2.3",
     "assets": [
         {
             "name": "QoderManager-v1.2.3-windows-x64.zip",
-            "browser_download_url": "https://github.com/winter-maple/qoder-manager/releases/download/v1.2.3/QoderManager-v1.2.3-windows-x64.zip",
+            "browser_download_url": "https://github.com/winter-maple/qoder2api/releases/download/v1.2.3/QoderManager-v1.2.3-windows-x64.zip",
         },
         {
-            "name": "qoder-manager-v1.2.3-update.tar.gz",
-            "browser_download_url": "https://github.com/winter-maple/qoder-manager/releases/download/v1.2.3/qoder-manager-v1.2.3-update.tar.gz",
+            "name": "qoder2api-v1.2.3-update.tar.gz",
+            "browser_download_url": "https://github.com/winter-maple/qoder2api/releases/download/v1.2.3/qoder2api-v1.2.3-update.tar.gz",
         },
         {
             "name": "SHA256SUMS.txt",
-            "browser_download_url": "https://github.com/winter-maple/qoder-manager/releases/download/v1.2.3/SHA256SUMS.txt",
+            "browser_download_url": "https://github.com/winter-maple/qoder2api/releases/download/v1.2.3/SHA256SUMS.txt",
         },
     ],
 }
 _parsed_rel = UPD._parse_release_payload(_rel_data)
 check("_parse_release_payload selects deterministic -update.tar.gz asset and tarball_name",
-      _parsed_rel["tarball"].endswith("/qoder-manager-v1.2.3-update.tar.gz")
-      and _parsed_rel["tarball_name"] == "qoder-manager-v1.2.3-update.tar.gz"
+      _parsed_rel["tarball"].endswith("/qoder2api-v1.2.3-update.tar.gz")
+      and _parsed_rel["tarball_name"] == "qoder2api-v1.2.3-update.tar.gz"
       and _parsed_rel["checksums_url"].endswith("/SHA256SUMS.txt"),
       _parsed_rel)
 
@@ -94,16 +94,16 @@ _fake_hash = "a" * 64
 _sums_txt = (
     ("b" * 64) + "  QoderManager-v1.2.3-windows-x64.zip\n"
     + ("c" * 64) + "  QoderManagerSetup.exe\n"
-    + _fake_hash + "  qoder-manager-v1.2.3-update.tar.gz\n"
+    + _fake_hash + "  qoder2api-v1.2.3-update.tar.gz\n"
 ).encode("utf-8")
 with mock.patch.object(UPD.urllib.request, "urlopen", return_value=_FakeResponse(_sums_txt)):
     _got_sha = UPD._resolve_release_tarball_sha256(_parsed_rel)
-check("_resolve_release_tarball_sha256 resolves qoder-manager-<tag>-update.tar.gz from SHA256SUMS.txt",
+check("_resolve_release_tarball_sha256 resolves qoder2api-<tag>-update.tar.gz from SHA256SUMS.txt",
       _got_sha == _fake_hash, _got_sha)
 
 # URL / redirect validation
 check("_validate_release_url accepts github.com and *.githubusercontent.com",
-      UPD._validate_release_url("https://github.com/winter-maple/qoder-manager/releases/download/v1.0.0/a.tar.gz").startswith("https://")
+      UPD._validate_release_url("https://github.com/winter-maple/qoder2api/releases/download/v1.0.0/a.tar.gz").startswith("https://")
       and UPD._validate_release_url("https://objects.githubusercontent.com/github-production-release-asset/foo").startswith("https://"))
 
 _bad_upd_urls = [
@@ -122,7 +122,7 @@ for _u in _bad_upd_urls:
 check("_validate_release_url rejects http://, file://, untrusted hosts, and whitespace", _upd_url_rejected)
 
 _rh_upd = UPD._SafeGitHubRedirectHandler()
-_fake_req_upd = urllib.request.Request("https://github.com/winter-maple/qoder-manager/releases/download/v1.0.0/a.tar.gz")
+_fake_req_upd = urllib.request.Request("https://github.com/winter-maple/qoder2api/releases/download/v1.0.0/a.tar.gz")
 _upd_redir_blocked = False
 try:
     _rh_upd.redirect_request(_fake_req_upd, None, 302, "Found", {}, "https://evil.example/payload.tar.gz")
@@ -137,7 +137,7 @@ with tempfile.TemporaryDirectory(prefix="b4-upd-dl-") as _dl_tmp:
          mock.patch.object(UPD.urllib.request, "urlopen", return_value=_FakeResponse(b"x" * 2048)):
         _over_blocked = False
         try:
-            UPD._download("https://github.com/winter-maple/qoder-manager/releases/download/v1.0.0/big.tar.gz", _dl_dst)
+            UPD._download("https://github.com/winter-maple/qoder2api/releases/download/v1.0.0/big.tar.gz", _dl_dst)
         except RuntimeError as _exc:
             _over_blocked = "size" in str(_exc).lower()
         check("_download rejects payloads exceeding _MAX_RELEASE_BYTES and cleans up partial file",
@@ -303,7 +303,7 @@ check("release.yml pins pywebview==5.4, checks AssemblyVersion + AssemblyFileVer
       and "-notmatch 'AssemblyFileVersion" in _rel_yml
       and "$csContent -match 'AssemblyVersion" not in _rel_yml)
 check("release.yml builds deterministic update tarball, hashes into SHA256SUMS.txt, and uploads to Release",
-      "qoder-manager-$tag-update.tar.gz" in _rel_yml
+      "qoder2api-$tag-update.tar.gz" in _rel_yml
       and "$updateTarHash  $updateTarName" in _rel_yml
       and "UPDATE_TAR_PATH" in _rel_yml
       and "$updateTarPath" in _rel_yml)

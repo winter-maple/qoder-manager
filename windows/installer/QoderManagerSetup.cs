@@ -827,7 +827,7 @@ if (-not $Silent) {
                             "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + uninstallPs1 + "\"");
                         key.SetValue("QuietUninstallString",
                             "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + uninstallPs1 + "\" -Silent");
-                        key.SetValue("URLInfoAbout", "https://github.com/winter-maple/qoder-manager");
+                        key.SetValue("URLInfoAbout", "https://github.com/winter-maple/qoder2api");
                         key.SetValue("NoModify", 1, RegistryValueKind.DWord);
                         key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                         key.SetValue("EstimatedSize", (int)Math.Max(1, estimatedKb), RegistryValueKind.DWord);

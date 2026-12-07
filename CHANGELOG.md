@@ -1,6 +1,6 @@
 # 更新日志
 
-每个版本的发布说明同步在 [GitHub Releases](https://github.com/winter-maple/qoder-manager/releases)。
+每个版本的发布说明同步在 [GitHub Releases](https://github.com/winter-maple/qoder2api/releases)。
 
 ## 版本号规则
 

@@ -747,12 +747,12 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
               </p>
               <div className="flex flex-wrap gap-2 pt-2">
                 <Button variant="outline" size="sm" className="rounded-full" asChild>
-                  <a href="https://github.com/winter-maple/qoder-manager" target="_blank" rel="noreferrer">
+                  <a href="https://github.com/winter-maple/qoder2api" target="_blank" rel="noreferrer">
                     {t('settings.githubRepo')}
                   </a>
                 </Button>
                 <Button variant="outline" size="sm" className="rounded-full" asChild>
-                  <a href="https://github.com/winter-maple/qoder-manager/releases" target="_blank" rel="noreferrer">
+                  <a href="https://github.com/winter-maple/qoder2api/releases" target="_blank" rel="noreferrer">
                     {t('settings.viewReleases')}
                   </a>
                 </Button>

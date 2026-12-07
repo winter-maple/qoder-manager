@@ -825,14 +825,14 @@ export function ManagementBar() {
                     <div className="text-[11px] font-medium text-muted-foreground">{t('profile.quickLinks')}</div>
                     <div className="flex flex-wrap items-center gap-2">
                       <Link
-                        href="https://github.com/winter-maple/qoder-manager"
+                        href="https://github.com/winter-maple/qoder2api"
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
                       >
                         <div className="flex items-center gap-2">
                           <FolderGit2 className="size-3.5 text-foreground/60" />
-                          <span className="text-xs font-medium text-foreground">qoder-manager</span>
+                          <span className="text-xs font-medium text-foreground">qoder2api</span>
                         </div>
                       </Link>
                       <Link

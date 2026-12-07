@@ -9,9 +9,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/winter-maple/qoder-manager/releases"><img src="https://img.shields.io/github/v/release/winter-maple/qoder-manager?style=flat-square&label=Release" alt="Release"></a>
-  <a href="https://github.com/winter-maple/qoder-manager/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/winter-maple/qoder-manager/tests.yml?branch=main&style=flat-square&label=Tests" alt="Tests"></a>
-  <a href="https://github.com/winter-maple/qoder-manager/pkgs/container/qoder-manager"><img src="https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker GHCR"></a>
+  <a href="https://github.com/winter-maple/qoder2api/releases"><img src="https://img.shields.io/github/v/release/winter-maple/qoder2api?style=flat-square&label=Release" alt="Release"></a>
+  <a href="https://github.com/winter-maple/qoder2api/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/winter-maple/qoder2api/tests.yml?branch=main&style=flat-square&label=Tests" alt="Tests"></a>
+  <a href="https://github.com/winter-maple/qoder2api/pkgs/container/qoder2api"><img src="https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker GHCR"></a>
   <img src="https://img.shields.io/badge/Python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/Next.js-15-000000?style=flat-square&logo=nextdotjs&logoColor=white" alt="Next.js 15">
   <img src="https://img.shields.io/badge/Python%20Deps-Zero-ff69b4?style=flat-square" alt="Zero Python Dependencies">
@@ -29,35 +29,35 @@
 - **精准积分构成与临期提醒**：主余额仅统计通用可用积分（套餐内 + 资源包 + 共享池），限时活动赠送的 SOTA / QBot 专属积分包以 `+N 专属` 徽章和到期倒计时独立呈现，账目一目了然。
 - **严格的 API 密钥与模型闸门**：支持为单个 API Key 绑定区域（国内版 / 国际版 / 不限）与模型白名单（含别名与通配符），`/v1/models` 返回列表与实际推理拦截完全一致，并支持全局模型禁用即时生效。
 - **官方客户端对齐与每日自动签到**：协议签名与设备身份对齐 `qodercli 1.1.106`；内置按每日 `10:00（UTC+8）` 换轮的自动签到与 Token 保活调度器，准确区分实领、本轮已签与暂无活动。
-- **零 Python 第三方依赖与多架构容器**：网关核心仅使用 Python 标准库（COSY 签名、AES / RSA 均为纯 Python 实现）；同时提供预构建的 `linux/amd64` 与 `linux/arm64` Docker 镜像（`ghcr.io/winter-maple/qoder-manager`）。
+- **零 Python 第三方依赖与多架构容器**：网关核心仅使用 Python 标准库（COSY 签名、AES / RSA 均为纯 Python 实现）；同时提供预构建的 `linux/amd64` 与 `linux/arm64` Docker 镜像（`ghcr.io/winter-maple/qoder2api`）。
 
 ## 快速开始
 
 ### 方式一：Windows 一键安装包 / 便携包（推荐，免装 Python 与 Node.js）
 
-- **单文件一键安装包（最省心，约 14 MB）**：前往 [GitHub Releases](https://github.com/winter-maple/qoder-manager/releases) 下载 **`QoderManagerSetup.exe`** 双击运行即可。已内置官方 Python 3.12 免安装运行时与 WebUI，首次安装可在图形向导中直接设置面板密码（支持一键随机生成并复制），覆盖升级自动保留 `accounts/` 与 `logs/`，并注册 Windows 标准卸载入口。
+- **单文件一键安装包（最省心，约 14 MB）**：前往 [GitHub Releases](https://github.com/winter-maple/qoder2api/releases) 下载 **`QoderManagerSetup.exe`** 双击运行即可。已内置官方 Python 3.12 免安装运行时与 WebUI，首次安装可在图形向导中直接设置面板密码（支持一键随机生成并复制），覆盖升级自动保留 `accounts/` 与 `logs/`，并注册 Windows 标准卸载入口。
 - **轻量便携 ZIP（约 2.7 MB，需本机已装 Python 3.9+）**：下载 `QoderManager-vX.Y.Z-windows-x64.zip` 解压后，先执行 `python qoder_proxy.py --set-panel-password`，再双击 **`QoderManager.exe`** 启动。
 
 ### 方式二：Docker Compose（推荐用于服务器 / NAS）
 
 ```bash
-git clone https://github.com/winter-maple/qoder-manager.git
-cd qoder-manager
+git clone https://github.com/winter-maple/qoder2api.git
+cd qoder2api
 docker compose up -d
 
 # 首次初始化面板登录密码
 docker compose exec qoder-proxy python qoder_proxy.py --set-panel-password
 ```
 
-> 默认拉取 `ghcr.io/winter-maple/qoder-manager:latest` 镜像且仅绑定宿主机 `127.0.0.1:8790`；容器模式强制启用 API Key，首次启动会自动生成随机 Key 并输出到容器日志。局域网共享、自定义端口与出口代理见 [部署指南](docs/deployment.md)。
+> 默认拉取 `ghcr.io/winter-maple/qoder2api:latest` 镜像且仅绑定宿主机 `127.0.0.1:8790`；容器模式强制启用 API Key，首次启动会自动生成随机 Key 并输出到容器日志。局域网共享、自定义端口与出口代理见 [部署指南](docs/deployment.md)。
 
 ### 方式三：从源码构建运行（Windows / Linux / macOS）
 
 需要 **Python 3.9+** 与 **Node.js 20+**（仅前端静态构建期需要）：
 
 ```bash
-git clone https://github.com/winter-maple/qoder-manager.git
-cd qoder-manager
+git clone https://github.com/winter-maple/qoder2api.git
+cd qoder2api
 
 # 1. 构建前端控制台静态产物（输出到 web/out/）
 cd web && npm ci && npm run build:export && cd ..

@@ -486,9 +486,9 @@ check("H-17a _date_window(0001-01-01..9999-12-31) clamped to <= 3650 days",
       _span == 3650 and _e_day == "9999-12-31", (_s_day, _e_day, _span))
 
 # ================================================================ SECURITY.md
-print("[SECURITY.md] Vulnerability reporting points to winter-maple/qoder-manager")
+print("[SECURITY.md] Vulnerability reporting points to winter-maple/qoder2api")
 _sec_md = open(os.path.join(ROOT, "SECURITY.md"), encoding="utf-8").read()
-check("SECURITY.md no longer references upstream author's email and points to winter-maple/qoder-manager",
-      "zhang8586201314@gmail.com" not in _sec_md and "winter-maple/qoder-manager" in _sec_md)
+check("SECURITY.md no longer references upstream author's email and points to winter-maple/qoder2api",
+      "zhang8586201314@gmail.com" not in _sec_md and "winter-maple/qoder2api" in _sec_md)
 
 finish()

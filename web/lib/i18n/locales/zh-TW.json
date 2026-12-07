@@ -1171,7 +1171,7 @@
     "shutdownBtn": "關閉閘道程序",
     "aboutTitle": "關於 Qoder Manager",
     "aboutBody": "**Qoder Manager** 是內建純 Python 零依賴雙區反代閘道與現代化 Web 控制台的一體化管理工具，支援 OpenAI Chat Completions、Responses API 與 Anthropic Messages 三協定轉換。",
-    "githubRepo": "GitHub 儲存庫 (winter-maple/qoder-manager)",
+    "githubRepo": "GitHub 儲存庫 (winter-maple/qoder2api)",
     "viewReleases": "查看 Releases"
   },
   "phrases": {

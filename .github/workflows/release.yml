@@ -228,7 +228,7 @@ jobs:
           Add-Content -Path $shaPath -Value "$setupHash  QoderManagerSetup.exe" -Encoding Ascii
 
           # Build deterministic self-update tarball (runtime Python + catalogs + prebuilt web/out; zero tests/accounts/exe)
-          $updateTarName = "qoder-manager-$tag-update.tar.gz"
+          $updateTarName = "qoder2api-$tag-update.tar.gz"
           $updateTarPath = Join-Path $distDir $updateTarName
           $env:UPD_TAR_PATH = $updateTarPath
           $env:UPD_TAG = $tag
@@ -237,7 +237,7 @@ jobs:
 
           tag = os.environ["UPD_TAG"]
           out_path = os.environ["UPD_TAR_PATH"]
-          root_prefix = f"qoder-manager-{tag}"
+          root_prefix = f"qoder2api-{tag}"
 
           files = []
           for name in sorted(os.listdir(".")):
@@ -320,7 +320,7 @@ jobs:
           tag = os.environ["REL_TAG"]
           ver = os.environ["REL_VER"]
           zip_name = os.environ["REL_ZIP"]
-          repo = os.environ.get("GITHUB_REPOSITORY", "winter-maple/qoder-manager")
+          repo = os.environ.get("GITHUB_REPOSITORY", "winter-maple/qoder2api")
 
           section_lines = []
           found = False

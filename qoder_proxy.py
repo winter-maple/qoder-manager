@@ -4946,7 +4946,7 @@ def classify_existing_instance(existing, pid_alive=None):
 # 项目新版本检测（对比 GitHub 最新 release；结果缓存 6 小时）
 # ---------------------------------------------------------------------------
 UPDATE_CHECK_URL = ("https://api.github.com/repos/winter-maple/"
-                    "qoder-manager/releases/latest")
+                    "qoder2api/releases/latest")
 UPDATE_CHECK_TTL = 6 * 3600
 _UPDATE_CACHE_LOCK = threading.Lock()
 _update_cache = {"at": 0.0, "data": None}

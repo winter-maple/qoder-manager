@@ -1171,7 +1171,7 @@
     "shutdownBtn": "ゲートウェイを停止",
     "aboutTitle": "Qoder Manager について",
     "aboutBody": "**Qoder Manager** は依存ゼロの純 Python 製デュアルリージョンプロキシとモダンな Web コンソールを統合した管理ツールで、OpenAI Chat Completions・Responses API・Anthropic Messages の 3 プロトコル変換に対応しています。",
-    "githubRepo": "GitHub リポジトリ (winter-maple/qoder-manager)",
+    "githubRepo": "GitHub リポジトリ (winter-maple/qoder2api)",
     "viewReleases": "Releases を見る"
   },
   "phrases": {

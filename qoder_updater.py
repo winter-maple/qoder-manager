@@ -28,7 +28,7 @@ import time
 import urllib.parse
 import urllib.request
 
-REPO = "winter-maple/qoder-manager"
+REPO = "winter-maple/qoder2api"
 TARBALL_URL = "https://github.com/%s/archive/refs/tags/%s.tar.gz" % (REPO, "%s")
 _ORIG_URLOPEN = urllib.request.urlopen
 _TRUSTED_RELEASE_HOSTS = ("github.com", "api.github.com", "codeload.github.com")
@@ -215,6 +215,8 @@ def _resolve_release_tarball_sha256(rel, expected_sha256="", timeout=15):
     if tarball_name:
         candidates.append(tarball_name)
     if tag:
+        candidates.append("qoder2api-%s-update.tar.gz" % tag)
+        candidates.append("qoder2api-v%s-update.tar.gz" % clean_ver)
         candidates.append("qoder-manager-%s-update.tar.gz" % tag)
         candidates.append("qoder-manager-v%s-update.tar.gz" % clean_ver)
     candidates.extend([
@@ -241,7 +243,9 @@ def _parse_release_payload(data):
     checksums_url = ""
     update_tarball_url = ""
     update_tarball_name = ""
-    preferred_name = ("qoder-manager-%s-update.tar.gz" % tag).lower()
+    preferred_name = ("qoder2api-%s-update.tar.gz" % tag).lower()
+    legacy_preferred_name = ("qoder-manager-%s-update.tar.gz" % tag).lower()
+    best_priority = 0
     for asset in data.get("assets") or []:
         if not isinstance(asset, dict):
             continue
@@ -255,9 +259,15 @@ def _parse_release_payload(data):
         if aname == preferred_name:
             update_tarball_url = aurl
             update_tarball_name = raw_name
-        elif not update_tarball_url and aname.endswith("-update.tar.gz"):
+            best_priority = 3
+        elif best_priority < 2 and aname == legacy_preferred_name:
             update_tarball_url = aurl
             update_tarball_name = raw_name
+            best_priority = 2
+        elif best_priority < 1 and aname.endswith("-update.tar.gz"):
+            update_tarball_url = aurl
+            update_tarball_name = raw_name
+            best_priority = 1
     return {
         "tag": tag,
         "version": tag.lstrip("vV"),

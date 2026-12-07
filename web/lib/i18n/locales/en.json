@@ -1198,7 +1198,7 @@
     "shutdownBtn": "Shut down gateway",
     "aboutTitle": "About Qoder Manager",
     "aboutBody": "**Qoder Manager** combines a zero-dependency pure-Python dual-realm proxy gateway with a modern web console, supporting OpenAI Chat Completions, Responses API, and Anthropic Messages protocols.",
-    "githubRepo": "GitHub Repository (winter-maple/qoder-manager)",
+    "githubRepo": "GitHub Repository (winter-maple/qoder2api)",
     "viewReleases": "View Releases"
   },
   "phrases": {
