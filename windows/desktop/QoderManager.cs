@@ -23,8 +23,8 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("Qoder Manager")]
 [assembly: AssemblyDescription("Qoder Manager Desktop Application (WebView2 + System Tray)")]
 [assembly: AssemblyProduct("Qoder Manager")]
-[assembly: AssemblyVersion("1.0.12.0")]
-[assembly: AssemblyFileVersion("1.0.12.0")]
+[assembly: AssemblyVersion("1.0.13.0")]
+[assembly: AssemblyFileVersion("1.0.13.0")]
 
 namespace QoderManagerDesktop
 {

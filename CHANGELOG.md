@@ -7,6 +7,32 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.106`；下方保留历史内核演进记录以供追溯。
 
+## v1.0.13 — 全仓安全加固、WebUI 稳定性优化、事务化安装器与工程债收口（2026-12-07）
+
+### 安全加固
+
+- **CI、脚本与公共网络策略收口**：加固 `release.yml` 环境变量传参避免表达式注入，修复 `allow-firewall.bat` / `allow-firewall.sh` / `start-qoder-proxy.bat` / `start-qoder-proxy-lan.sh` / `stop-qoder-proxy.*` 端口校验、引号边界、密钥环境变量传递与退出码处理；抽离零依赖公共模块 `qoder_net_policy.py` 统一 5 个核心模块的 IP/SSRF/NAT64/CGNAT/Fake-IP/代理 URL 与回环校验；`SECURITY.md` 同步更新维护者联系地址。
+- **鉴权、CSRF 与输入校验收紧**：补齐副作用 `GET` 路由 CSRF 校验、`/api/panel/password` 限流、`X-Realm`/`?realm=` 严格白名单、CORS 控制字符过滤与非 API 路由收紧、时间窗口与参数解析边界保护，以及 `_LAUNCH_ARGV` / `schedule_restart()` 剔除 `--panel-password`。
+- **桌面端 WebView2 弹窗锁定与会话隔离**：`QoderManager.cs` 无条件拦截 `NewWindowRequested`、补齐 `FrameNavigationStarting` 子帧拦截、外部跳转改传规范编码的 `AbsoluteUri`，并将 WebView2 浏览器数据目录从 `logs\desktop-webview2` 迁至 `desktop-data\webview2` 避免打包日志泄露会话。
+
+### 核心网关、并发与协议修复
+
+- **连接池、多主机切换与并发可靠性**：修复 `qoder_settings` 锁序死锁与 POSIX 文件锁超时；`qoder_http_pool` 重试换新连接、禁止非幂等 POST 超时重放并支持流式中断 `abort()`；修复国际版 4 主机故障切换与 TCP 连通性探测、Windows 早 401 RST、`AdaptiveThrottle` 迟滞恢复与 `_LeaseHeartbeater` 重入锁；修复 `qoder_logpaths` 在 `pythonw.exe` 无流环境崩溃与 50 MB 日志轮转。
+- **账号池、调度器、协议与兼容 API**：修复 `session_dead` 持久化、`available=False` 不可用包剔除、UTC RFC3339 时区解析、平滑加权轮询与懒评估选号、Cron 步长与同分钟并发冲突、计价别名最长前缀排序、Anthropic 参数/工具索引与心跳帧边界、兼容层模型展示名反转与并发探测（4 并发）。
+- **DPAPI、会话缓存与客户端集成细节**：`qoder_sign.py` 改用 `WinDLL("crypt32", use_last_error=True)` 正确报告 Win32 错误码并将组织/盐/区域纳入 `CosySessionCache` 指纹；`qoder_agents.py` 修复 `--no-models` CLI 解析并在 POSIX 下以 `0o600` 写入客户端配置；`qoder_catalog.py` 修复括号显示名回退逻辑。
+
+### WebUI 控制台优化与瘦身
+
+- **竞态、内存泄漏与交互修复**：修复 `AddAccountDialog` OAuth 轮询定时器泄漏、`PlaygroundPage` 切区/卸载崩溃与 401 跳转、`Dashboard` 字段拼写导致的重复轮询、`AccountsPage` 过期闭包与并发竞态、`ModelProbeDialog` 批次/超时与卸载中止、`ManagementBar` `localStorage` 保护与吊销跳转、`FloatingDock` 改用 Next.js `<Link>`、`AiChatInput` IME 组合态防误发，以及导入导出文案对齐。
+- **依赖与多语言资源精简**：卸载 18 个零引用前端依赖，同步清理 5 套语言包中 1,248 个无引用遗留键（体积减少约 462 KB）。
+
+### 发布交付、Docker 与测试工程化
+
+- **一键更新闭环与 UMID 钉版**：`release.yml` 额外构建确定性自更新包 `qoder-manager-<tag>-update.tar.gz` 并写入 `SHA256SUMS.txt`；`qoder_updater.py` 优先拉取该资产并使用父进程退出等待跳板避免重启 `EADDRINUSE` 与黑窗闪烁；`_install_umid.py` 与 `Dockerfile` 默认钉死 `@qoder-ai/qodercli@1.1.106` 并加固 HTTPS/域名/重定向白名单与体积上限。
+- **Docker 挂载卷权限与 CI 门控**：新增 `scripts/docker-entrypoint.sh` 仅对可写数据目录对齐 `appuser`（UID 1000）属主后 `exec su-exec appuser` 降权运行（代码保持 `root` 只读）；补全 `.dockerignore`；`docker-publish.yml` 将 `:latest` 严格限定为稳定 `v*` 发版并新增挂载卷冒烟测试；`release.yml` / `tests.yml` 钉死 `pywebview==5.4` 并对 `AssemblyVersion` + `AssemblyFileVersion` 执行 fail-closed 断言。
+- **Windows 安装器事务化升级与卸载修复**：`QoderManagerSetup.cs` 改为前置校验 + 同级暂存区解压校验 + 自动回滚切换，排除旧版 `panel_password_default: true`，覆盖 `msedgewebview2.exe` 进程清理并调整卸载顺序（先删文件再移卸载项，数据清除模式同步清理 `backups`/`umid`/`desktop-data`/`qoder-proxy.pid`）；`build-setup.ps1` 静默自检支持 `--no-register` 并保护本机卸载注册表。
+- **测试运行器彻底隔离**：`tests/run_all.py` 自动清洗宿主机 `QD_*`/代理环境变量，为每个并行套件分配独立临时隔离目录并强制单套超时（120s）。
+
 ## v1.0.12 — 消除国际版主域 DNS 超时引发的周期性长首字延迟（2026-12-06）
 
 ### 修复
