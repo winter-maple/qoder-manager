@@ -7,6 +7,14 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.106`；下方保留历史内核演进记录以供追溯。
 
+## v1.0.14 — Python 3.9 连接池兼容与多架构 Docker 构建提速（2026-12-07）
+
+### 修复
+
+- **Python 3.9 连接池超时兼容**：`qoder_http_pool.py` 显式捕获 `(TimeoutError, socket.timeout)`，修复 Python 3.9 下 `socket.timeout` 未继承 `TimeoutError` 导致幂等请求超时重试与测试行为不一致的问题。
+- **多架构 Docker 镜像提速与防卡死**：`Dockerfile` 的 `umid-builder` 与 `web-builder` 改在宿主机原生架构（`--platform=$BUILDPLATFORM`）构建平台无关产物，彻底消除 QEMU `arm64` 下 Node.js / Next.js SWC 仿真死锁，多架构构建耗时由 13 分钟以上降至约 4 分钟，并在 `docker-publish.yml` 增加 `timeout-minutes: 30` 与清理权限修复，同步推送 `:1.0.14` / `:1.0` / `:latest` 镜像。
+- **Linux / Python 3.9 测试矩阵补齐**：修复 `_test_round1_security_fixes.py` 在 Linux `shutil.rmtree` 下 `os.unlink(..., dir_fd=...)` 桩参数兼容及 `_test_round3_audit_fixes.py` 在 Python 3.9 缺少 `tomllib` 时的回退校验，全平台矩阵全部转绿。
+
 ## v1.0.13 — 全仓安全加固、WebUI 稳定性优化、事务化安装器与工程债收口（2026-12-07）
 
 ### 安全加固
