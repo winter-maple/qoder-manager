@@ -1,6 +1,6 @@
 # Qoder Manager Windows 桌面客户端（原生窗口 + 系统托盘）
 
-基于 Windows 原生 `.NET WinForms` + **Microsoft Edge WebView2** 构建的轻量级桌面程序，使用 Windows 内置 `csc.exe` 编译（主程序约 160 KB + `desktop-runtime/` WebView2 托管库，零外部 SDK 依赖），将新版 `qoder-manager` 控制台与本地 `qoder_proxy.py` 网关整合为标准桌面应用体验。
+基于 Windows 原生 `.NET WinForms` + **Microsoft Edge WebView2** 构建的轻量级桌面程序，使用 Windows 内置 `csc.exe` 编译（主程序约 160 KB + `desktop-runtime/` WebView2 托管库，零外部 SDK 依赖），将新版 `qoder2api` 控制台与本地 `qoder_proxy.py` 网关整合为标准桌面应用体验。
 
 ## 核心特性
 

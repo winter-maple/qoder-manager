@@ -1558,7 +1558,7 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
         "models": models,
         "source": source,
         "source_label": source_label,
-        "via": "qoder-manager",
+        "via": "qoder2api",
         "errors": errors,
         "cached": cached,
         "cache_age": cache_age,

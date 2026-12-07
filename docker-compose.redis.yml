@@ -3,7 +3,7 @@
 # This is not applied automatically to any running cluster deployment.
 services:
   qoder-proxy:
-    image: qoder-manager:redis-local
+    image: qoder2api:redis-local
     build: .
     environment:
       - QD_SESSION_CACHE=redis
