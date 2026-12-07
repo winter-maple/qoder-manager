@@ -522,10 +522,10 @@ try:
 
     # #10b: If rollback itself fails (cannot unlink newly added file), rolled_back MUST be False
     _orig_unlink = os.unlink
-    def _fail_unlink_new(path):
-        if os.path.basename(path) == "a_new.py":
+    def _fail_unlink_new(path, *a, **kw):
+        if os.path.basename(str(path)) == "a_new.py":
             raise PermissionError("injected rollback unlink failure")
-        return _orig_unlink(path)
+        return _orig_unlink(path, *a, **kw)
 
     with mock.patch.object(U, "latest_release", return_value={
             "tag": "v2.0.0", "version": "2.0.0", "url": "", "tarball": "https://example.invalid/r.tar.gz", "checksums_url": ""}), \

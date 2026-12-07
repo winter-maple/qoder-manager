@@ -17,6 +17,7 @@ import base64
 import http.client
 import io
 import os
+import socket
 import ssl
 import threading
 import time
@@ -35,7 +36,8 @@ _STALE_CLOSE_EXC = (
     ConnectionResetError,
     ConnectionAbortedError,
 )
-_STALE_EXC = _STALE_CLOSE_EXC + (TimeoutError,)
+_TIMEOUT_EXC = (TimeoutError, socket.timeout)
+_STALE_EXC = _STALE_CLOSE_EXC + _TIMEOUT_EXC
 _IDEMPOTENT_METHODS = frozenset(("GET", "HEAD", "OPTIONS"))
 
 
@@ -538,7 +540,7 @@ class UpstreamHTTPPool(object):
                         self._stats["stale_retries"] += 1
                     continue
                 raise urllib.error.URLError(exc) from exc
-            except TimeoutError as exc:
+            except _TIMEOUT_EXC as exc:
                 self._discard(conn)
                 # Never transparently replay non-idempotent requests (e.g. POST inference)
                 # after a response timeout: the upstream may have already accepted and billed it.

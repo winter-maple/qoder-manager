@@ -62,7 +62,7 @@ jobs:
           docker run --rm "$IMG" python -c "import os; assert os.getuid() == 1000, os.getuid(); assert os.stat('/app/qoder_proxy.py').st_uid == 0; print('privilege drop & read-only code ownership ok')"
           # 3) 挂载全新宿主机目录（root:root）验证权限对齐、启动探活与 PID 1 SIGTERM 退出
           SMOKE_DIR="$(mktemp -d)"
-          trap 'docker rm -f smoke >/dev/null 2>&1 || true; rm -rf "$SMOKE_DIR"' EXIT
+          trap 'docker rm -f smoke >/dev/null 2>&1 || true; sudo rm -rf "$SMOKE_DIR" 2>/dev/null || rm -rf "$SMOKE_DIR" || true' EXIT
           mkdir -p "$SMOKE_DIR/accounts" "$SMOKE_DIR/logs" "$SMOKE_DIR/usage"
           docker run -d --name smoke -p 18790:8790 \
             -v "$SMOKE_DIR/accounts:/app/accounts" \

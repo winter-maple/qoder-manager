@@ -14,7 +14,10 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 import types
 from unittest import mock
 
@@ -628,13 +631,21 @@ _res1 = AG.toml_upsert_table(_toml_multiline_trap, "model_providers.qoder-proxy"
     "base_url": "http://127.0.0.1:8790/v1",
     "wire_api": "responses",
 })
-_parsed1 = tomllib.loads(_res1)
-check("P2-5a multiline string fake header does not hijack toml_upsert_table",
-      _parsed1["model_providers"]["qoder-proxy"]["base_url"] == "http://127.0.0.1:8790/v1"
-      and _parsed1["model_providers"]["qoder-proxy"]["wire_api"] == "responses"
-      and "base_url" not in _parsed1["codex"]
-      and "[model_providers.qoder-proxy]" in _parsed1["codex"]["note"],
-      _parsed1)
+if tomllib is not None:
+    _parsed1 = tomllib.loads(_res1)
+    check("P2-5a multiline string fake header does not hijack toml_upsert_table",
+          _parsed1["model_providers"]["qoder-proxy"]["base_url"] == "http://127.0.0.1:8790/v1"
+          and _parsed1["model_providers"]["qoder-proxy"]["wire_api"] == "responses"
+          and "base_url" not in _parsed1["codex"]
+          and "[model_providers.qoder-proxy]" in _parsed1["codex"]["note"],
+          _parsed1)
+else:
+    check("P2-5a multiline string fake header does not hijack toml_upsert_table",
+          'http://fake.example/v1' in _res1
+          and 'base_url = "http://127.0.0.1:8790/v1"' in _res1
+          and 'http://old.example/v1' not in _res1
+          and 'wire_api = "responses"' in _res1,
+          _res1)
 
 _toml_quoted_header = '''model_provider = "other"
 
@@ -650,12 +661,21 @@ _res2 = AG.toml_upsert_table(_res2, "model_providers.qoder-proxy", {
     "name": "Qoder Gateway",
     "base_url": "http://127.0.0.1:8790/v1",
 })
-_parsed2 = tomllib.loads(_res2)
-check("P2-5b quoted table header matched in-place without duplicate table & preserves [[array]]",
-      _parsed2["model_provider"] == "qoder-proxy"
-      and _parsed2["model_providers"]["qoder-proxy"]["base_url"] == "http://127.0.0.1:8790/v1"
-      and _parsed2["mcp_servers"] == [{"name": "demo"}],
-      _parsed2)
+if tomllib is not None:
+    _parsed2 = tomllib.loads(_res2)
+    check("P2-5b quoted table header matched in-place without duplicate table & preserves [[array]]",
+          _parsed2["model_provider"] == "qoder-proxy"
+          and _parsed2["model_providers"]["qoder-proxy"]["base_url"] == "http://127.0.0.1:8790/v1"
+          and _parsed2["mcp_servers"] == [{"name": "demo"}],
+          _parsed2)
+else:
+    check("P2-5b quoted table header matched in-place without duplicate table & preserves [[array]]",
+          'model_provider = "qoder-proxy"' in _res2
+          and 'base_url = "http://127.0.0.1:8790/v1"' in _res2
+          and 'http://stale/v1' not in _res2
+          and '[[mcp_servers]]' in _res2
+          and _res2.count('qoder-proxy') == 2,
+          _res2)
 
 _toml_ml_value = '''[model_providers.qoder-proxy]
 base_url = """
@@ -665,9 +685,16 @@ http://old-multiline/v1
 _res3 = AG.toml_upsert_table(_toml_ml_value, "model_providers.qoder-proxy", {
     "base_url": "http://127.0.0.1:8790/v1",
 })
-_parsed3 = tomllib.loads(_res3)
-check("P2-5c replacing multiline value removes continuation lines cleanly",
-      _parsed3["model_providers"]["qoder-proxy"]["base_url"] == "http://127.0.0.1:8790/v1",
-      _parsed3)
+if tomllib is not None:
+    _parsed3 = tomllib.loads(_res3)
+    check("P2-5c replacing multiline value removes continuation lines cleanly",
+          _parsed3["model_providers"]["qoder-proxy"]["base_url"] == "http://127.0.0.1:8790/v1",
+          _parsed3)
+else:
+    check("P2-5c replacing multiline value removes continuation lines cleanly",
+          'base_url = "http://127.0.0.1:8790/v1"' in _res3
+          and 'http://old-multiline/v1' not in _res3
+          and '"""' not in _res3,
+          _res3)
 
 finish()
