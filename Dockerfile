@@ -6,7 +6,7 @@
 # tarball 与下载过程都不会进入最终镜像。提取失败不阻断构建：那种情况下网关
 # 退化为 derived 身份（活动列表可能被服务端过滤，见 issue #10），功能仍可用。
 # ---------------------------------------------------------------------------
-FROM python:3.11-alpine AS umid-builder
+FROM --platform=$BUILDPLATFORM python:3.11-alpine AS umid-builder
 ARG TARGETARCH
 ARG QODERCLI_VERSION=1.1.106
 WORKDIR /build
@@ -17,7 +17,7 @@ RUN apk add --no-cache ca-certificates && \
     echo "WARN: UMID extraction failed (gateway will fall back to derived identity)"; \
     mkdir -p /build/umid
 
-FROM node:20-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:20-alpine AS web-builder
 WORKDIR /build/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
