@@ -7,6 +7,12 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.106`；下方保留历史内核演进记录以供追溯。
 
+## v1.0.15 — 修复设置页单账号并发上限被环境变量误锁问题（2026-12-07）
+
+### 修复
+
+- **WebUI 单账号并发上限允许面板热覆盖**：修复 `web/app/(main)/settings/layout.tsx` 在检测到 `QD_TEAM_MAX_CONCURRENCY` 环境变量时错误禁用输入框并跳过提交的问题，使前端交互与后端 `面板设置 > QD_TEAM_MAX_CONCURRENCY > 默认 1` 的热生效优先级完全一致（留空保存即可恢复跟随环境变量或默认 `1`），同步更新 `web/lib/batch3-review.test.mjs` 回归用例。
+
 ## v1.0.14 — Python 3.9 连接池兼容与多架构 Docker 构建提速（2026-12-07）
 
 ### 修复

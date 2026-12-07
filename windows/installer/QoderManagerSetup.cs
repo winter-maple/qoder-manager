@@ -23,8 +23,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Qoder Manager All-in-One Windows Installer (Bundled Python Runtime)")]
 [assembly: AssemblyCompany("Qoder Manager")]
 [assembly: AssemblyProduct("Qoder Manager")]
-[assembly: AssemblyVersion("1.0.14.0")]
-[assembly: AssemblyFileVersion("1.0.14.0")]
+[assembly: AssemblyVersion("1.0.15.0")]
+[assembly: AssemblyFileVersion("1.0.15.0")]
 
 namespace QoderManagerSetup
 {
@@ -157,14 +157,14 @@ namespace QoderManagerSetup
                     object[] attrs = Assembly.GetExecutingAssembly().GetCustomAttributes(typeof(AssemblyFileVersionAttribute), false);
                     if (attrs != null && attrs.Length > 0)
                     {
-                        string v = ((AssemblyFileVersionAttribute)attrs[0]).Version ?? "1.0.14.0";
+                        string v = ((AssemblyFileVersionAttribute)attrs[0]).Version ?? "1.0.15.0";
                         if (v.EndsWith(".0", StringComparison.Ordinal) && v.Split('.').Length == 4)
                             return v.Substring(0, v.Length - 2);
                         return v;
                     }
                 }
                 catch { }
-                return "1.0.14";
+                return "1.0.15";
             }
         }
 
