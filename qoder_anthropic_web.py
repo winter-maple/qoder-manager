@@ -170,7 +170,13 @@ class WebRequest:
                     if block.get("type") == "tool_use"}
         if ordinary != batch.client_ids or len(results) != len(batch.client_ids) or set(results) != batch.client_ids:
             raise ValueError("pending web tools require all client tool results")
-        if awaiting != {block["id"]: (origin, block) for block in batch.blocks}:
+        def _canonical_web_call(block):
+            return (block.get("type"), block.get("id"), block.get("name"), block.get("input"))
+        expected_ids = {block["id"] for block in batch.blocks}
+        if (set(awaiting) != expected_ids
+                or any(awaiting[block["id"]][0] != origin
+                       or _canonical_web_call(awaiting[block["id"]][1]) != _canonical_web_call(block)
+                       for block in batch.blocks)):
             raise ValueError("pending web tool calls were modified")
         return rewritten, batch
 

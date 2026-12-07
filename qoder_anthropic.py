@@ -479,13 +479,17 @@ def validate_request(payload):
         return False, "messages must be an array"
     if payload.get("tools") is not None and not isinstance(payload["tools"], list):
         return False, "tools must be an array"
-    if payload.get("max_tokens") is None:
+    if payload.get("stop_sequences") is not None:
+        ss = payload["stop_sequences"]
+        if not isinstance(ss, list) or not all(isinstance(s, str) for s in ss):
+            return False, "stop_sequences must be an array of strings"
+    mt = payload.get("max_tokens")
+    if mt is None:
         return False, "max_tokens is required"
-    try:
-        if int(payload["max_tokens"]) <= 0:
-            return False, "max_tokens must be positive"
-    except (TypeError, ValueError):
+    if isinstance(mt, bool) or not isinstance(mt, int):
         return False, "max_tokens must be an integer"
+    if mt <= 0:
+        return False, "max_tokens must be positive"
     return True, ""
 
 # ---------------------------------------------------------------------------
@@ -556,9 +560,14 @@ def chat_to_messages(chat_obj, model=None, thinking_mode_override=None):
         fn = tc.get("function")
         fn = fn if isinstance(fn, dict) else {}
         args = fn.get("arguments")
-        try:
-            inp = _parse_tool_arguments(args) if isinstance(args, str) and args.strip() else {}
-        except Exception:
+        if isinstance(args, dict):
+            inp = args
+        elif isinstance(args, str) and args.strip():
+            try:
+                inp = _parse_tool_arguments(args)
+            except Exception:
+                inp = {}
+        else:
             inp = {}
         if not isinstance(inp, dict):
             inp = {"value": inp}
@@ -720,13 +729,13 @@ def stream_anthropic_events(inner_lines, model="", holder=None, thinking_mode_ov
                 fn = tc.get("function")
                 fn = fn if isinstance(fn, dict) else {}
                 ci = tc.get("index")
-                if not isinstance(ci, int):
+                if isinstance(ci, bool) or not isinstance(ci, int):
                     if tc.get("id") or fn.get("name"):
-                        ci = len(pending_tools)
+                        ci = (max(pending_tools) + 1) if pending_tools else 0
                     elif last_tool_ci is not None:
                         ci = last_tool_ci
                     else:
-                        ci = len(pending_tools)
+                        ci = (max(pending_tools) + 1) if pending_tools else 0
                 last_tool_ci = ci
                 args = fn.get("arguments")
                 slot = pending_tools.setdefault(ci, {"index": None, "id": "", "name": "",

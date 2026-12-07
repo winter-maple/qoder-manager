@@ -45,7 +45,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
             type=sha,format=short
 
       # 冒烟：验证「镜像真的能跑」——构建成功不等于镜像完整。
@@ -57,10 +57,18 @@ jobs:
           docker build -t "$IMG" .
           # 1) 应用模块必须都在镜像里（用源码里的 import 反查，防「新增文件忘了 COPY」）
           docker run --rm --entrypoint sh "$IMG" -c 'cd /app && for m in $(grep -hoE "^import (qoder_[a-z_]+)" *.py | awk "{print \$2}" | sort -u); do test -f "/app/$m.py" || { echo "MISSING: $m.py"; exit 1; }; done; echo "all app modules present"'
-          # 2) 关键模块可导入
+          # 2) 关键模块可导入，且应用代码归 root 只读、运行时进程降权为 appuser (UID 1000)
           docker run --rm --entrypoint python "$IMG" -c "import qoder_proxy, qoder_anthropic, qoder_cache, qoder_images, qoder_agents, qoder_routing, qoder_admin, qoder_logpaths; assert len(qoder_agents.CLIENTS) >= 31; assert qoder_agents.template('aider', 'http://127.0.0.1:8790')['files']; assert qoder_images.status()['codec_available']; print('imports and image codec ok')"
-          # 3) 进程能启动并响应探活
-          docker run -d --name smoke -p 18790:8790 "$IMG"
+          docker run --rm "$IMG" python -c "import os; assert os.getuid() == 1000, os.getuid(); assert os.stat('/app/qoder_proxy.py').st_uid == 0; print('privilege drop & read-only code ownership ok')"
+          # 3) 挂载全新宿主机目录（root:root）验证权限对齐、启动探活与 PID 1 SIGTERM 退出
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'docker rm -f smoke >/dev/null 2>&1 || true; rm -rf "$SMOKE_DIR"' EXIT
+          mkdir -p "$SMOKE_DIR/accounts" "$SMOKE_DIR/logs" "$SMOKE_DIR/usage"
+          docker run -d --name smoke -p 18790:8790 \
+            -v "$SMOKE_DIR/accounts:/app/accounts" \
+            -v "$SMOKE_DIR/logs:/app/logs" \
+            -v "$SMOKE_DIR/usage:/app/usage:ro" \
+            "$IMG"
           ok=0
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18790/ping >/dev/null 2>&1; then ok=1; break; fi
@@ -68,6 +76,7 @@ jobs:
           done
           if [ "$ok" != "1" ]; then echo "::error::容器未在 60s 内响应 /ping"; docker logs smoke; exit 1; fi
           echo "探活通过"; docker logs smoke | tail -5
+          docker exec smoke sh -c 'test "$(stat -c %u /app/accounts)" = "1000" && test "$(stat -c %u /app/logs)" = "1000"'
           # PID 1 must catch SIGTERM: forced SIGKILL or a full grace wait is a failure.
           started=$SECONDS
           docker stop --time 6 smoke

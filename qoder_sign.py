@@ -428,7 +428,7 @@ def dpapi_unprotect(data: bytes) -> bytes:
         _fields_ = [("cbData", wintypes.DWORD),
                     ("pbData", ctypes.POINTER(ctypes.c_byte))]
 
-    crypt32 = ctypes.windll.crypt32
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
     fun = crypt32.CryptUnprotectData
     fun.argtypes = [ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR,
                     ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
@@ -443,7 +443,7 @@ def dpapi_unprotect(data: bytes) -> bytes:
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+        ctypes.WinDLL("kernel32").LocalFree(out_blob.pbData)
 
 
 DPAPI_SECRET_PREFIX = "dpapi:v1:"
@@ -460,7 +460,7 @@ def dpapi_protect(data: bytes) -> bytes:
         _fields_ = [("cbData", wintypes.DWORD),
                     ("pbData", ctypes.POINTER(ctypes.c_byte))]
 
-    crypt32 = ctypes.windll.crypt32
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
     fun = crypt32.CryptProtectData
     fun.argtypes = [ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR,
                     ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
@@ -477,7 +477,7 @@ def dpapi_protect(data: bytes) -> bytes:
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+        ctypes.WinDLL("kernel32").LocalFree(out_blob.pbData)
 
 
 def protect_secret_str(value: str) -> str:
@@ -1088,20 +1088,41 @@ class CosySession(object):
 
 
 class CosySessionCache(object):
-    """账号 UID -> CosySession 的进程级缓存；access token 变化即失效。"""
+    """账号 UID -> CosySession 的进程级缓存；token / 身份字段 / 本机盐变化即失效。"""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._entries = {}
+
+    @staticmethod
+    def _fingerprint(account, token):
+        import qoder_fingerprint as _qf
+        raw_tags = getattr(account, "organization_tags", None)
+        if isinstance(raw_tags, (list, tuple)):
+            tags_norm = tuple(str(t).strip() for t in raw_tags if str(t or "").strip())
+        else:
+            tags_norm = str(raw_tags or "").strip()
+        return (
+            token,
+            getattr(account, "refresh_token", "") or "",
+            getattr(account, "nickname", "") or "",
+            getattr(account, "user_type", "") or DEFAULT_USER_TYPE,
+            str(getattr(account, "organization_id", "") or "").strip(),
+            getattr(account, "organization_name", "") or "",
+            getattr(account, "realm", "") or "",
+            tags_norm,
+            _qf.get_install_salt(),
+        )
 
     def get(self, account, pool_account_count=None):
         token = getattr(account, "access_token", "") or ""
         if not token:
             raise ValueError("cosy: empty access token")
         key = account.uid or token[:16]
+        fp = self._fingerprint(account, token)
         with self._lock:
             hit = self._entries.get(key)
-            if hit and hit[0] == token:
+            if hit and hit[0] == fp:
                 if pool_account_count is not None:
                     hit[1].pool_account_count = pool_account_count
                 return hit[1]
@@ -1118,7 +1139,7 @@ class CosySessionCache(object):
             org_tags=getattr(account, "organization_tags", None),
         )
         with self._lock:
-            self._entries[key] = (token, sess)
+            self._entries[key] = (fp, sess)
         return sess
 
     def invalidate(self, uid):

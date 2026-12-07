@@ -96,8 +96,8 @@ def price_for(name, overrides=None):
             if target == key and alias in ov:
                 return ov[alias]
         return DEFAULT_PRICES[key]
-    # 前缀/后缀继承：deepseek-v4-flash-0731 -> deepseek-v4-flash
-    for alias, target in ALIASES.items():
+    # 前缀/后缀继承（按最长别名优先）：deepseek-v4-pro-0731 -> deepseek-v4-pro，而非 deepseek
+    for alias, target in sorted(ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
         if key.startswith(alias + "-") or key.startswith(alias + "_"):
             if alias in ov:
                 return ov[alias]

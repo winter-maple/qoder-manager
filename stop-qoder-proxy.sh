@@ -71,6 +71,16 @@ if [ -f "$PIDFILE" ]; then
 fi
 
 if [ -n "$PID" ]; then
+    case "$PID" in
+        ''|0|*[!0-9]*)
+            echo "[WARN] invalid pid '$PID' in $PIDFILE - removing stale pid file."
+            rm -f "$PIDFILE" 2>/dev/null || true
+            PID=""
+            ;;
+    esac
+fi
+
+if [ -n "$PID" ]; then
     if ! kill -0 "$PID" 2>/dev/null; then
         echo "[INFO] pid $PID from $PIDFILE is not running (stale pid file) - removing it."
         rm -f "$PIDFILE" 2>/dev/null || true
@@ -84,11 +94,24 @@ fi
 
 # Fallback: the pid file may be missing (older start script / manual run).
 # Only accept processes whose command line contains BOTH qoder_proxy.py and
-# this port, so an editor or another checkout is never killed by accident.
+# --port $PORT (or --port=$PORT) with a strict right boundary so e.g. 879
+# never matches 8790.
 if [ -z "$PID" ]; then
+    case "$PORT" in
+        ''|*[!0-9]*)
+            echo "[ERROR] invalid port: $PORT (expected integer 1..65535)"
+            exit 1
+            ;;
+    esac
+    if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+        echo "[ERROR] invalid port: $PORT (expected integer 1..65535)"
+        exit 1
+    fi
     for _cand in $(ps -eo pid=,command= 2>/dev/null | \
-                   grep -F "qoder_proxy.py" | grep -F -- "--port $PORT" | \
-                   grep -v grep | awk '{print $1}'); do
+                   awk -v port="$PORT" '
+                       index($0, "qoder_proxy.py") && $0 ~ ("--port([[:space:]]+|=)" port "([[:space:]]|$)") {
+                           print $1
+                       }'); do
         if is_qoder_proxy "$_cand"; then
             PID="$_cand"
             echo "[INFO] pid file missing - found qoder-proxy on port $PORT (PID $PID)"

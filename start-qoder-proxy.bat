@@ -13,6 +13,12 @@ rem ===========================================================
 
 set "PORT=%~1"
 if "%PORT%"=="" set "PORT=8790"
+set "QD_PORT=%PORT%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$raw = ([string]$env:QD_PORT).Trim(); $n = 0; if ($raw -notmatch '^[0-9]+$' -or -not [int]::TryParse($raw, [ref]$n) -or $n -lt 1 -or $n -gt 65535) { Write-Host '[ERROR] Invalid TCP port (must be 1..65535).'; exit 1 }; exit 0"
+if errorlevel 1 (
+  if not "%QD_NO_PAUSE%"=="1" pause
+  exit /b 1
+)
 set "HERE=%~dp0"
 set "SCRIPT=%HERE%qoder_proxy.py"
 set "PIDFILE=%HERE%qoder-proxy.pid"
@@ -88,10 +94,11 @@ rem would lose track of the first one. Refuse and say so instead.
 if not exist "%PIDFILE%" goto launch
 set /p OLDPID=<"%PIDFILE%"
 if "%OLDPID%"=="" goto launch
-rem A hand-edited or half-written pid file can hold anything, so parse it
-rem instead of casting: [int]'garbage' throws a red PowerShell error at
-rem the user even though the outcome is the right one (go launch).
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$id = 0; if (-not [int]::TryParse(('%OLDPID%').Trim(), [ref]$id)) { exit 1 }; $want = '%PORT%'; $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id) -ErrorAction SilentlyContinue; if (-not $p) { exit 1 }; if ($p.CommandLine -notmatch 'qoder_proxy\.py') { exit 1 }; if ($p.CommandLine -notmatch ('--port\s+' + [regex]::Escape($want) + '(\s|$)')) { exit 2 }; exit 0"
+rem Pass OLDPID and PORT through environment variables rather than interpolating
+rem raw file/argument contents into a PowerShell command string.
+set "QD_OLD_PID=%OLDPID%"
+set "QD_PORT=%PORT%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$id = 0; if (-not [int]::TryParse(([string]$env:QD_OLD_PID).Trim(), [ref]$id)) { exit 1 }; $want = ([string]$env:QD_PORT).Trim(); $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id) -ErrorAction SilentlyContinue; if (-not $p) { exit 1 }; if ($p.CommandLine -notmatch 'qoder_proxy\.py') { exit 1 }; if ($p.CommandLine -notmatch ('--port\s+' + [regex]::Escape($want) + '(\s|$)')) { exit 2 }; exit 0"
 if errorlevel 2 goto running_other_port
 if errorlevel 1 goto launch
 echo [INFO] qoder-proxy already running (PID %OLDPID%) on port %PORT%.

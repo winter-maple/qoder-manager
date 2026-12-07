@@ -36,7 +36,7 @@ services:
       # Set this only to pin the backend and override panel choices.
       # - QD_WEB_TOOLS_BACKEND=qoder
     volumes:
-      # 持久化挂载账号凭证与用量流水
+      # 持久化挂载账号凭证与用量流水（镜像入口会自动将可写数据目录属主对齐到 appuser:1000 后降权运行）
       # NAS / 长期部署建议改成绝对路径，避免源码目录被重装覆盖时连数据一起删掉
       - ./accounts:/app/accounts
       - ./logs:/app/logs

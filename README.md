@@ -22,8 +22,8 @@
 
 ## 核心特性
 
-- **现代化暗黑控制台（Next.js 15 + React 19）**：提供仪表盘、账号池、API 密钥、模型目录、用量统计、请求流水、实时流式测试台（Playground）、定时任务与智能体配置，支持中英双语切换与 `Ctrl+K` 命令面板；前端静态导出后由 Python 网关直接托管，无需常驻 Node 进程。
-- **Windows 原生桌面客户端（`QoderManager.exe`）**：基于系统 Edge WebView2 + 系统托盘的轻量原生壳，支持单实例防重开、托盘驻留、开机自启与一键切换本机/局域网模式；Release 页直接提供开箱即用的便携 ZIP 包，源码编译也仅依赖系统内置 `.NET Framework 4.x`。
+- **现代化暗黑控制台（Next.js 15 + React 19）**：提供仪表盘、账号池、API 密钥、模型目录、用量统计、请求流水、实时流式测试台（Playground）、定时任务与智能体配置，支持 5 种语言切换（简中 / 繁中 / English / 日本語 / 한국어）与 `Ctrl+K` 命令面板；前端静态导出后由 Python 网关直接托管，无需常驻 Node 进程。
+- **Windows 原生桌面客户端（`QoderManager.exe`）**：基于系统 Edge WebView2 + 系统托盘的轻量原生壳，支持单实例防重开、托盘驻留、开机自启与一键切换直连 / 系统代理网络模式；Release 页直接提供开箱即用的便携 ZIP 包，源码编译也仅依赖系统内置 `.NET Framework 4.x`。
 - **三种主流 API 协议**：原生支持 OpenAI Chat Completions（`/v1/chat/completions`）、Responses API（`/v1/responses`，适配 Codex CLI）、Anthropic Messages（`/v1/messages`，适配 Claude Code），完整覆盖流式思考、多模态图片与工具调用。
 - **双区多账号池与智能路由**：国内版（CN）/ 国际版（INTL）独立账号池、出口代理与官方动态模型目录，按模型自动选区；支持账号轮询、会话亲和、故障冷却换号，以及 OAuth 授权、PAT 导入与本机官方客户端凭证扫描。
 - **精准积分构成与临期提醒**：主余额仅统计通用可用积分（套餐内 + 资源包 + 共享池），限时活动赠送的 SOTA / QBot 专属积分包以 `+N 专属` 徽章和到期倒计时独立呈现，账目一目了然。

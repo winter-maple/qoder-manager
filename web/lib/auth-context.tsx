@@ -35,7 +35,7 @@ interface AuthContextValue {
   role: Role | null;
   refresh: () => Promise<void>;
   login: (username: string, password: string) => Promise<void>;
-  logout: () => Promise<void>;
+  logout: (opts?: {skipServer?: boolean}) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -72,11 +72,13 @@ export function AuthProvider({children}: {children: ReactNode}) {
     setLoading(false);
   }, []);
 
-  const logout = useCallback(async () => {
-    try {
-      await authApi.logout();
-    } catch {
-      /* 忽略登出异常 */
+  const logout = useCallback(async (opts?: {skipServer?: boolean}) => {
+    if (!opts?.skipServer) {
+      try {
+        await authApi.logout();
+      } catch {
+        /* 忽略登出异常 */
+      }
     }
     setMe(null);
     writeCachedMe(null);

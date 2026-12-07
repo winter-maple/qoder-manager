@@ -115,6 +115,16 @@ export default function KeysPage() {
   const [unknownModels, setUnknownModels] = useState<string[] | null>(null);
   const unknownRef = useRef<HTMLParagraphElement | null>(null);
   const submitting = useRef(false);
+  const checkSeqRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    checkSeqRef.current += 1;
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (unknownModels && unknownModels.length) {
@@ -125,6 +135,7 @@ export default function KeysPage() {
   useHeartbeat(reload, 60000);
 
   function openCreate() {
+    checkSeqRef.current += 1;
     setEditing(null);
     setForm({...emptyForm, realm});
     setUnknownModels(null);
@@ -132,6 +143,7 @@ export default function KeysPage() {
   }
 
   function openEdit(k: KeyWithNote) {
+    checkSeqRef.current += 1;
     setEditing(k);
     setForm({
       name: k.name,
@@ -203,7 +215,11 @@ export default function KeysPage() {
       if (await copyText(r.key)) {
         notify.ok(t('keys.keyCopied'), r.name || k.name);
         setCopiedId(k.id);
-        window.setTimeout(() => setCopiedId(null), 1500);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedId(null);
+        }, 1500);
       } else {
         setRevealed({name: r.name || k.name, key: r.key});
       }
@@ -527,11 +543,16 @@ export default function KeysPage() {
                   realm={form.realm}
                   placeholder={t('keys.whitelistPlaceholder')}
                   onChange={(next) => {
+                    checkSeqRef.current += 1;
                     setForm({...form, models: next});
                     setUnknownModels(null);
                   }}
-                  onEdit={() => setUnknownModels(null)}
+                  onEdit={() => {
+                    checkSeqRef.current += 1;
+                    setUnknownModels(null);
+                  }}
                   onBlur={async (next) => {
+                    const seq = ++checkSeqRef.current;
                     const names = toModels(next);
                     if (!names.length) {
                       setUnknownModels([]);
@@ -539,9 +560,10 @@ export default function KeysPage() {
                     }
                     try {
                       const r = await keyApi.checkModels(names, form.realm || '');
+                      if (seq !== checkSeqRef.current) return;
                       setUnknownModels(r.checked ? r.unknown : null);
                     } catch {
-                      setUnknownModels(null);
+                      if (seq === checkSeqRef.current) setUnknownModels(null);
                     }
                   }}
                 />

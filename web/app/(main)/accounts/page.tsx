@@ -355,10 +355,22 @@ export default function AccountsPage() {
 
   /** 刷新所有账号的实时积分（直接向腾讯查询，非上游缓存值） */
   const [creditsBusy, setCreditsBusy] = useState(false);
+  const creditsScopeRef = useRef(`${groupId ?? ''}:${realm}`);
+  creditsScopeRef.current = `${groupId ?? ''}:${realm}`;
+  const creditsMountedRef = useRef(true);
+  useEffect(() => {
+    creditsMountedRef.current = true;
+    return () => {
+      creditsMountedRef.current = false;
+    };
+  }, []);
+
   const refreshCredits = useCallback(async () => {
+    const reqScope = creditsScopeRef.current;
     setCreditsBusy(true);
     try {
       const r = await accountApi.refreshCredits(true, groupId, undefined, realm);
+      if (!creditsMountedRef.current || creditsScopeRef.current !== reqScope) return;
       setLiveCredits(
         Object.fromEntries(
           Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
@@ -371,17 +383,19 @@ export default function AccountsPage() {
         notify.warn(t('accounts.creditsPartial'), t('accounts.creditsPartialDetail', {ok: r.succeeded, total: r.total}));
       }
     } catch (e) {
-      notify.err(errText(e));
+      if (creditsMountedRef.current && creditsScopeRef.current === reqScope) notify.err(errText(e));
     } finally {
-      setCreditsBusy(false);
+      if (creditsMountedRef.current && creditsScopeRef.current === reqScope) setCreditsBusy(false);
     }
   }, [groupId, realm, t]);
 
   /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
   const refreshOneCredits = useCallback(async (file: string) => {
+    const reqScope = creditsScopeRef.current;
     setCreditsBusy(true);
     try {
       const r = await accountApi.refreshCredits(true, groupId, file);
+      if (!creditsMountedRef.current || creditsScopeRef.current !== reqScope) return;
       const num = Object.fromEntries(
         Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
       );
@@ -395,9 +409,9 @@ export default function AccountsPage() {
           {ok: r.succeeded, total: r.total}));
       }
     } catch (e) {
-      notify.err(errText(e));
+      if (creditsMountedRef.current && creditsScopeRef.current === reqScope) notify.err(errText(e));
     } finally {
-      setCreditsBusy(false);
+      if (creditsMountedRef.current && creditsScopeRef.current === reqScope) setCreditsBusy(false);
     }
   }, [groupId, t]);
 
@@ -424,7 +438,7 @@ export default function AccountsPage() {
     } finally {
       setRefreshTokensBusy(false);
     }
-  }, [reloadAll, groupId]);
+  }, [reloadAll, groupId, realm, t]);
 
   /** 批量签到：按实际到账/已领/无新增/失败分档提示，绝不把 +0 写成成功 */
   const checkinAll = useCallback(async () => {
@@ -630,6 +644,7 @@ export default function AccountsPage() {
     document.addEventListener('pointercancel', onUp, true);
     document.addEventListener('keydown', onKey);
     return () => {
+      clearPress();
       document.removeEventListener('pointermove', onMove, true);
       document.removeEventListener('pointerup', onUp, true);
       document.removeEventListener('pointercancel', onUp, true);
@@ -859,11 +874,21 @@ export default function AccountsPage() {
    * 两条路共用一份：以前「重登」会补刷、「添加账户」只刷一次，同一件事在两处
    * 表现不同 —— 用户看到的就是「重登能清掉、添加账户清不掉」。
    */
+  const loginTimersRef = useRef<number[]>([]);
+  const clearLoginTimers = useCallback(() => {
+    for (const id of loginTimersRef.current) window.clearTimeout(id);
+    loginTimersRef.current = [];
+  }, []);
+  useEffect(() => clearLoginTimers, [clearLoginTimers]);
+
   function handleLoginSuccess() {
+    clearLoginTimers();
     reloadAll();
-    [3000, 8000, 15000].forEach((ms) => {
-      window.setTimeout(() => reloadAll(), ms);
-    });
+    loginTimersRef.current = [3000, 8000, 15000].map((ms) =>
+      window.setTimeout(() => {
+        if (creditsMountedRef.current) reloadAll();
+      }, ms),
+    );
   }
 
   /** 账号状态徽章（表格与移动端卡片共用）。

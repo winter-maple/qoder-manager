@@ -10,6 +10,7 @@
    让签到中心复用与成长任务一致的表格渲染。
 5. 严格遵守 >= 1.0s 防风控间隔，并使用 qoder_fingerprint 的稳定设备指纹。
 """
+import os
 import sys
 import threading
 import random
@@ -201,7 +202,6 @@ def _fetch_upstream_parallel(account, force=False):
 
     QD_TASKS_DEBUG=1 时把每个子调用的耗时打到 stderr（排查看板卡顿用）。
     """
-    import os
     import time as _t
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1108,8 +1108,10 @@ def run_keepalive(pool, force=False, threshold_seconds=4 * 3600):
     logs, refreshed, failed = [], 0, 0
     failed_uids = []
     now = time.time()
-    for acc in list(pool.accounts if pool else []):
-        if not acc.enabled or not acc.access_token:
+    for acc in (qoder_accounts._pool_accounts_snapshot(pool) if pool else []):
+        eligible = (acc.checkin_eligible() if hasattr(acc, "checkin_eligible")
+                    else bool(getattr(acc, "enabled", False) and getattr(acc, "access_token", "")))
+        if not eligible or not acc.access_token:
             continue
         remain = (acc.expires_at or 0) - now
         if not force and remain > threshold_seconds:

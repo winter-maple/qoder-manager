@@ -4,6 +4,7 @@
  * Mobile navbar is better positioned at bottom right.
  **/
 
+import Link from 'next/link';
 import {cn} from '@/lib/utils';
 import {withBasePath} from '@/lib/base-path';
 import {splitByGroup} from '@/lib/dock-groups';
@@ -134,22 +135,37 @@ const FloatingDockMobile = memo(
                                 {item.customComponent}
                               </div>
                             ) : item.href ? (
-                            <a
-                              href={withBasePath(item.href)}
-                              aria-label={item.title}
-                              className={cn(
-                                  'flex h-8 w-8 items-center justify-center rounded-full bg-gray-50 dark:bg-neutral-900',
-                                  buttonClassName,
-                              )}
-                              {...((item.external || item.href.startsWith('https://')) ?
-                                {target: '_blank', rel: 'noopener noreferrer'} :
-                                {})}
-                            >
-                              <div className="flex items-center justify-center">
-                                {item.icon}
-                              </div>
-                            </a>
-                          ) : (
+                              (item.external || item.href.startsWith('http://') || item.href.startsWith('https://')) ? (
+                                <a
+                                  href={withBasePath(item.href)}
+                                  aria-label={item.title}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className={cn(
+                                      'flex h-8 w-8 items-center justify-center rounded-full bg-gray-50 dark:bg-neutral-900',
+                                      buttonClassName,
+                                  )}
+                                >
+                                  <div className="flex items-center justify-center">
+                                    {item.icon}
+                                  </div>
+                                </a>
+                              ) : (
+                                <Link
+                                  href={item.href}
+                                  aria-label={item.title}
+                                  onClick={() => setOpen(false)}
+                                  className={cn(
+                                      'flex h-8 w-8 items-center justify-center rounded-full bg-gray-50 dark:bg-neutral-900',
+                                      buttonClassName,
+                                  )}
+                                >
+                                  <div className="flex items-center justify-center">
+                                    {item.icon}
+                                  </div>
+                                </Link>
+                              )
+                            ) : (
                             <button
                               onClick={item.onClick}
                               aria-label={item.title}
@@ -400,47 +416,63 @@ const IconContainer = memo(
         setHovered(false);
       }, []);
 
-      const Element = customComponent ? 'div' : href ? 'a' : 'button';
-      const elementProps = customComponent ? {} : href ?
-      {
-        // 原生 <a> 不经过 next/link，basePath 不会自动生效
-        href: withBasePath(href),
-        'aria-label': title,
-        ...((external || href.startsWith('https://')) ?
-            {target: '_blank', rel: 'noopener noreferrer'} :
-            {}),
-      } :
-      {onClick, 'aria-label': title};
+      const isExternal = Boolean(href && (external || href.startsWith('http://') || href.startsWith('https://')));
 
-      return (
-        <Element {...elementProps}>
+      const content = (
+        <motion.div
+          ref={ref}
+          style={{width, height}}
+          onMouseEnter={handleMouseEnter}
+          onMouseLeave={handleMouseLeave}
+          className="relative flex aspect-square items-center justify-center rounded-full bg-gray-200 cursor-pointer dark:bg-neutral-800"
+        >
+          <AnimatePresence>
+            {hovered && (
+              <motion.div
+                initial={{opacity: 0, y: 10, x: '-50%'}}
+                animate={{opacity: 1, y: 0, x: '-50%'}}
+                exit={{opacity: 0, y: 2, x: '-50%'}}
+                className="absolute -top-8 left-1/2 w-fit rounded-md border border-gray-200 bg-gray-100 px-2 py-0.5 text-xs whitespace-pre text-neutral-700 dark:border-neutral-900 dark:bg-neutral-800 dark:text-white"
+              >
+                {tooltip || title}
+              </motion.div>
+            )}
+          </AnimatePresence>
           <motion.div
-            ref={ref}
-            style={{width, height}}
-            onMouseEnter={handleMouseEnter}
-            onMouseLeave={handleMouseLeave}
-            className="relative flex aspect-square items-center justify-center rounded-full bg-gray-200 cursor-pointer dark:bg-neutral-800"
+            style={{width: widthIcon, height: heightIcon}}
+            className="flex items-center justify-center"
           >
-            <AnimatePresence>
-              {hovered && (
-                <motion.div
-                  initial={{opacity: 0, y: 10, x: '-50%'}}
-                  animate={{opacity: 1, y: 0, x: '-50%'}}
-                  exit={{opacity: 0, y: 2, x: '-50%'}}
-                  className="absolute -top-8 left-1/2 w-fit rounded-md border border-gray-200 bg-gray-100 px-2 py-0.5 text-xs whitespace-pre text-neutral-700 dark:border-neutral-900 dark:bg-neutral-800 dark:text-white"
-                >
-                  {tooltip || title}
-                </motion.div>
-              )}
-            </AnimatePresence>
-            <motion.div
-              style={{width: widthIcon, height: heightIcon}}
-              className="flex items-center justify-center"
-            >
-              {customComponent || icon}
-            </motion.div>
+            {customComponent || icon}
           </motion.div>
-        </Element>
+        </motion.div>
+      );
+
+      if (customComponent) {
+        return <div>{content}</div>;
+      }
+      if (href) {
+        if (isExternal) {
+          return (
+            <a
+              href={withBasePath(href)}
+              aria-label={title}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {content}
+            </a>
+          );
+        }
+        return (
+          <Link href={href} aria-label={title}>
+            {content}
+          </Link>
+        );
+      }
+      return (
+        <button type="button" onClick={onClick} aria-label={title}>
+          {content}
+        </button>
       );
     },
 );

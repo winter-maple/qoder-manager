@@ -25,20 +25,24 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 REPO = "winter-maple/qoder-manager"
 TARBALL_URL = "https://github.com/%s/archive/refs/tags/%s.tar.gz" % (REPO, "%s")
+_ORIG_URLOPEN = urllib.request.urlopen
+_TRUSTED_RELEASE_HOSTS = ("github.com", "api.github.com", "codeload.github.com")
 
 PROTECTED_TOP = {
     ".git", "accounts", "backups", "python", "_acc", "logs", "usage", "node_modules",
     ".venv", "venv", "__pycache__", ".idea", ".vscode",
+    "desktop-runtime", "desktop-data", "umid", ".env",
 }
 
 COPY_SUFFIXES = (".py", ".html", ".md", ".json", ".bat", ".sh", ".txt",
                  ".yml", ".yaml", ".cfg", ".toml", ".ini", ".css", ".js",
                  ".mjs", ".ts", ".tsx", ".svg", ".png", ".ico", ".woff",
-                 ".woff2", ".webp")
+                 ".woff2", ".webp", ".webmanifest")
 
 _TAG_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -159,6 +163,37 @@ def verify_release_manifest(release_root):
     return ""
 
 
+def _validate_release_url(url):
+    raw = str(url or "").strip()
+    if not raw or any(c.isspace() or ord(c) < 32 for c in raw):
+        raise RuntimeError("release URL is invalid")
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() != "https":
+        raise RuntimeError("release URL must use https://")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise RuntimeError("release URL missing hostname")
+    if host not in _TRUSTED_RELEASE_HOSTS and not host.endswith(".githubusercontent.com"):
+        raise RuntimeError("release URL host not trusted: %s" % host)
+    return parsed.geturl()
+
+
+class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_release_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _open_release_url(url, headers, timeout):
+    safe_url = _validate_release_url(url)
+    req = urllib.request.Request(safe_url, headers=headers)
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(_SafeGitHubRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
 def _resolve_release_tarball_sha256(rel, expected_sha256="", timeout=15):
     """Resolve expected tarball SHA-256 from arg, env, or release SHA256SUMS asset."""
     direct = str(expected_sha256 or os.environ.get("QD_UPDATE_SHA256") or "").strip()
@@ -169,54 +204,121 @@ def _resolve_release_tarball_sha256(rel, expected_sha256="", timeout=15):
     sums_url = str(rel.get("checksums_url") or "").strip()
     if not sums_url:
         return ""
-    req = urllib.request.Request(sums_url, headers={"User-Agent": "qoder-proxy-updater"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _open_release_url(sums_url, {"User-Agent": "qoder-proxy-updater"}, timeout=timeout) as resp:
         text = resp.read(256 * 1024).decode("utf-8", "replace")
     entries = _parse_sha256sums(text)
+    entries_lower = {k.lower(): v for k, v in entries.items()}
     tag = str(rel.get("tag") or "")
-    for key in (
+    clean_ver = tag.lstrip("vV")
+    tarball_name = str(rel.get("tarball_name") or "").strip()
+    candidates = []
+    if tarball_name:
+        candidates.append(tarball_name)
+    if tag:
+        candidates.append("qoder-manager-%s-update.tar.gz" % tag)
+        candidates.append("qoder-manager-v%s-update.tar.gz" % clean_ver)
+    candidates.extend([
         "%s.tar.gz" % tag,
-        "%s.tar.gz" % tag.lstrip("vV"),
+        "%s.tar.gz" % clean_ver,
         "source.tar.gz",
         "release.tar.gz",
-    ):
+    ])
+    for key in candidates:
+        if not key:
+            continue
         if key in entries:
             return entries[key]
+        if key.lower() in entries_lower:
+            return entries_lower[key.lower()]
     for name, digest in entries.items():
-        if name.endswith(".tar.gz") and (not tag or tag in name or tag.lstrip("vV") in name):
+        if name.lower().endswith(".tar.gz") and (not tag or tag in name or clean_ver in name):
             return digest
     return ""
 
 
-def latest_release(timeout=8):
-    """读 GitHub 最新 release（tag / 页面地址 / tarball 地址 / 可选校验资产）。"""
-    url = "https://api.github.com/repos/%s/releases/latest" % REPO
-    req = urllib.request.Request(url, headers={
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "qoder-proxy-updater",
-    })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+def _parse_release_payload(data):
     tag = validate_tag(data.get("tag_name"))
     checksums_url = ""
+    update_tarball_url = ""
+    update_tarball_name = ""
+    preferred_name = ("qoder-manager-%s-update.tar.gz" % tag).lower()
     for asset in data.get("assets") or []:
         if not isinstance(asset, dict):
             continue
-        aname = str(asset.get("name") or "").strip().lower()
+        raw_name = str(asset.get("name") or "").strip()
+        aname = raw_name.lower()
         aurl = str(asset.get("browser_download_url") or "").strip()
-        if aname in _CHECKSUM_ASSET_NAMES and aurl.startswith("https://"):
+        if not aurl.startswith("https://"):
+            continue
+        if aname in _CHECKSUM_ASSET_NAMES and not checksums_url:
             checksums_url = aurl
-            break
-    return {"tag": tag, "version": tag.lstrip("vV"),
-            "url": str(data.get("html_url") or ""),
-            "tarball": TARBALL_URL % tag,
-            "checksums_url": checksums_url}
+        if aname == preferred_name:
+            update_tarball_url = aurl
+            update_tarball_name = raw_name
+        elif not update_tarball_url and aname.endswith("-update.tar.gz"):
+            update_tarball_url = aurl
+            update_tarball_name = raw_name
+    return {
+        "tag": tag,
+        "version": tag.lstrip("vV"),
+        "url": str(data.get("html_url") or ""),
+        "tarball": update_tarball_url or (TARBALL_URL % tag),
+        "tarball_name": update_tarball_name or ("%s.tar.gz" % tag),
+        "checksums_url": checksums_url,
+    }
+
+
+def latest_release(timeout=8):
+    """读 GitHub 最新 release（tag / 页面地址 / 自更新 tarball 资产 / 可选校验资产）。"""
+    url = "https://api.github.com/repos/%s/releases/latest" % REPO
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "qoder-proxy-updater",
+    }
+    with _open_release_url(url, headers, timeout=timeout) as resp:
+        data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
+    return _parse_release_payload(data)
+
+
+def release_for_tag(tag, timeout=8):
+    """读 GitHub 指定 tag 的 release 资产与校验信息。"""
+    safe_tag = validate_tag(tag)
+    url = "https://api.github.com/repos/%s/releases/tags/%s" % (REPO, safe_tag)
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "qoder-proxy-updater",
+    }
+    with _open_release_url(url, headers, timeout=timeout) as resp:
+        data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
+    return _parse_release_payload(data)
 
 
 def _download(url, dest, timeout=120):
-    req = urllib.request.Request(url, headers={"User-Agent": "qoder-proxy-updater"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as fh:
-        shutil.copyfileobj(resp, fh)
+    headers = {"User-Agent": "qoder-proxy-updater"}
+    total = 0
+    try:
+        with _open_release_url(url, headers, timeout=timeout) as resp, open(dest, "wb") as fh:
+            try:
+                clen = int(resp.headers.get("Content-Length") or 0)
+            except Exception:
+                clen = 0
+            if clen > _MAX_RELEASE_BYTES:
+                raise RuntimeError("release archive exceeds size limits")
+            while True:
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_RELEASE_BYTES:
+                    raise RuntimeError("release archive exceeds size limits")
+                fh.write(chunk)
+    except Exception:
+        try:
+            if os.path.exists(dest):
+                os.unlink(dest)
+        except OSError:
+            pass
+        raise
     return dest
 
 
@@ -441,8 +543,13 @@ def apply_update(root, tag=None, progress=None, expected_sha256="", allow_unveri
         if tag:
             safe_tag = validate_tag(tag)
             if safe_tag.lstrip("vV") != rel["version"]:
-                rel = dict(rel, tag=safe_tag, version=safe_tag.lstrip("vV"),
-                           tarball=TARBALL_URL % safe_tag, checksums_url="")
+                try:
+                    rel = release_for_tag(safe_tag)
+                except Exception:
+                    rel = dict(rel, tag=safe_tag, version=safe_tag.lstrip("vV"),
+                               tarball=TARBALL_URL % safe_tag,
+                               tarball_name="%s.tar.gz" % safe_tag,
+                               checksums_url="")
         else:
             validate_tag(rel.get("tag"))
         cur = _read_version(os.path.join(root, "qoder_proxy.py"))
@@ -549,18 +656,83 @@ def apply_update(root, tag=None, progress=None, expected_sha256="", allow_unveri
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+_RESTART_TRAMPOLINE = (
+    "import json, os, subprocess, sys, time\n"
+    "ppid = int(sys.argv[1])\n"
+    "cwd = sys.argv[2]\n"
+    "cmd = json.loads(sys.argv[3])\n"
+    "deadline = time.monotonic() + 10.0\n"
+    "if os.name == 'nt':\n"
+    "    import ctypes\n"
+    "    h = ctypes.windll.kernel32.OpenProcess(0x00100000, False, ppid)\n"
+    "    if h:\n"
+    "        try:\n"
+    "            ctypes.windll.kernel32.WaitForSingleObject(h, 10000)\n"
+    "        finally:\n"
+    "            ctypes.windll.kernel32.CloseHandle(h)\n"
+    "else:\n"
+    "    while time.monotonic() < deadline:\n"
+    "        try:\n"
+    "            os.kill(ppid, 0)\n"
+    "        except OSError:\n"
+    "            break\n"
+    "        time.sleep(0.05)\n"
+    "time.sleep(0.15)\n"
+    "env = dict(os.environ)\n"
+    "env.pop('QD_LOG_REDIRECTED', None)\n"
+    "kw = {'cwd': cwd, 'env': env, 'close_fds': True, "
+    "'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}\n"
+    "if os.name == 'nt':\n"
+    "    kw['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)\n"
+    "subprocess.Popen(cmd, **kw)\n"
+)
+
+
+def _restart_spawn_kwargs(cwd):
+    kw = {
+        "cwd": cwd,
+        "close_fds": True,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kw["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+    return kw
+
+
 def schedule_restart(argv, delay=1.2):
-    """延迟重启自己：起一个新进程（同一 argv/cwd），然后退出当前进程。"""
+    """延迟重启自己：通过等待父进程退出的短跳板进程重启（避免 EADDRINUSE 与 Windows 闪黑窗）。"""
     args = [sys.executable]
+    skip_next = False
     for item in (argv or []):
+        if skip_next:
+            skip_next = False
+            continue
+        s = str(item)
+        if s == "--panel-password":
+            skip_next = True
+            continue
+        if s.startswith("--panel-password="):
+            continue
         args.append(item)
     if len(args) < 2:
         return False
 
+    cwd = os.getcwd()
+    parent_pid = os.getpid()
+    trampoline_cmd = [
+        sys.executable, "-c", _RESTART_TRAMPOLINE,
+        str(parent_pid), cwd, json.dumps(args),
+    ]
+
     def _run():
         time.sleep(delay)
         try:
-            subprocess.Popen(args, cwd=os.getcwd(), close_fds=True)
+            subprocess.Popen(trampoline_cmd, **_restart_spawn_kwargs(cwd))
         except Exception as exc:
             _log("restart failed: %s" % exc, level="ERROR")
             return

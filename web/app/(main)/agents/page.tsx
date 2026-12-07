@@ -14,6 +14,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import {useAsyncAll} from '@/lib/use-async-data';
+import {BASE_PATH} from '@/lib/base-path';
 import {useRealm} from '@/lib/realm-context';
 import {useI18n} from '@/lib/i18n/provider';
 import {keyApi, qoderApi, errText} from '@/lib/api';
@@ -66,7 +67,7 @@ export default function AgentsPage() {
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'automatic' | 'installed' | 'configured'>('all');
   const [baseUrl, setBaseUrl] = useState(() =>
-    typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8790',
+    typeof window !== 'undefined' ? `${window.location.origin}${BASE_PATH}` : 'http://127.0.0.1:8790',
   );
   const [selectedKeyId, setSelectedKeyId] = useState('__none__');
   const [customKey, setCustomKey] = useState('');
@@ -394,13 +395,24 @@ export default function AgentsPage() {
             <DialogTitle>{t('agents.templateTitle', {label: tplDialog?.label ?? ''})}</DialogTitle>
             <DialogDescription>{t('agents.templateDesc')}</DialogDescription>
           </DialogHeader>
-          <DialogBody className="space-y-3 px-5 pb-5">
-            <div className="flex justify-end">
-              {tplDialog && <CopyButton value={tplDialog.content} label={t('agents.copyConfig')} className="h-7 rounded-full px-3 text-xs" />}
+          <DialogBody className="max-h-[min(75vh,640px)]">
+            <div className="space-y-3 px-5 pb-5">
+              <div className="flex justify-end">
+                {tplDialog && (
+                  <CopyButton
+                    value={tplDialog.content}
+                    label={t('agents.copyConfig')}
+                    size="sm"
+                    showLabel
+                    variant="outline"
+                    className="h-7 rounded-full px-3 text-xs"
+                  />
+                )}
+              </div>
+              <pre className="scroll-slim max-h-[60vh] overflow-auto rounded-xl bg-muted p-3 font-mono text-[11px] leading-5">
+                {tplDialog?.content}
+              </pre>
             </div>
-            <pre className="scroll-slim max-h-[60vh] overflow-auto rounded-xl bg-muted p-3 font-mono text-[11px] leading-5">
-              {tplDialog?.content}
-            </pre>
           </DialogBody>
         </DialogContent>
       </Dialog>

@@ -153,11 +153,14 @@ export function AiChatInput({
               rows={1}
               value={value}
               disabled={disabled}
+              aria-label={hints[phIndex] || t('chat.send')}
               onChange={(e) => onChange(e.target.value)}
               onFocus={() => setIsActive(true)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
+                  // IME 选词确认（含 Safari WebKit bug 165004 keyCode=229 兜底）不触发发送
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   submit();
                 }
               }}

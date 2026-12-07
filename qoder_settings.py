@@ -80,8 +80,16 @@ def _file_lock(accounts_dir, timeout=15.0):
                             raise OSError("timed out waiting for settings lock: %s" % lock_path)
                         time.sleep(0.01)
             else:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                locked = True
+                deadline = time.monotonic() + max(0.5, float(timeout or 15.0))
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise OSError("timed out waiting for settings lock: %s" % lock_path)
+                        time.sleep(0.01)
             depths[lock_path] = 1
             yield
         finally:
@@ -112,12 +120,15 @@ def _digest(password, salt_hex, rounds=PBKDF2_ROUNDS):
     ).hex()
 
 
-def load(accounts_dir):
-    """Return the persisted settings, or an empty dict on a fresh install.
+def _read_settings(accounts_dir):
+    """Read settings.json, returning ``(data_dict, ok)``.
 
-    Stat-keyed cache (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) avoids
-    re-opening and re-parsing settings.json 8-10x per inference request while
-    invalidating immediately on local saves or external edits.
+    - Fresh install (``FileNotFoundError``) returns ``({}, True)``.
+    - Transient Windows sharing violations during concurrent ``os.replace`` are
+      retried briefly before giving up.
+    - When the file exists on disk but cannot be read or parsed, returns the
+      last-known-good cached snapshot (if any) with ``ok=False`` so security
+      callers can fail closed instead of dropping auth/revocations/bans.
     """
     path = settings_path(accounts_dir)
     cache_key = os.path.abspath(path)
@@ -126,42 +137,92 @@ def load(accounts_dir):
     except FileNotFoundError:
         with _lock:
             _LOAD_CACHE.pop(cache_key, None)
-        return {}
+        return {}, True
+    except PermissionError:
+        with _lock:
+            cached = _LOAD_CACHE.get(cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached[1]), False
+        return {}, False
     except Exception:
-        return {}
+        with _lock:
+            _LOAD_CACHE.pop(cache_key, None)
+        return {}, False
     stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     with _lock:
         cached = _LOAD_CACHE.get(cache_key)
         if cached is not None and cached[0] == stamp:
-            return copy.deepcopy(cached[1])
-    try:
-        with open(path, "rb") as fh:
-            fst = os.fstat(fh.fileno())
-            raw = fh.read()
-        latest = os.stat(path)
-        stable = (
-            latest.st_dev, latest.st_ino, latest.st_size, latest.st_mtime_ns
-        ) == (
-            fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns
-        )
-        new_stamp = (
-            latest.st_dev, latest.st_ino, latest.st_size,
-            latest.st_mtime_ns, latest.st_ctime_ns,
-        )
-        data = json.loads(raw.decode("utf-8-sig"))
-        if isinstance(data, dict):
-            if stable:
-                with _lock:
-                    if len(_LOAD_CACHE) >= _LOAD_CACHE_MAX and cache_key not in _LOAD_CACHE:
-                        _LOAD_CACHE.clear()
-                    _LOAD_CACHE[cache_key] = (new_stamp, data)
-            return copy.deepcopy(data)
-    except FileNotFoundError:
+            return copy.deepcopy(cached[1]), True
+    raw = None
+    fst = None
+    perm_err = False
+    for attempt in range(6):
+        try:
+            with open(path, "rb") as fh:
+                fst = os.fstat(fh.fileno())
+                raw = fh.read()
+            perm_err = False
+            break
+        except FileNotFoundError:
+            with _lock:
+                _LOAD_CACHE.pop(cache_key, None)
+            return {}, True
+        except PermissionError:
+            perm_err = True
+            if attempt < 5:
+                time.sleep(0.005 * (attempt + 1))
+                continue
+        except Exception:
+            break
+    if raw is not None and fst is not None:
+        try:
+            latest = os.stat(path)
+            stable = (
+                latest.st_dev, latest.st_ino, latest.st_size, latest.st_mtime_ns
+            ) == (
+                fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns
+            )
+            new_stamp = (
+                latest.st_dev, latest.st_ino, latest.st_size,
+                latest.st_mtime_ns, latest.st_ctime_ns,
+            )
+            data = json.loads(raw.decode("utf-8-sig"))
+            if isinstance(data, dict):
+                if stable:
+                    with _lock:
+                        if len(_LOAD_CACHE) >= _LOAD_CACHE_MAX and cache_key not in _LOAD_CACHE:
+                            _LOAD_CACHE.clear()
+                        _LOAD_CACHE[cache_key] = (new_stamp, data)
+                return copy.deepcopy(data), True
+        except FileNotFoundError:
+            with _lock:
+                _LOAD_CACHE.pop(cache_key, None)
+            return {}, True
+        except Exception:
+            pass
+        # File was read but is corrupt/non-dict: invalidate stale cache and fail closed.
         with _lock:
             _LOAD_CACHE.pop(cache_key, None)
-    except Exception:
-        pass
-    return {}
+        return {}, False
+    if perm_err:
+        with _lock:
+            cached = _LOAD_CACHE.get(cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached[1]), False
+        return {}, False
+    with _lock:
+        _LOAD_CACHE.pop(cache_key, None)
+    return {}, False
+
+
+def load(accounts_dir):
+    """Return the persisted settings, or an empty dict on a fresh install.
+
+    Stat-keyed cache (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) avoids
+    re-opening and re-parsing settings.json 8-10x per inference request while
+    invalidating immediately on local saves or external edits.
+    """
+    return _read_settings(accounts_dir)[0]
 
 
 def save(accounts_dir, data):
@@ -175,7 +236,15 @@ def save(accounts_dir, data):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
+            for attempt in range(10):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if os.name == "nt" and attempt < 9:
+                        time.sleep(0.01)
+                        continue
+                    raise
         finally:
             try:
                 os.unlink(tmp)
@@ -487,8 +556,11 @@ def api_keys_configured(accounts_dir):
     Distinguishes a fresh install (no keys ever configured) from an installation
     where the operator created keys and later disabled or deleted all of them,
     so disabling the last key never silently opens anonymous inference.
+    Fails closed (returns True) if settings.json exists but cannot be read.
     """
-    data = load(accounts_dir)
+    data, ok = _read_settings(accounts_dir)
+    if not ok:
+        return True
     if data.get("api_auth_managed") is True:
         return True
     stored = data.get("api_keys")
@@ -526,6 +598,19 @@ def set_api_keys(accounts_dir, keys):
         return cleaned
 
 
+def mutate_api_keys(accounts_dir, mutator):
+    """Atomically read, mutate, and persist api_keys under the cross-process settings lock.
+
+    ``mutator(entries)`` receives the current key list and returns
+    ``(new_entries, result)`` (or raises to abort without saving).
+    """
+    with _file_lock(accounts_dir):
+        current = api_keys(accounts_dir)
+        new_entries, result = mutator(current)
+        saved = set_api_keys(accounts_dir, new_entries)
+        return saved, result
+
+
 def match_api_key(accounts_dir, supplied, extra_keys=()):
     """Find which configured key a request presented, if any.
 
@@ -557,7 +642,10 @@ def match_api_key(accounts_dir, supplied, extra_keys=()):
 
 def auth_disabled(accounts_dir):
     """True when the operator switched API-key checking off entirely."""
-    return load(accounts_dir).get("auth_disabled") is True
+    data, ok = _read_settings(accounts_dir)
+    if not ok:
+        return False
+    return data.get("auth_disabled") is True
 
 
 def set_auth_disabled(accounts_dir, disabled):
@@ -963,6 +1051,7 @@ class PanelSessions(object):
         self._secret = None
         self._revoked = {}
         self._ephemeral = False     # 密钥未能落盘（退到进程内临时密钥）
+        self._invalidated_secrets = set()
         self._lock = threading.RLock()
 
     def _accounts_dir(self):
@@ -977,33 +1066,40 @@ class PanelSessions(object):
             stored = str(load(accounts_dir).get(PANEL_SECRET_KEY) or "")
             if len(stored) >= 32:
                 with self._lock:
-                    if self._secret != stored:
-                        self._secret = stored
-                        self._revoked.clear()
-                    self._ephemeral = False
-                return stored
-        with self._lock:
-            if accounts_dir:
-                stored = str(load(accounts_dir).get(PANEL_SECRET_KEY) or "")
-                if len(stored) >= 32:
-                    if self._secret != stored:
-                        self._secret = stored
-                        self._revoked.clear()
-                    self._ephemeral = False
-                    return stored
+                    if stored not in self._invalidated_secrets:
+                        if self._secret != stored:
+                            self._secret = stored
+                            self._revoked.clear()
+                        self._invalidated_secrets.clear()
+                        self._ephemeral = False
+                        return stored
+                    if self._ephemeral and self._secret:
+                        return self._secret
+            with self._lock:
                 if self._ephemeral and self._secret:
                     return self._secret
-                try:
-                    self._secret = panel_session_secret(accounts_dir)
+            # Acquire _file_lock / disk I/O strictly OUTSIDE self._lock to avoid
+            # AB-BA deadlock with revoke() / concurrent settings mutations.
+            persisted = None
+            try:
+                persisted = panel_session_secret(accounts_dir)
+            except Exception:
+                persisted = None
+            with self._lock:
+                if persisted and len(persisted) >= 32 and persisted not in self._invalidated_secrets:
+                    if self._secret != persisted:
+                        self._secret = persisted
+                        self._revoked.clear()
+                    self._invalidated_secrets.clear()
                     self._ephemeral = False
-                    return self._secret
-                except Exception:
-                    # settings.json 读不出/写不进（解析损坏、只读目录、磁盘满）：
-                    # 退回**进程内**临时密钥，不覆盖损坏文件。
-                    if not self._secret:
-                        self._secret = secrets.token_urlsafe(48)
-                    self._ephemeral = True
-                    return self._secret
+                    return persisted
+                # settings.json 读不出/写不进（解析损坏、只读目录、磁盘满）：
+                # 退回**进程内**临时密钥，不覆盖损坏文件。
+                if not self._secret:
+                    self._secret = secrets.token_urlsafe(48)
+                self._ephemeral = True
+                return self._secret
+        with self._lock:
             if not self._secret:
                 self._secret = secrets.token_urlsafe(48)
             return self._secret
@@ -1031,7 +1127,10 @@ class PanelSessions(object):
                 self._revoked.pop(digest, None)
         accounts_dir = self._accounts_dir()
         if accounts_dir and not self._ephemeral:
-            raw = load(accounts_dir).get(PANEL_REVOKED_KEY)
+            data, ok = _read_settings(accounts_dir)
+            if not ok and not data:
+                return True
+            raw = data.get(PANEL_REVOKED_KEY)
             if isinstance(raw, dict):
                 try:
                     if float(raw.get(digest, 0)) > now:
@@ -1073,6 +1172,7 @@ class PanelSessions(object):
 
         digest = _token_digest(token)
         accounts_dir = self._accounts_dir()
+        rotated_secret = None
         if accounts_dir and not self._ephemeral:
             with _file_lock(accounts_dir):
                 data = _load_for_update(accounts_dir)
@@ -1080,16 +1180,20 @@ class PanelSessions(object):
                 revoked[digest] = float(expiry)
                 if len(revoked) > PANEL_REVOKED_MAX:
                     # Strictly bound storage without resurrecting any active revoked token.
-                    new_secret = secrets.token_urlsafe(48)
-                    data[PANEL_SECRET_KEY] = new_secret
+                    rotated_secret = secrets.token_urlsafe(48)
+                    data[PANEL_SECRET_KEY] = rotated_secret
                     data.pop(PANEL_REVOKED_KEY, None)
                     save(accounts_dir, data)
-                    with self._lock:
-                        self._secret = new_secret
-                        self._revoked.clear()
-                    return True
-                data[PANEL_REVOKED_KEY] = revoked
-                save(accounts_dir, data)
+                else:
+                    data[PANEL_REVOKED_KEY] = revoked
+                    save(accounts_dir, data)
+        if rotated_secret is not None:
+            with self._lock:
+                self._secret = rotated_secret
+                self._revoked.clear()
+                self._invalidated_secrets.clear()
+                self._ephemeral = False
+            return True
 
         with self._lock:
             self._revoked = _prune_revoked_map(self._revoked, now)
@@ -1103,26 +1207,37 @@ class PanelSessions(object):
         """换密钥 -> 所有已发 token 立即失效，且跨进程/跨重启同步。
 
         返回 True 表示新密钥已持久化（或纯内存实例无 accounts_dir）；
-        返回 False 表示落盘失败（本进程已失效，但调用方不应宣称跨重启已完全生效）。
+        返回 False 表示落盘失败（本进程已失效，且拒绝重新采纳落盘失败前的旧密钥）。
         """
         new_secret = secrets.token_urlsafe(48)
         accounts_dir = self._accounts_dir()
+        prev_disk_secret = ""
         persisted = True
         if accounts_dir:
+            prev_disk_secret = str(load(accounts_dir).get(PANEL_SECRET_KEY) or "")
             try:
                 with _file_lock(accounts_dir):
                     data = _load_for_update(accounts_dir)
+                    if not prev_disk_secret:
+                        prev_disk_secret = str(data.get(PANEL_SECRET_KEY) or "")
                     data[PANEL_SECRET_KEY] = new_secret
                     data.pop(PANEL_REVOKED_KEY, None)
                     save(accounts_dir, data)
             except Exception:
                 persisted = False
         with self._lock:
+            prev_mem_secret = self._secret
             self._secret = new_secret
             self._revoked.clear()
             if not persisted:
+                for stale in (prev_mem_secret, prev_disk_secret):
+                    if stale and len(stale) >= 32:
+                        if len(self._invalidated_secrets) >= 64:
+                            self._invalidated_secrets.clear()
+                        self._invalidated_secrets.add(stale)
                 self._ephemeral = True
             elif accounts_dir:
+                self._invalidated_secrets.clear()
                 self._ephemeral = False
         return persisted
 
@@ -1286,47 +1401,16 @@ OUTBOUND_PROXY_MODES = ("env", "direct", "system", "custom")
 
 def _validate_http_proxy_url(raw):
     """校验全局出站代理 URL（仅允许 http://，拒绝 https://、socks5://、控制字符与越界端口）。"""
-    import urllib.parse
-    text = str(raw or "").strip()
-    if not text:
-        return "", ""
-    if any(ch.isspace() or ord(ch) < 32 for ch in text):
-        return text, "代理地址不能包含空格或控制字符"
-    if "://" not in text:
-        text = "http://" + text
-    parsed = urllib.parse.urlsplit(text)
-    scheme = (parsed.scheme or "").lower()
-    if scheme == "https":
-        return text, "暂不支持 https:// 代理（当前传输层会在 TLS 前明文发送 CONNECT 与代理凭据，请改用 http:// 代理地址）"
-    if scheme != "http":
-        return text, "不支持的代理协议 %r（仅支持 http://）" % (scheme or "")
-    if not parsed.hostname:
-        return text, "代理地址缺少主机名"
-    try:
-        port = parsed.port
-    except ValueError:
-        return text, "代理地址端口格式非法"
-    if port is not None and not (1 <= port <= 65535):
-        return text, "代理端口必须在 1-65535 之间"
-    return text, ""
+    import qoder_net_policy
+    return qoder_net_policy.validate_http_proxy_url(
+        raw, allow_direct=False, default_http_scheme=True, zh_errors=True
+    )
 
 
 def _mask_proxy_url(raw):
     """脱敏代理 URL（隐藏凭据与路径），供前端显示与比对是否保留原密码。"""
-    import urllib.parse
-    text = str(raw or "").strip()
-    if not text:
-        return ""
-    try:
-        p = urllib.parse.urlsplit(text)
-        if not p.scheme or not p.hostname:
-            return ""
-        host = ("[%s]" % p.hostname) if ":" in p.hostname else p.hostname
-        port_part = (":%d" % p.port) if p.port else ""
-        auth = "***@" if (p.username is not None or p.password is not None) else ""
-        return "%s://%s%s%s" % (p.scheme.lower(), auth, host, port_part)
-    except Exception:
-        return ""
+    import qoder_net_policy
+    return qoder_net_policy.mask_proxy_url(raw, invalid_placeholder="", allow_direct=False)
 
 
 def outbound_proxy(accounts_dir):

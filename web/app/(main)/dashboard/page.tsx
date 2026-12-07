@@ -170,7 +170,7 @@ async function loadPoolSnapshot(): Promise<GroupSlice[]> {
         : null;
       const hasFullAccounts = upAccounts !== null && (
         upAccounts.length === 0
-        || ('remaining_sec' in upAccounts[0] && 'file' in upAccounts[0])
+        || ('remain_seconds' in upAccounts[0] && 'file' in upAccounts[0])
       );
       if (hasFullAccounts) {
         return {

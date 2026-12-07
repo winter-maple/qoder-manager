@@ -1905,12 +1905,12 @@ def resolve_upstream_key(model, realm=None):
     keys = {x["key"] for x in models_for_realm(realm)} if realm else None
 
     # 展示 id 形式: "qmodel_38max (Qwen3.8-Max)"
+    paren_low = ""
     if " (" in m and m.endswith(")"):
-        head = m.rsplit(" (", 1)[0].strip()
-        if head:
-            m_key = head
-        else:
-            m_key = m
+        head, tail_raw = m.rsplit(" (", 1)
+        head = head.strip()
+        paren_low = tail_raw[:-1].strip().lower()
+        m_key = head if head else m
     else:
         m_key = m
 
@@ -1921,22 +1921,21 @@ def resolve_upstream_key(model, realm=None):
         return MODEL_ALIASES[m_key]
     if low in MODEL_ALIASES:
         return MODEL_ALIASES[low]
-    # 官方显示名（display_name / 括号内名）
-    tail = low.rsplit(" (", 1)[-1].rstrip(")")
-    if tail in _DISPLAY_INDEX:
-        return _DISPLAY_INDEX[tail]
+    # 官方显示名（display_name / 原串括号内显示名回退）
+    if paren_low and paren_low in _DISPLAY_INDEX:
+        return _DISPLAY_INDEX[paren_low]
     if low in _DISPLAY_INDEX:
         return _DISPLAY_INDEX[low]
     # 动态清单显示名（官方改显示名、快照未跟上的窗口期，如 Kimi-K3.1-Pro）
-    live = _live_display_lookup(tail) or _live_display_lookup(low)
+    live = (_live_display_lookup(paren_low) if paren_low else None) or _live_display_lookup(low)
     if live:
         return live
     # 官方本地化名（zh.label）——惰性查询官方文案资源
     try:
         labels = load_official_text().get("labels") or {}
-        target = tail if tail != low else low
+        targets = tuple(t for t in (paren_low, low) if t)
         for lk, lv in labels.items():
-            if lk and (lv or "").strip().lower() == target:
+            if lk and (lv or "").strip().lower() in targets:
                 if (not keys) or lk in keys or lk in _ALIAS_TARGETS or \
                         lk in {x["key"] for x in STATIC_CN_MODELS + STATIC_INTL_MODELS}:
                     return lk

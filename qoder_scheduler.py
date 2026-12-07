@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 
@@ -139,10 +140,13 @@ class Scheduler(object):
             if has_step:
                 part, _, s_step = part.partition("/")
                 try:
-                    step = max(1, int(s_step))
+                    step = int(s_step)
                 except Exception:
                     return None
+                if step <= 0:
+                    return None
             if part == "*":
+                start_val = lo
                 rng = range(lo, hi + 1)
             elif "-" in part:
                 a, _, b = part.partition("-")
@@ -152,7 +156,8 @@ class Scheduler(object):
                     return None
                 if a > b:
                     a, b = b, a
-                rng = range(max(lo, a), min(hi, b) + 1)
+                start_val = max(lo, a)
+                rng = range(start_val, min(hi, b) + 1)
             else:
                 try:
                     v = int(part)
@@ -162,8 +167,9 @@ class Scheduler(object):
                     return None
                 # 关键：单个值只是「这一个」。只有显式 step（写成 9/6）才展开
                 # 成「从 9 到上限每 6」——否则 "9,21" 会退化成 9..23 全命中。
+                start_val = v
                 rng = range(v, hi + 1) if has_step else [v]
-            out.update(x for x in rng if (x - lo) % step == 0)
+            out.update(x for x in rng if (x - start_val) % step == 0)
         return out or None
 
     @classmethod
@@ -208,7 +214,19 @@ class Scheduler(object):
                     cron = self.cron
         base = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
         base += day_offset * 86400
+        by_ts = {}
         out = []
+
+        def _add_occ(kind, label, ts):
+            idx = by_ts.get(ts)
+            if idx is None:
+                by_ts[ts] = len(out)
+                out.append((kind, label, ts))
+            else:
+                prev_kind, prev_label, prev_ts = out[idx]
+                if label not in prev_label:
+                    out[idx] = (prev_kind, prev_label + " + " + label, prev_ts)
+
         if cron:
             fields = self._cron_fields_for(cron)
             start = time.localtime(base)
@@ -218,21 +236,27 @@ class Scheduler(object):
                 if tm.tm_mday != start.tm_mday and i > 0:
                     break
                 if self._cron_matches(tm, fields=fields):
-                    out.append((CYCLE_HOUR, "cron %02d:%02d" % (tm.tm_hour, tm.tm_min),
-                                ts))
+                    _add_occ(CYCLE_HOUR, "cron %02d:%02d" % (tm.tm_hour, tm.tm_min),
+                             ts)
         else:
             for (h, mi) in checkin_times:
                 ts = base + h * 3600 + mi * 60
-                out.append((CYCLE_HOUR, "签到期 %02d:%02d" % (h, mi), ts))
+                _add_occ(CYCLE_HOUR, "签到期 %02d:%02d" % (h, mi), ts)
         for (h, mi) in keepalive_times:
             ts = base + h * 3600 + mi * 60
-            out.append((CYCLE_HOUR, "保活期 %02d:%02d" % (h, mi), ts))
+            _add_occ(CYCLE_HOUR, "保活期 %02d:%02d" % (h, mi), ts)
         return out
 
     def _next_target(self):
         """下一个应触发但还没触发的排程时刻 -> (kind, label, ts) 或 None。"""
         now = time.time()
         with self._state_lock:
+            # 清理超过保留期的历史已触发记录，防止长运行进程 _fired 无界增长。
+            stale_keys = [k for k in self._fired
+                          if not isinstance(k, (int, float))
+                          or (now - float(k)) > self._FIRED_RETAIN_SECS]
+            for k in stale_keys:
+                self._fired.pop(k, None)
             checkin_times = list(self.checkin_times)
             keepalive_times = list(self.keepalive_times)
             cron = self.cron
@@ -263,8 +287,12 @@ class Scheduler(object):
         if new_cron and not self._cron_fields_for(new_cron):
             warn_msg = "排程 cron 表达式无效，已忽略: %s" % new_cron
             new_cron = ""
+        raw_jitter = st.get("jitter_secs")
         try:
-            new_jitter = max(0, min(60, int(st.get("jitter_secs") or 8)))
+            if raw_jitter is None or raw_jitter == "":
+                new_jitter = 8
+            else:
+                new_jitter = max(0, min(60, int(raw_jitter)))
         except Exception:
             new_jitter = 8
         # 原子发布完整排程快照，避免并发部分更新交错或读者看到半更新状态。
@@ -308,6 +336,16 @@ class Scheduler(object):
             self.enabled = not self.enabled
             enabled_now = self.enabled
         self.log("用户切换调度器状态为: %s" % ("启用" if enabled_now else "暂停"))
+        return self.status()
+
+    def set_enabled(self, want, log_msg=None):
+        with self._state_lock:
+            self.enabled = bool(want)
+            enabled_now = self.enabled
+        if log_msg:
+            self.log(log_msg)
+        else:
+            self.log("用户切换调度器状态为: %s" % ("启用" if enabled_now else "暂停"))
         return self.status()
 
     # -- 状态持久化 ---------------------------------------------------------
@@ -364,10 +402,11 @@ class Scheduler(object):
         注意：本函数**不得**调用 self.log()，否则与 log→_save_state 形成递归。
         """
         with self._state_lock:
+            tmp = None
             try:
                 path = self._state_path()
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                tmp = path + ".tmp"
+                state_dir = os.path.dirname(path)
+                os.makedirs(state_dir, exist_ok=True)
                 data = {
                     "schedule_schema": SCHEDULE_SCHEMA_VERSION,
                     "enabled": bool(self.enabled),
@@ -386,15 +425,24 @@ class Scheduler(object):
                     "fired": self._fired_export(),
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
-                with open(tmp, "w", encoding="utf-8") as fh:
+                fd, tmp = tempfile.mkstemp(prefix=".state-", suffix=".tmp",
+                                           dir=state_dir)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(data, fh, ensure_ascii=False, indent=2)
                 os.replace(tmp, path)
+                tmp = None
             except Exception as exc:
                 try:
                     sys.stderr.write("[scheduler] 状态落盘失败: %s\n" % exc)
                     sys.stderr.flush()
                 except Exception:
                     pass
+            finally:
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
 
     def _forward_log_to_proxy(self, msg):
         try:
@@ -563,8 +611,13 @@ class Scheduler(object):
         self.last_run_time = time.strftime("%Y-%m-%d %H:%M:%S")
         self.last_cycle_date = time.strftime("%Y-%m-%d")
         self.log("开始执行任务 (%s)..." % trigger_reason)
-        if not self.pool or not self.pool.accounts:
+        pool_accounts = qoder_accounts._pool_accounts_snapshot(self.pool) if self.pool else []
+        if not pool_accounts:
             self.log("暂无可用的活跃账号，跳过本次巡检")
+            try:
+                self._calc_next_fire()
+            except Exception:
+                pass
             self._save_state()
             return
 
@@ -576,10 +629,10 @@ class Scheduler(object):
             keepalive_times = list(self.keepalive_times)
             checkin_times = list(self.checkin_times)
         # issue #70：排程可配置后，靠标签判断本轮该做什么（cron 只覆盖签到）。
-        if focus.startswith("保活期"):
-            keepalive_due, checkin_due = True, False
-        elif focus.startswith(("签到期", "cron")):
-            keepalive_due, checkin_due = False, True
+        # 当签到与保活配置在同一分钟时，标签会合并为「签到期 xx:xx + 保活期 xx:xx」，两侧同时执行。
+        if "保活期" in focus or "签到期" in focus or "cron" in focus:
+            keepalive_due = "保活期" in focus
+            checkin_due = ("签到期" in focus) or ("cron" in focus)
         elif cycle_kind == CYCLE_STARTUP:
             # 启动巡检只走补签闸门（allow_complement + can_checkin），
             # 防止启动时刻恰好落在排程小时内时每次重启都绕过防重闸门重复打上游。
@@ -606,7 +659,7 @@ class Scheduler(object):
         # 两类来源：① 刚才保活明确失败的 uid；② token 已过期（含没被保活覆盖的）。
         stale_uids = set(ka.get("failed_uids") or [])
         now_ts = time.time()
-        for a in (self.pool.accounts if self.pool else []):
+        for a in (qoder_accounts._pool_accounts_snapshot(self.pool) if self.pool else []):
             exp = getattr(a, "expires_at", 0) or 0
             if a.access_token and exp and exp <= now_ts:
                 stale_uids.add(a.uid)
@@ -666,6 +719,10 @@ class Scheduler(object):
                 pass
             time.sleep(0.5)
 
+        try:
+            self._calc_next_fire()
+        except Exception:
+            pass
         self.log("巡检完成：Token 保活 %d 个，已检查签到 %d 个账号，本次新增积分 +%d"
                  % (ka["refreshed"], checkin_count, earned))
         self._save_state()

@@ -10,6 +10,7 @@ using System.Management;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -69,6 +70,14 @@ namespace QoderManagerDesktop
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+        public const uint WAIT_OBJECT_0 = 0x00000000;
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool AttachConsole(uint dwProcessId);
@@ -276,6 +285,7 @@ namespace QoderManagerDesktop
         private readonly string _logsDir;
         private readonly string _pidFile;
         private readonly object _sync = new object();
+        private readonly SemaphoreSlim _opLock = new SemaphoreSlim(1, 1);
         private Process _ownedProc;
         private int _knownPid;
         private bool _userStopped;
@@ -465,19 +475,40 @@ namespace QoderManagerDesktop
 
         public bool EnsureRunning(out string errorMsg)
         {
-            errorMsg = "";
-            _userStopped = false;
-
-            HealthSnapshot existing = ProbeHealth(1200);
-            if (existing.Online)
+            _opLock.Wait();
+            try
             {
-                return true;
-            }
+                errorMsg = "";
+                _userStopped = false;
 
-            return StartFresh(out errorMsg);
+                HealthSnapshot existing = ProbeHealth(1200);
+                if (existing.Online)
+                {
+                    return true;
+                }
+
+                return StartFreshCore(out errorMsg);
+            }
+            finally
+            {
+                _opLock.Release();
+            }
         }
 
         public bool StartFresh(out string errorMsg)
+        {
+            _opLock.Wait();
+            try
+            {
+                return StartFreshCore(out errorMsg);
+            }
+            finally
+            {
+                _opLock.Release();
+            }
+        }
+
+        private bool StartFreshCore(out string errorMsg)
         {
             errorMsg = "";
             _userStopped = false;
@@ -500,153 +531,207 @@ namespace QoderManagerDesktop
             RotateLogIfLarge(outLog, 5 * 1024 * 1024);
             RotateLogIfLarge(errLog, 5 * 1024 * 1024);
 
-            lock (_sync)
+            IntPtr hProcess = IntPtr.Zero;
+            int spawnedPid = 0;
+
+            try
             {
-                Dictionary<string, string> envMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (System.Collections.DictionaryEntry de in Environment.GetEnvironmentVariables())
+                lock (_sync)
                 {
-                    string k = Convert.ToString(de.Key);
-                    string v = Convert.ToString(de.Value);
-                    if (!string.IsNullOrEmpty(k)) envMap[k] = v ?? "";
+                    Dictionary<string, string> envMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (System.Collections.DictionaryEntry de in Environment.GetEnvironmentVariables())
+                    {
+                        string k = Convert.ToString(de.Key);
+                        string v = Convert.ToString(de.Value);
+                        if (!string.IsNullOrEmpty(k)) envMap[k] = v ?? "";
+                    }
+
+                    // Hardened defaults aligned with start-qoder-proxy.bat
+                    SetEnvDefault(envMap, "PYTHONIOENCODING", "utf-8");
+                    SetEnvDefault(envMap, "PYTHONUNBUFFERED", "1");
+                    SetEnvDefault(envMap, "QD_IDENTITY_GUARD", "1");
+                    SetEnvDefault(envMap, "QD_TRAFFIC_GUARD", "on");
+                    SetEnvDefault(envMap, "QD_ADAPTIVE_THROTTLE", "on");
+                    SetEnvDefault(envMap, "QD_STRUCTURED_TOOL_HISTORY_REALMS", "cn,intl");
+                    SetEnvDefault(envMap, "QD_COSY_VERSION", "auto");
+                    SetEnvDefault(envMap, "QD_COSY_CLI_PROFILE", "modern");
+                    SetEnvDefault(envMap, "QD_COSY_NATIVE_UMID", "auto");
+                    SetEnvDefault(envMap, "QD_INTL_GATEWAY", "https://api.qoder.sh");
+                    SetEnvDefault(envMap, "QD_PASSTHROUGH_PARAMS", "1");
+                    SetEnvDefault(envMap, "QD_SESSION_CACHE", "memory");
+                    SetEnvDefault(envMap, "QD_PROXY_DEFAULT_REALM", "intl");
+                    // Stdout/stderr are already redirected directly to gateway.log / gateway.err.log below.
+                    envMap["QD_LOG_REDIRECTED"] = "1";
+
+                    string[] proxyKeys = new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy" };
+                    if (NetworkMode == "direct")
+                    {
+                        foreach (string k in proxyKeys) envMap.Remove(k);
+                        envMap["QD_USE_PROXY"] = "0";
+                    }
+                    else
+                    {
+                        envMap["QD_USE_PROXY"] = "1";
+                        string sysProxy = ReadSystemProxyUrl();
+                        if (!string.IsNullOrEmpty(sysProxy))
+                        {
+                            envMap["HTTP_PROXY"] = sysProxy;
+                            envMap["HTTPS_PROXY"] = sysProxy;
+                        }
+                    }
+
+                    // Build sorted Unicode environment block (double-null terminated)
+                    List<string> keys = new List<string>(envMap.Keys);
+                    keys.Sort(StringComparer.OrdinalIgnoreCase);
+                    StringBuilder envSb = new StringBuilder();
+                    foreach (string k in keys)
+                    {
+                        envSb.Append(k).Append('=').Append(envMap[k]).Append('\0');
+                    }
+                    envSb.Append('\0');
+
+                    IntPtr hNul = NativeMethods.INVALID_HANDLE_VALUE;
+                    IntPtr hOut = NativeMethods.INVALID_HANDLE_VALUE;
+                    IntPtr hErr = NativeMethods.INVALID_HANDLE_VALUE;
+                    IntPtr envPtr = IntPtr.Zero;
+                    try
+                    {
+                        NativeMethods.SECURITY_ATTRIBUTES sa = new NativeMethods.SECURITY_ATTRIBUTES();
+                        sa.nLength = Marshal.SizeOf(typeof(NativeMethods.SECURITY_ATTRIBUTES));
+                        sa.bInheritHandle = true;
+                        sa.lpSecurityDescriptor = IntPtr.Zero;
+
+                        uint share = NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE;
+                        hNul = NativeMethods.CreateFileW("NUL", NativeMethods.GENERIC_READ, share, ref sa,
+                            NativeMethods.OPEN_EXISTING, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                        hOut = NativeMethods.CreateFileW(outLog, NativeMethods.FILE_APPEND_DATA, share, ref sa,
+                            NativeMethods.OPEN_ALWAYS, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                        hErr = NativeMethods.CreateFileW(errLog, NativeMethods.FILE_APPEND_DATA, share, ref sa,
+                            NativeMethods.OPEN_ALWAYS, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+
+                        if (hOut == NativeMethods.INVALID_HANDLE_VALUE || hErr == NativeMethods.INVALID_HANDLE_VALUE)
+                        {
+                            errorMsg = "无法打开网关日志文件（Win32 错误 " + Marshal.GetLastWin32Error() + "）。";
+                            return false;
+                        }
+
+                        NativeMethods.STARTUPINFO si = new NativeMethods.STARTUPINFO();
+                        si.cb = Marshal.SizeOf(typeof(NativeMethods.STARTUPINFO));
+                        si.dwFlags = NativeMethods.STARTF_USESTDHANDLES | NativeMethods.STARTF_USESHOWWINDOW;
+                        si.wShowWindow = NativeMethods.SW_HIDE;
+                        si.hStdInput = (hNul != NativeMethods.INVALID_HANDLE_VALUE) ? hNul : IntPtr.Zero;
+                        si.hStdOutput = hOut;
+                        si.hStdError = hErr;
+
+                        string cmdLine = string.Format("\"{0}\" \"{1}\" --host 127.0.0.1 --port {2} --pid-file \"{3}\"",
+                            pythonExe, scriptPath, Port, _pidFile);
+                        StringBuilder cmdSb = new StringBuilder(cmdLine);
+
+                        envPtr = Marshal.StringToHGlobalUni(envSb.ToString());
+                        uint flags = NativeMethods.CREATE_NO_WINDOW | NativeMethods.CREATE_UNICODE_ENVIRONMENT | NativeMethods.CREATE_NEW_PROCESS_GROUP;
+                        NativeMethods.PROCESS_INFORMATION pi;
+                        bool started = NativeMethods.CreateProcessW(
+                            null, cmdSb, IntPtr.Zero, IntPtr.Zero, true, flags, envPtr, _repoDir, ref si, out pi);
+                        if (!started)
+                        {
+                            errorMsg = string.Format("启动 Python 网关失败 ({0})，Win32 错误码：{1}", pythonExe, Marshal.GetLastWin32Error());
+                            return false;
+                        }
+
+                        NativeMethods.CloseHandle(pi.hThread);
+                        // Keep hProcess open until the readiness probe completes so fast crashes are detected immediately.
+                        hProcess = pi.hProcess;
+                        spawnedPid = pi.dwProcessId;
+                        _knownPid = spawnedPid;
+                        try { _ownedProc = Process.GetProcessById(spawnedPid); }
+                        catch { _ownedProc = null; }
+                    }
+                    catch (Exception ex)
+                    {
+                        errorMsg = string.Format("启动 Python 网关失败 ({0})：{1}", pythonExe, ex.Message);
+                        return false;
+                    }
+                    finally
+                    {
+                        if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
+                        if (hNul != NativeMethods.INVALID_HANDLE_VALUE) NativeMethods.CloseHandle(hNul);
+                        if (hOut != NativeMethods.INVALID_HANDLE_VALUE) NativeMethods.CloseHandle(hOut);
+                        if (hErr != NativeMethods.INVALID_HANDLE_VALUE) NativeMethods.CloseHandle(hErr);
+                    }
                 }
 
-                // Hardened defaults aligned with start-qoder-proxy.bat
-                SetEnvDefault(envMap, "PYTHONIOENCODING", "utf-8");
-                SetEnvDefault(envMap, "PYTHONUNBUFFERED", "1");
-                SetEnvDefault(envMap, "QD_IDENTITY_GUARD", "1");
-                SetEnvDefault(envMap, "QD_TRAFFIC_GUARD", "on");
-                SetEnvDefault(envMap, "QD_ADAPTIVE_THROTTLE", "on");
-                SetEnvDefault(envMap, "QD_STRUCTURED_TOOL_HISTORY_REALMS", "cn,intl");
-                SetEnvDefault(envMap, "QD_COSY_VERSION", "auto");
-                SetEnvDefault(envMap, "QD_COSY_CLI_PROFILE", "modern");
-                SetEnvDefault(envMap, "QD_COSY_NATIVE_UMID", "auto");
-                SetEnvDefault(envMap, "QD_INTL_GATEWAY", "https://api.qoder.sh");
-                SetEnvDefault(envMap, "QD_PASSTHROUGH_PARAMS", "1");
-                SetEnvDefault(envMap, "QD_SESSION_CACHE", "memory");
-                SetEnvDefault(envMap, "QD_PROXY_DEFAULT_REALM", "intl");
-                // Stdout/stderr are already redirected directly to gateway.log / gateway.err.log below.
-                envMap["QD_LOG_REDIRECTED"] = "1";
-
-                string[] proxyKeys = new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy" };
-                if (NetworkMode == "direct")
+                // Wait up to 25 seconds for the newly spawned process to answer /health
+                int foreignPidSeen = 0;
+                Stopwatch sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 25000)
                 {
-                    foreach (string k in proxyKeys) envMap.Remove(k);
-                    envMap["QD_USE_PROXY"] = "0";
+                    if (hProcess != IntPtr.Zero && NativeMethods.WaitForSingleObject(hProcess, 0) == NativeMethods.WAIT_OBJECT_0)
+                    {
+                        uint exitCode = 0;
+                        NativeMethods.GetExitCodeProcess(hProcess, out exitCode);
+                        if (foreignPidSeen > 0)
+                        {
+                            errorMsg = string.Format("端口 {0} 仍被旧进程 (PID {1}) 占用，新网关进程 (PID {2}) 退出（退出码 {3}）。请先停止旧进程后重试。",
+                                Port, foreignPidSeen, spawnedPid, exitCode);
+                        }
+                        else
+                        {
+                            errorMsg = "网关进程启动后提前退出（退出码 " + exitCode + "）。请查看 logs\\gateway.err.log。";
+                        }
+                        return false;
+                    }
+
+                    HealthSnapshot h = ProbeHealth(800);
+                    if (h.Online)
+                    {
+                        if (spawnedPid <= 0 || h.Pid <= 0 || h.Pid == spawnedPid)
+                        {
+                            return true;
+                        }
+                        foreignPidSeen = h.Pid;
+                    }
+
+                    lock (_sync)
+                    {
+                        if (_ownedProc != null && _ownedProc.HasExited)
+                        {
+                            errorMsg = "网关进程启动后提前退出（退出码 " + _ownedProc.ExitCode + "）。请查看 logs\\gateway.err.log。";
+                            return false;
+                        }
+                    }
+                    Thread.Sleep(250);
+                }
+
+                if (foreignPidSeen > 0)
+                {
+                    errorMsg = string.Format("端口 {0} 仍被旧进程 (PID {1}) 占用，未能切换到新网关进程 (PID {2})。", Port, foreignPidSeen, spawnedPid);
                 }
                 else
                 {
-                    envMap["QD_USE_PROXY"] = "1";
-                    string sysProxy = ReadSystemProxyUrl();
-                    if (!string.IsNullOrEmpty(sysProxy))
-                    {
-                        envMap["HTTP_PROXY"] = sysProxy;
-                        envMap["HTTPS_PROXY"] = sysProxy;
-                    }
+                    errorMsg = "等待网关就绪超时（25 秒），请查看 logs\\gateway.log 与 logs\\gateway.err.log。";
                 }
-
-                // Build sorted Unicode environment block (double-null terminated)
-                List<string> keys = new List<string>(envMap.Keys);
-                keys.Sort(StringComparer.OrdinalIgnoreCase);
-                StringBuilder envSb = new StringBuilder();
-                foreach (string k in keys)
-                {
-                    envSb.Append(k).Append('=').Append(envMap[k]).Append('\0');
-                }
-                envSb.Append('\0');
-
-                IntPtr hNul = NativeMethods.INVALID_HANDLE_VALUE;
-                IntPtr hOut = NativeMethods.INVALID_HANDLE_VALUE;
-                IntPtr hErr = NativeMethods.INVALID_HANDLE_VALUE;
-                IntPtr envPtr = IntPtr.Zero;
-                try
-                {
-                    NativeMethods.SECURITY_ATTRIBUTES sa = new NativeMethods.SECURITY_ATTRIBUTES();
-                    sa.nLength = Marshal.SizeOf(typeof(NativeMethods.SECURITY_ATTRIBUTES));
-                    sa.bInheritHandle = true;
-                    sa.lpSecurityDescriptor = IntPtr.Zero;
-
-                    uint share = NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE;
-                    hNul = NativeMethods.CreateFileW("NUL", NativeMethods.GENERIC_READ, share, ref sa,
-                        NativeMethods.OPEN_EXISTING, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
-                    hOut = NativeMethods.CreateFileW(outLog, NativeMethods.FILE_APPEND_DATA, share, ref sa,
-                        NativeMethods.OPEN_ALWAYS, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
-                    hErr = NativeMethods.CreateFileW(errLog, NativeMethods.FILE_APPEND_DATA, share, ref sa,
-                        NativeMethods.OPEN_ALWAYS, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
-
-                    if (hOut == NativeMethods.INVALID_HANDLE_VALUE || hErr == NativeMethods.INVALID_HANDLE_VALUE)
-                    {
-                        errorMsg = "无法打开网关日志文件（Win32 错误 " + Marshal.GetLastWin32Error() + "）。";
-                        return false;
-                    }
-
-                    NativeMethods.STARTUPINFO si = new NativeMethods.STARTUPINFO();
-                    si.cb = Marshal.SizeOf(typeof(NativeMethods.STARTUPINFO));
-                    si.dwFlags = NativeMethods.STARTF_USESTDHANDLES | NativeMethods.STARTF_USESHOWWINDOW;
-                    si.wShowWindow = NativeMethods.SW_HIDE;
-                    si.hStdInput = (hNul != NativeMethods.INVALID_HANDLE_VALUE) ? hNul : IntPtr.Zero;
-                    si.hStdOutput = hOut;
-                    si.hStdError = hErr;
-
-                    string cmdLine = string.Format("\"{0}\" \"{1}\" --host 127.0.0.1 --port {2} --pid-file \"{3}\"",
-                        pythonExe, scriptPath, Port, _pidFile);
-                    StringBuilder cmdSb = new StringBuilder(cmdLine);
-
-                    envPtr = Marshal.StringToHGlobalUni(envSb.ToString());
-                    uint flags = NativeMethods.CREATE_NO_WINDOW | NativeMethods.CREATE_UNICODE_ENVIRONMENT | NativeMethods.CREATE_NEW_PROCESS_GROUP;
-                    NativeMethods.PROCESS_INFORMATION pi;
-                    bool started = NativeMethods.CreateProcessW(
-                        null, cmdSb, IntPtr.Zero, IntPtr.Zero, true, flags, envPtr, _repoDir, ref si, out pi);
-                    if (!started)
-                    {
-                        errorMsg = string.Format("启动 Python 网关失败 ({0})，Win32 错误码：{1}", pythonExe, Marshal.GetLastWin32Error());
-                        return false;
-                    }
-
-                    NativeMethods.CloseHandle(pi.hThread);
-                    NativeMethods.CloseHandle(pi.hProcess);
-                    _knownPid = pi.dwProcessId;
-                    try { _ownedProc = Process.GetProcessById(pi.dwProcessId); }
-                    catch { _ownedProc = null; }
-                }
-                catch (Exception ex)
-                {
-                    errorMsg = string.Format("启动 Python 网关失败 ({0})：{1}", pythonExe, ex.Message);
-                    return false;
-                }
-                finally
-                {
-                    if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
-                    if (hNul != NativeMethods.INVALID_HANDLE_VALUE) NativeMethods.CloseHandle(hNul);
-                    if (hOut != NativeMethods.INVALID_HANDLE_VALUE) NativeMethods.CloseHandle(hOut);
-                    if (hErr != NativeMethods.INVALID_HANDLE_VALUE) NativeMethods.CloseHandle(hErr);
-                }
+                return false;
             }
-
-            // Wait up to 25 seconds for /health to become ready
-            Stopwatch sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < 25000)
+            finally
             {
-                HealthSnapshot h = ProbeHealth(800);
-                if (h.Online)
-                {
-                    return true;
-                }
-                lock (_sync)
-                {
-                    if (_ownedProc != null && _ownedProc.HasExited)
-                    {
-                        errorMsg = "网关进程启动后提前退出（退出码 " + _ownedProc.ExitCode + "）。请查看 logs\\gateway.err.log。";
-                        return false;
-                    }
-                }
-                Thread.Sleep(250);
+                if (hProcess != IntPtr.Zero) NativeMethods.CloseHandle(hProcess);
             }
-
-            errorMsg = "等待网关就绪超时（25 秒），请查看 logs\\gateway.log 与 logs\\gateway.err.log。";
-            return false;
         }
 
         public void StopGateway()
+        {
+            _opLock.Wait();
+            try
+            {
+                StopGatewayCore();
+            }
+            finally
+            {
+                _opLock.Release();
+            }
+        }
+
+        private void StopGatewayCore()
         {
             _userStopped = true;
             HashSet<int> targets = new HashSet<int>();
@@ -744,9 +829,17 @@ namespace QoderManagerDesktop
 
         public bool RestartGateway(out string errorMsg)
         {
-            StopGateway();
-            Thread.Sleep(350);
-            return StartFresh(out errorMsg);
+            _opLock.Wait();
+            try
+            {
+                StopGatewayCore();
+                Thread.Sleep(350);
+                return StartFreshCore(out errorMsg);
+            }
+            finally
+            {
+                _opLock.Release();
+            }
         }
 
         private List<int> FindRepoGatewayPids()
@@ -944,7 +1037,7 @@ namespace QoderManagerDesktop
         private bool _pollingHealth;
         private volatile bool _disposingApp;
 
-        public MainWindow(string repoDir, string runtimeDir, DesktopPrefs prefs, string prefsPath, bool startInTray, EventWaitHandle showEvent)
+        public MainWindow(string repoDir, string runtimeDir, DesktopPrefs prefs, string prefsPath, int effectivePort, bool startInTray, EventWaitHandle showEvent)
         {
             _repoDir = repoDir;
             _runtimeDir = runtimeDir;
@@ -952,7 +1045,7 @@ namespace QoderManagerDesktop
             _prefsPath = prefsPath;
             _startInTray = startInTray;
             _showEvent = showEvent;
-            _gateway = new GatewaySupervisor(repoDir, prefs.Port, prefs.NetworkMode);
+            _gateway = new GatewaySupervisor(repoDir, effectivePort > 0 ? effectivePort : prefs.Port, prefs.NetworkMode);
 
             Icon appIcon = LoadAppIcon();
             this.Icon = appIcon;
@@ -1260,7 +1353,8 @@ namespace QoderManagerDesktop
                     this.Controls.Add(_webView);
                 }
 
-                string userDataDir = Path.Combine(_gateway.LogsDir, "desktop-webview2");
+                // Store WebView2 profile/cookies outside logs\ so zipping logs\ for bug reports never leaks panel sessions.
+                string userDataDir = Path.Combine(_repoDir, "desktop-data", "webview2");
                 if (!Directory.Exists(userDataDir)) Directory.CreateDirectory(userDataDir);
 
                 if (Directory.Exists(_runtimeDir))
@@ -1299,6 +1393,7 @@ namespace QoderManagerDesktop
                                 core.Settings.AreDevToolsEnabled = allowDevTools;
 
                                 core.NavigationStarting += OnNavigationStarting;
+                                core.FrameNavigationStarting += OnFrameNavigationStarting;
                                 core.NewWindowRequested += OnNewWindowRequested;
                                 core.NavigationCompleted += delegate(object s, CoreWebView2NavigationCompletedEventArgs args)
                                 {
@@ -1343,17 +1438,37 @@ namespace QoderManagerDesktop
             OpenUrlInBrowser(uri);
         }
 
-        private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+        private void OnFrameNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
         {
             string uri = e.Uri ?? "";
-            if (string.IsNullOrEmpty(uri)) return;
+            if (string.IsNullOrEmpty(uri) || IsLocalGatewayUri(uri, _gateway.Port))
+            {
+                return;
+            }
+            e.Cancel = true;
+        }
+
+        private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            // Always handle popups so WebView2 never opens an unmanaged window with DevTools/unrestricted navigation.
+            e.Handled = true;
+            string uri = (e.Uri ?? "").Trim();
+            if (string.IsNullOrEmpty(uri) || uri.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (IsLocalGatewayUri(uri, _gateway.Port))
+            {
+                if (_webView != null && _webViewReady)
+                {
+                    try { _webView.Source = new Uri(uri); } catch { }
+                }
+                return;
+            }
 
             // External links (OAuth authorization, GitHub, docs) open in default system browser
-            if (!IsLocalGatewayUri(uri, _gateway.Port))
-            {
-                e.Handled = true;
-                OpenUrlInBrowser(uri);
-            }
+            OpenUrlInBrowser(uri);
         }
 
         private void SwitchNetworkMode(string mode)
@@ -1609,9 +1724,11 @@ namespace QoderManagerDesktop
         private static void OpenUrlInBrowser(string url)
         {
             if (!IsSafeExternalBrowserUrl(url)) return;
+            Uri parsed;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out parsed)) return;
             try
             {
-                Process.Start(new ProcessStartInfo(url.Trim()) { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(parsed.AbsoluteUri) { UseShellExecute = true });
             }
             catch { }
         }
@@ -1629,10 +1746,23 @@ namespace QoderManagerDesktop
 
     internal static class Program
     {
-        private const string MutexName = "Local\\QoderManagerDesktop_v1_Mutex";
-        private const string ShowEventName = "Local\\QoderManagerDesktop_v1_ShowEvent";
         private static string _runtimeDir = "";
         internal static bool DevToolsEnabled = false;
+
+        internal static string ComputeInstanceScopeHash(string exeDir, int port)
+        {
+            string normDir;
+            try { normDir = Path.GetFullPath(exeDir ?? "").TrimEnd('\\', '/').ToLowerInvariant(); }
+            catch { normDir = (exeDir ?? "").Trim().ToLowerInvariant(); }
+            string key = normDir + "|" + port.ToString();
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] digest = sha.ComputeHash(Encoding.UTF8.GetBytes(key));
+                StringBuilder sb = new StringBuilder(16);
+                for (int i = 0; i < 8; i++) sb.Append(digest[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
 
         [STAThread]
         private static int Main(string[] args)
@@ -1672,9 +1802,16 @@ namespace QoderManagerDesktop
                 return RunSelfTest(exeDir, portOverride);
             }
 
+            string prefsPath = Path.Combine(exeDir, "logs", "desktop-prefs.json");
+            DesktopPrefs loadedPrefs = DesktopPrefs.Load(prefsPath);
+            int effectivePort = portOverride > 0 ? portOverride : loadedPrefs.Port;
+            string scopeHash = ComputeInstanceScopeHash(exeDir, effectivePort);
+            string mutexName = "Local\\QoderManagerDesktop_v1_" + scopeHash + "_Mutex";
+            string showEventName = "Local\\QoderManagerDesktop_v1_" + scopeHash + "_ShowEvent";
+
             bool createdNew;
-            using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
-            using (EventWaitHandle showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName))
+            using (Mutex mutex = new Mutex(true, mutexName, out createdNew))
+            using (EventWaitHandle showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, showEventName))
             {
                 if (!createdNew)
                 {
@@ -1773,9 +1910,10 @@ namespace QoderManagerDesktop
 
             string prefsPath = Path.Combine(repoDir, "logs", "desktop-prefs.json");
             DesktopPrefs prefs = DesktopPrefs.Load(prefsPath);
-            if (portOverride > 0) prefs.Port = portOverride;
+            // Keep CLI --port session-scoped without overwriting the persisted port in desktop-prefs.json.
+            int effectivePort = portOverride > 0 ? portOverride : prefs.Port;
 
-            MainWindow form = new MainWindow(repoDir, runtimeDir, prefs, prefsPath, startInTray, showEvent);
+            MainWindow form = new MainWindow(repoDir, runtimeDir, prefs, prefsPath, effectivePort, startInTray, showEvent);
             Application.Run(form);
             return 0;
         }

@@ -83,6 +83,7 @@ try:
         def get(self, uid):
             return self.accounts[0] if uid else None
 
+    P.ACCOUNTS_DIR = _tmp_meta
     P.POOL = _Pool()
     P.API_KEY = "k"
     P.configured_keys = lambda: []

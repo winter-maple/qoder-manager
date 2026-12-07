@@ -147,7 +147,11 @@ export function ManagementBar() {
       },
     };
 
-    window.localStorage.setItem(DOCK_STORAGE_KEY, JSON.stringify(nextPositions));
+    try {
+      window.localStorage.setItem(DOCK_STORAGE_KEY, JSON.stringify(nextPositions));
+    } catch {
+      /* restricted storage */
+    }
   }, [readDockPositions]);
 
   const getDockRect = useCallback(() => {
@@ -248,7 +252,11 @@ export function ManagementBar() {
     dockModeRef.current = mode;
     setDockMode(mode);
     if (typeof window !== 'undefined') {
-      window.localStorage.setItem(DOCK_MODE_STORAGE_KEY, mode);
+      try {
+        window.localStorage.setItem(DOCK_MODE_STORAGE_KEY, mode);
+      } catch {
+        /* restricted storage */
+      }
     }
     syncDockPosition();
   }, [syncDockPosition]);
@@ -256,7 +264,12 @@ export function ManagementBar() {
   useEffect(() => {
     setMounted(true);
     if (typeof window === 'undefined') return;
-    const stored = window.localStorage.getItem(DOCK_MODE_STORAGE_KEY) === 'pinned' ? 'pinned' : 'floating';
+    let stored: DockMode = 'floating';
+    try {
+      stored = window.localStorage.getItem(DOCK_MODE_STORAGE_KEY) === 'pinned' ? 'pinned' : 'floating';
+    } catch {
+      /* restricted storage */
+    }
     dockModeRef.current = stored;
     setDockMode(stored);
   }, []);
@@ -300,7 +313,12 @@ export function ManagementBar() {
   useEffect(() => {
     if (!mounted || typeof window === 'undefined') return;
 
-    const dismissed = window.localStorage.getItem(DOCK_TIP_STORAGE_KEY) === 'true';
+    let dismissed = false;
+    try {
+      dismissed = window.localStorage.getItem(DOCK_TIP_STORAGE_KEY) === 'true';
+    } catch {
+      /* restricted storage */
+    }
     if (!dismissed) {
       setShowDockTip(true);
     }
@@ -350,7 +368,11 @@ export function ManagementBar() {
     setShowDockTip(false);
     setDockTipStep(0);
     if (typeof window !== 'undefined') {
-      window.localStorage.setItem(DOCK_TIP_STORAGE_KEY, 'true');
+      try {
+        window.localStorage.setItem(DOCK_TIP_STORAGE_KEY, 'true');
+      } catch {
+        /* restricted storage */
+      }
     }
   }, []);
 
@@ -698,9 +720,9 @@ export function ManagementBar() {
                               try {
                                 await authApi.revokeSessions();
                                 notify.ok(t('profile.revoked'));
-                                // 服务端已失效所有会话（含本机），必须回登录页
+                                // 服务端已失效所有会话（含本机），跳过二次 /api/logout 避免触发 401 误报过期
                                 setProfileOpen(false);
-                                logout();
+                                void logout({skipServer: true});
                               } catch (e) {
                                 notify.err(errText(e));
                               }

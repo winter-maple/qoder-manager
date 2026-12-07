@@ -71,6 +71,8 @@ export function AddAccountDialog({
   tRef.current = t;
   const stateRef = useRef('');
   const timerRef = useRef<number | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const genRef = useRef(0);
   const pollingRef = useRef(false);
 
   // PAT state
@@ -87,10 +89,16 @@ export function AddAccountDialog({
   const realm: Realm = target?.realm ?? selectedRealm;
 
   const stopPoll = useCallback(() => {
+    genRef.current += 1;
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    stateRef.current = '';
     pollingRef.current = false;
   }, []);
 
@@ -125,6 +133,7 @@ export function AddAccountDialog({
 
   const startOAuth = useCallback(async (r: Realm, expectedUid?: string) => {
     stopPoll();
+    const gen = genRef.current;
     setPhase('loading');
     setAuthUrl('');
     setUserCode('');
@@ -136,25 +145,31 @@ export function AddAccountDialog({
         authUrl: string;
         user_code?: string;
       };
+      if (gen !== genRef.current) return;
       stateRef.current = data.state;
       setAuthUrl(data.authUrl || '');
       setUserCode(data.user_code || '');
       setPhase('waiting');
 
       const tick = async () => {
-        if (pollingRef.current || !stateRef.current) return;
+        if (gen !== genRef.current || pollingRef.current || !stateRef.current) return;
         pollingRef.current = true;
         try {
           const res = await accountApi.poll(stateRef.current, r);
+          if (gen !== genRef.current) return;
           const status = String(res.status);
           if (status === 'success') {
             stopPoll();
+            const closeGen = genRef.current;
             setPhase('success');
             const name = res.nickname || res.uid || '';
             setSuccessName(name);
             notify.ok(tRef.current('addAccount.addedOk'), name);
             notifyAdded();
-            window.setTimeout(() => onOpenChangeRef.current(false), 1200);
+            closeTimerRef.current = window.setTimeout(() => {
+              closeTimerRef.current = null;
+              if (closeGen === genRef.current) onOpenChangeRef.current(false);
+            }, 1200);
           } else if (status === 'expired' || status === 'invalid' || status === 'error' || status === 'realm_mismatch' || status === 'account_mismatch') {
             stopPoll();
             setPhase('error');
@@ -172,6 +187,7 @@ export function AddAccountDialog({
 
       timerRef.current = window.setInterval(tick, 2000);
     } catch (e) {
+      if (gen !== genRef.current) return;
       setPhase('error');
       setMessage(errText(e));
     }
@@ -273,7 +289,8 @@ export function AddAccountDialog({
             {t('addAccount.qoderDesc')}
           </DialogDescription>
         </DialogHeader>
-        <DialogBody className="space-y-4 px-5 pb-5">
+        <DialogBody className="max-h-[min(75vh,640px)]">
+          <div className="space-y-4 px-5 pb-5">
           {!target && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Tabs value={mode} onValueChange={(v) => setMode(v as 'oauth' | 'pat' | 'desktop')}>
@@ -484,6 +501,7 @@ export function AddAccountDialog({
               )}
             </div>
           )}
+          </div>
         </DialogBody>
       </DialogContent>
     </Dialog>

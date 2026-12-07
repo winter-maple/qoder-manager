@@ -11,6 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import qoder_net_policy
 from qoder_web_response import clean_text, public_link
 
 _BYPASS_LOCK = threading.Lock()
@@ -19,12 +20,7 @@ _BYPASS_TTL = 60.0
 
 
 def _ip_is_public(ip):
-    try:
-        addr = ipaddress.ip_address(str(ip or "").strip().strip("[]"))
-    except ValueError:
-        return False
-    return bool(addr.is_global and not addr.is_multicast
-                and not addr.is_unspecified and not addr.is_reserved)
+    return qoder_net_policy.ip_is_public(ip)
 
 
 def _bypass_proxy(host):

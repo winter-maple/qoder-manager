@@ -276,8 +276,17 @@ class ResponsesWebOutput:
     def stream_final(self, frames):
         # Reuse the mature text/function converter; only add web state/offsets.
         for frame in frames:
-            raw = frame.decode("utf-8") if isinstance(frame, bytes) else frame
-            data = json.loads(raw.split("\ndata: ", 1)[1])
+            raw = frame.decode("utf-8", "replace") if isinstance(frame, bytes) else frame
+            if "\ndata: " in raw:
+                payload_str = raw.split("\ndata: ", 1)[1]
+            elif raw.lstrip().startswith("data: "):
+                payload_str = raw.lstrip()[6:]
+            else:
+                continue
+            payload_str = payload_str.strip()
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            data = json.loads(payload_str)
             kind = data.pop("type")
             data.pop("sequence_number", None)
             if kind == "response.created":

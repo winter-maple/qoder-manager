@@ -57,6 +57,7 @@ import argparse
 import base64
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import platform as _platform
@@ -64,6 +65,8 @@ import re
 import struct
 import sys
 import tarfile
+import tempfile
+import urllib.parse
 import urllib.request
 
 # ---------------------------------------------------------------------------
@@ -72,9 +75,17 @@ import urllib.request
 BLOB_MIN_LEN = 4000                     # 长 base64 字面量阈值（字符数）
 BUNDLE_MEMBER = "package/bundle/qoder-worker-runtime.mjs"
 REGISTRY_URL = "https://registry.npmjs.org/@qoder-ai/qodercli"
+PINNED_QODERCLI_VERSION = "1.1.106"     # 经验证的基线版本（可通过 --version / QD_QODERCLI_VERSION 覆盖）
 USER_AGENT = "qoder-manager/umid-installer"
 TARGET_FILENAME = "runtime-info"
 DEFAULT_DEST_DIRNAME = "umid"
+MAX_META_BYTES = 16 * 1024 * 1024       # npm registry 元数据读取上限（16 MB）
+MAX_TARBALL_BYTES = 96 * 1024 * 1024    # tarball 下载上限（96 MB）
+MAX_BUNDLE_BYTES = 128 * 1024 * 1024    # bundle 解压读取上限（128 MB）
+_VERSION_RE = re.compile(r"^(?:latest|\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ALLOWED_NPM_HOSTS = ("registry.npmjs.org",)
+_ORIG_URLOPEN = urllib.request.urlopen
 
 # 同一目标出现多个候选时，优先选体积落在该区间的组件（实测 480KB–1MB 的都是
 # 真 runtime-info；7.3MB 的 PE 是 Windows 的 sgsdk.dll，另按 DLL 标志位区分）
@@ -282,28 +293,93 @@ def default_dest_dir():
 # ---------------------------------------------------------------------------
 # 网络 / 解包 / 落盘（main 流程用；单测时 stub 这些即可完全离线）
 # ---------------------------------------------------------------------------
-def resolve_tarball(registry_url=REGISTRY_URL, timeout=60.0):
-    """读 npm 元数据 -> (version, tarball_url, integrity)。"""
-    req = urllib.request.Request(registry_url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        meta = json.load(resp)
-    version = str((meta.get("dist-tags") or {}).get("latest") or "")
-    entry = (meta.get("versions") or {}).get(version) or {}
-    dist = entry.get("dist") or {}
+def _validate_version_spec(version):
+    val = str(version or "").strip()
+    if not val:
+        return PINNED_QODERCLI_VERSION
+    if not _VERSION_RE.fullmatch(val):
+        raise ValueError("非法的 qodercli 版本号：%r" % (val,))
+    return val
+
+
+def validate_download_url(url):
+    """仅允许 https:// 且主机落在官方 npm registry 域名白名单内，拒绝 IP 与控制字符。"""
+    raw = str(url or "").strip()
+    if not raw or any(c.isspace() or ord(c) < 32 for c in raw):
+        raise ValueError("非法的下载地址：%r" % (raw,))
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("下载地址必须使用 https://：%r" % (raw,))
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise ValueError("下载地址缺少主机名：%r" % (raw,))
+    try:
+        ipaddress.ip_address(host)
+        raise ValueError("下载地址不允许直接 IP：%r" % (host,))
+    except ValueError as exc:
+        if "不允许直接 IP" in str(exc):
+            raise
+    if host not in _ALLOWED_NPM_HOSTS and not host.endswith(".npmjs.org"):
+        raise ValueError("下载地址主机不在白名单内：%r" % (host,))
+    return parsed.geturl()
+
+
+class _SafeNpmRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        validate_download_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _open_npm_url(url, timeout=60.0):
+    safe_url = validate_download_url(url)
+    req = urllib.request.Request(safe_url, headers={"User-Agent": USER_AGENT})
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(_SafeNpmRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+def resolve_tarball(registry_url=REGISTRY_URL, timeout=60.0, version=None):
+    """读 npm 元数据 -> (version, tarball_url, integrity)。默认钉死 PINNED_QODERCLI_VERSION。"""
+    want_ver = _validate_version_spec(
+        version if version is not None
+        else (os.environ.get("QD_QODERCLI_VERSION") or PINNED_QODERCLI_VERSION)
+    )
+    meta_url = registry_url.rstrip("/")
+    if registry_url == REGISTRY_URL:
+        meta_url = "%s/%s" % (meta_url, want_ver)
+    with _open_npm_url(meta_url, timeout=timeout) as resp:
+        raw = resp.read(MAX_META_BYTES + 1)
+    if len(raw) > MAX_META_BYTES:
+        raise RuntimeError("npm 元数据响应超出体积上限（>%d B）" % MAX_META_BYTES)
+    meta = json.loads(raw.decode("utf-8"))
+    if isinstance(meta.get("dist"), dict) and meta.get("version"):
+        resolved_ver = str(meta.get("version") or "")
+        dist = meta.get("dist") or {}
+    else:
+        resolved_ver = (
+            str((meta.get("dist-tags") or {}).get("latest") or "")
+            if want_ver == "latest" else want_ver
+        )
+        entry = (meta.get("versions") or {}).get(resolved_ver) or {}
+        dist = entry.get("dist") or {}
     url = str(dist.get("tarball") or "")
     if not url:
-        raise RuntimeError("npm 元数据缺少 dist.tarball（version=%r）" % version)
-    return version, url, str(dist.get("integrity") or "")
+        raise RuntimeError("npm 元数据缺少 dist.tarball（version=%r）" % resolved_ver)
+    validate_download_url(url)
+    return resolved_ver, url, str(dist.get("integrity") or "")
 
 
 def download_tarball(url, timeout=300.0, log=print):
-    """下载 tarball 到内存（分块读 + 百分比进度）。"""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    """下载 tarball 到内存（强制 HTTPS/白名单/重定向校验 + 体积上限 + 百分比进度）。"""
+    with _open_npm_url(url, timeout=timeout) as resp:
         try:
             total = int(resp.headers.get("Content-Length") or 0)
         except Exception:
             total = 0
+        if total > MAX_TARBALL_BYTES:
+            raise RuntimeError("tarball 体积超出上限（%d > %d B）" % (total, MAX_TARBALL_BYTES))
         chunks = []
         got = 0
         next_tick = 0
@@ -311,8 +387,10 @@ def download_tarball(url, timeout=300.0, log=print):
             chunk = resp.read(256 * 1024)
             if not chunk:
                 break
-            chunks.append(chunk)
             got += len(chunk)
+            if got > MAX_TARBALL_BYTES:
+                raise RuntimeError("tarball 下载超出上限（>%d B）" % MAX_TARBALL_BYTES)
+            chunks.append(chunk)
             if got >= next_tick:
                 if total:
                     log("  下载中 %3d%%（%.1f / %.1f MB）"
@@ -324,21 +402,41 @@ def download_tarball(url, timeout=300.0, log=print):
 
 
 def extract_runtime_bundle(tgz_bytes):
-    """从 tarball 里取出 worker-runtime bundle 的文本。"""
+    """从 tarball 里取出 worker-runtime bundle 的文本（受 MAX_BUNDLE_BYTES 限制）。"""
     with tarfile.open(fileobj=io.BytesIO(tgz_bytes), mode="r:gz") as tf:
         for member in tf.getmembers():
             if member.name.lstrip("./") == BUNDLE_MEMBER:
+                if not member.isfile():
+                    raise RuntimeError("%s 不是普通文件" % BUNDLE_MEMBER)
+                if member.size > MAX_BUNDLE_BYTES:
+                    raise RuntimeError("bundle 体积超出上限（%d > %d B）" % (member.size, MAX_BUNDLE_BYTES))
                 fh = tf.extractfile(member)
                 if fh is None:
                     break
-                return fh.read().decode("utf-8", "replace")
+                raw = fh.read(MAX_BUNDLE_BYTES + 1)
+                if len(raw) > MAX_BUNDLE_BYTES:
+                    raise RuntimeError("bundle 解压体积超出上限（>%d B）" % MAX_BUNDLE_BYTES)
+                return raw.decode("utf-8", "replace")
     raise RuntimeError("tarball 里找不到 %s（上游包结构可能已变化）" % BUNDLE_MEMBER)
 
 
-def fetch_candidates(allow_unverified=False):
+def verify_component_sha256(data, expected_sha256):
+    """校验提取出的二进制 SHA-256（可选钉死）；expected_sha256 为空时返回 None。"""
+    want = str(expected_sha256 or "").strip().lower()
+    if not want:
+        return None
+    if not _SHA256_RE.fullmatch(want):
+        return False
+    return hashlib.sha256(data).hexdigest().lower() == want
+
+
+def fetch_candidates(allow_unverified=False, version=None):
     """下载 npm 包并校验 sha512，返回 bundle 里的候选组件；校验失败或缺失默认 fail-closed。"""
-    version, url, integrity = resolve_tarball()
-    print("npm 包  ：@qoder-ai/qodercli@%s" % version)
+    if version is not None:
+        version_str, url, integrity = resolve_tarball(version=version)
+    else:
+        version_str, url, integrity = resolve_tarball()
+    print("npm 包  ：@qoder-ai/qodercli@%s" % version_str)
     print("下载源  ：%s" % url)
     tgz = download_tarball(url)
     print("下载完成：%.1f MB" % (len(tgz) / 1e6))
@@ -365,14 +463,21 @@ def fetch_candidates(allow_unverified=False):
 
 
 def install(data, dest_dir, log=print, filename=TARGET_FILENAME):
-    """原子写入 <dest_dir>/<filename> 并 chmod 755；返回目标路径。"""
+    """原子写入 <dest_dir>/<filename> 并 chmod 755（使用独立临时文件防碰撞）；返回目标路径。"""
     os.makedirs(dest_dir, exist_ok=True)
     target = os.path.join(dest_dir, filename)
-    tmp = target + ".tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-    os.chmod(tmp, 0o755)
-    os.replace(tmp, target)
+    fd, tmp = tempfile.mkstemp(prefix=".umid-", suffix=".tmp", dir=dest_dir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     return target
 
 
@@ -396,12 +501,18 @@ def main(argv=None):
                         help="覆盖已存在且校验通过的目标文件")
     parser.add_argument("--pick", type=int, default=None,
                         help="多候选时手动指定（候选列表下标，见输出清单）")
+    parser.add_argument("--version", default=None,
+                        help="指定 @qoder-ai/qodercli 版本（默认钉死 %s；传 latest 可拉最新）"
+                             % PINNED_QODERCLI_VERSION)
+    parser.add_argument("--sha256", default=None,
+                        help="可选：校验提取出的目标 runtime-info 二进制 SHA-256（也可设 QD_UMID_SHA256）")
     parser.add_argument("--allow-unverified", action="store_true",
                         help="当 npm 元数据缺少 sha512 integrity 时允许继续解包（默认拒绝）")
     args = parser.parse_args(argv)
 
     allow_unverified = bool(args.allow_unverified) or str(
         os.environ.get("QD_UMID_ALLOW_UNVERIFIED") or "").strip().lower() in ("1", "on", "true", "yes")
+    expected_sha256 = (args.sha256 or os.environ.get("QD_UMID_SHA256") or "").strip()
     plat = (args.platform or "").strip().lower()
     machine = args.arch or _platform.machine()
     dest_dir = args.dest or default_dest_dir()
@@ -414,7 +525,7 @@ def main(argv=None):
                 and win32_pair_installed(exe_target, dll_target)):
             print("已就绪：现有文件校验通过，跳过下载（--force 可强制重装）。")
             return 0
-        candidates = fetch_candidates(allow_unverified=allow_unverified)
+        candidates = fetch_candidates(allow_unverified=allow_unverified, version=args.version)
         if candidates is None:
             return 1
         pair = select_win32_pair(candidates)
@@ -422,6 +533,9 @@ def main(argv=None):
             print("错误：bundle 里未找齐 Windows runtime-info.exe + sgsdk.dll")
             return 1
         (exe_idx, exe_blob), (dll_idx, dll_blob) = pair
+        if expected_sha256 and verify_component_sha256(exe_blob, expected_sha256) is not True:
+            print("错误：runtime-info.exe SHA-256 与预期不匹配，中止。")
+            return 1
         print("选中    ：[%d] runtime-info.exe (%d B), [%d] sgsdk.dll (%d B)"
               % (exe_idx, len(exe_blob), dll_idx, len(dll_blob)))
         if args.dry_run:
@@ -444,7 +558,7 @@ def main(argv=None):
         print("已就绪：现有文件校验通过，跳过下载（--force 可强制重装）。")
         return 0
 
-    candidates = fetch_candidates(allow_unverified=allow_unverified)
+    candidates = fetch_candidates(allow_unverified=allow_unverified, version=args.version)
     if candidates is None:
         return 1
 
@@ -467,6 +581,9 @@ def main(argv=None):
     index, blob = picked
     if not verify_component(blob, expected):
         print("错误：选中组件 [%d] 校验失败" % index)
+        return 1
+    if expected_sha256 and verify_component_sha256(blob, expected_sha256) is not True:
+        print("错误：选中组件 [%d] SHA-256 与预期不匹配，中止。" % index)
         return 1
     print("选中    ：[%d] %s，%d 字节" % (index, expected, len(blob)))
 

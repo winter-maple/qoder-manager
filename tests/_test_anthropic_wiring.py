@@ -11,7 +11,9 @@
 import http.client
 import json
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.request
@@ -60,6 +62,8 @@ class _Pool:
         return self.accounts[0] if uid else None
 
 
+_tmp_anth_acc = tempfile.mkdtemp(prefix="qd-anth-wire-")
+P.ACCOUNTS_DIR = _tmp_anth_acc
 P.POOL = _Pool()
 P.API_KEY = "k"
 P.configured_keys = lambda: []
@@ -126,6 +130,7 @@ check("_is_panel_route(/v1/messages) 必须为 False（不要求 X-Panel-Token�
       P.Handler._is_panel_route("/v1/messages") is False)
 _srv.shutdown()
 _srv.server_close()
+shutil.rmtree(_tmp_anth_acc, ignore_errors=True)
 
 print()
 print("[B] 形态决策单点（_qd_structured 下传，两处同源）")

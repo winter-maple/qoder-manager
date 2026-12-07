@@ -248,7 +248,6 @@ export function availabilityOf(a: Account): AvailabilityTier {
   // **还在池里**，签到与保活照常，所以文案必须与改名那条区分开。
   if (a.manual_disabled === true) return 'manualDisabled';
   if (a.disabled === true) return 'disabled';
-  if (a.poolUnknown) return 'unknown';
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return 'riskPaused';
   if (a.is_expired) return 'expired';
   // 「看不到上游」必须早于「不在池里」：否则会把正常账号说成文件损坏

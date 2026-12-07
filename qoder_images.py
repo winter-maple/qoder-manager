@@ -10,7 +10,6 @@ import hashlib
 import io
 import os
 import threading
-import warnings
 from collections import OrderedDict
 
 _LOCK = threading.Lock()
@@ -92,50 +91,50 @@ def normalize_url(url):
         return url, "codec_missing"
     try:
         raw = base64.b64decode(encoded, validate=True)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(raw)) as image:
-                if (image.width * image.height > _MAX_PIXELS
-                        or image.width <= 0 or image.height <= 0):
-                    return url, "too_many_pixels"
-                if getattr(image, "n_frames", 1) != 1:
-                    return url, "animated"
-                # Fully decode before saving. Keep pixel dimensions and alpha.
-                image.load()
-                alpha = "A" in image.getbands() or "transparency" in image.info
-                if alpha:
-                    alpha = image.convert("RGBA").getchannel("A").getextrema() != (255, 255)
-                # Orientation metadata must not be discarded without transforming pixels.
-                if image.getexif().get(274, 1) != 1:
-                    return url, "orientation"
-                # Nontrivial colour profiles/high bit depth need colour-managed
-                # conversion. Do not silently reinterpret or quantize those inputs.
-                if image.info.get("icc_profile") or image.mode not in (
-                        "RGB", "RGBA", "L", "LA", "P", "1"):
-                    return url, "colour_profile"
-                if (image.getexif() or getattr(image, "text", None)
-                        or any(k in image.info for k in ("gamma", "srgb", "chromaticity", "dpi", "aspect"))):
-                    # Colour/rendering metadata and provenance must not silently vanish.
-                    return url, "metadata"
-                converted = image.convert("RGBA" if alpha else "RGB")
-                candidates = [(raw, mime)]
-                if not alpha:
-                    jpg = io.BytesIO()
-                    converted.save(jpg, format="JPEG", quality=95, subsampling=0,
-                                   optimize=True, progressive=False)
-                    candidates.append((jpg.getvalue(), "image/jpeg"))
-                # Opaque screenshots usually benefit from JPEG immediately; avoid
-                # spending several seconds recompressing a PNG we will not send.
-                if alpha or min(len(x[0]) for x in candidates) > len(raw) * 0.8:
-                    png = io.BytesIO()
-                    converted.save(png, format="PNG", optimize=True)
-                    candidates.append((png.getvalue(), "image/png"))
-                data, out_mime = min(candidates, key=lambda item: len(item[0]))
-                if len(data) > len(raw) * 0.8:
-                    result = (url, "unchanged")
-                else:
-                    result = ("data:%s;base64,%s" % (
-                        out_mime, base64.b64encode(data).decode("ascii")), "optimized")
+        with Image.open(io.BytesIO(raw)) as image:
+            if (image.width * image.height > _MAX_PIXELS
+                    or image.width <= 0 or image.height <= 0):
+                return url, "too_many_pixels"
+            if getattr(image, "n_frames", 1) != 1:
+                return url, "animated"
+            # Fully decode before saving. Keep pixel dimensions and alpha.
+            image.load()
+            alpha = "A" in image.getbands() or "transparency" in image.info
+            if alpha:
+                alpha = image.convert("RGBA").getchannel("A").getextrema() != (255, 255)
+            # Orientation metadata must not be discarded without transforming pixels.
+            if image.getexif().get(274, 1) != 1:
+                return url, "orientation"
+            # Nontrivial colour profiles/high bit depth need colour-managed
+            # conversion. Do not silently reinterpret or quantize those inputs.
+            if image.info.get("icc_profile") or image.mode not in (
+                    "RGB", "RGBA", "L", "LA", "P", "1"):
+                return url, "colour_profile"
+            if (image.getexif() or getattr(image, "text", None)
+                    or any(k in image.info for k in ("gamma", "srgb", "chromaticity", "dpi", "aspect"))):
+                # Colour/rendering metadata and provenance must not silently vanish.
+                return url, "metadata"
+            converted = image.convert("RGBA" if alpha else "RGB")
+            candidates = [(raw, mime)]
+            if not alpha:
+                jpg = io.BytesIO()
+                converted.save(jpg, format="JPEG", quality=95, subsampling=0,
+                               optimize=True, progressive=False)
+                candidates.append((jpg.getvalue(), "image/jpeg"))
+            # Opaque screenshots usually benefit from JPEG immediately; avoid
+            # spending several seconds recompressing a PNG we will not send.
+            if alpha or min(len(x[0]) for x in candidates) > len(raw) * 0.8:
+                png = io.BytesIO()
+                converted.save(png, format="PNG", optimize=True)
+                candidates.append((png.getvalue(), "image/png"))
+            data, out_mime = min(candidates, key=lambda item: len(item[0]))
+            if len(data) > len(raw) * 0.8:
+                result = (url, "unchanged")
+            else:
+                result = ("data:%s;base64,%s" % (
+                    out_mime, base64.b64encode(data).decode("ascii")), "optimized")
+    except getattr(Image, "DecompressionBombError", ()):
+        return url, "too_many_pixels"
     except Exception:
         # Invalid/unsupported media is not silently deleted or replaced by text.
         return url, "decode_failed"

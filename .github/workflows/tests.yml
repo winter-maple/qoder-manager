@@ -111,7 +111,7 @@ jobs:
           python-version: "3.12"
       - name: Install pinned pywebview for WebView2 runtime DLLs
         shell: pwsh
-        run: python -m pip install "pywebview>=5.3,<6"
+        run: python -m pip install "pywebview==5.4"
       - name: Compile QoderManager.exe
         shell: pwsh
         run: |
@@ -140,28 +140,38 @@ jobs:
           set -euo pipefail
           SRC=$(grep -oP 'VERSION = "\K[^"]+' qoder_proxy.py | head -n1 || true)
           DESK=$(grep -oP 'AssemblyVersion\("\K[^"]+' windows/desktop/QoderManager.cs | head -n1 || true)
+          DESK_FILE=$(grep -oP 'AssemblyFileVersion\("\K[^"]+' windows/desktop/QoderManager.cs | head -n1 || true)
           MANIFEST=$(grep -oP 'assemblyIdentity\s+version="\K[^"]+' windows/desktop/QoderManager.manifest | head -n1 || true)
           SETUP_CS=$(grep -oP 'AssemblyVersion\("\K[^"]+' windows/installer/QoderManagerSetup.cs | head -n1 || true)
+          SETUP_FILE=$(grep -oP 'AssemblyFileVersion\("\K[^"]+' windows/installer/QoderManagerSetup.cs | head -n1 || true)
           SETUP_MAN=$(grep -oP 'assemblyIdentity\s+version="\K[^"]+' windows/installer/QoderManagerSetup.manifest | head -n1 || true)
           WEBVER=$(python3 -c 'import json; print(json.load(open("web/package.json"))["version"])')
-          echo "source: version=$SRC desktop=$DESK manifest=$MANIFEST setup=$SETUP_CS setup_manifest=$SETUP_MAN web=$WEBVER ref=$GITHUB_REF"
+          echo "source: version=$SRC desktop=$DESK/$DESK_FILE manifest=$MANIFEST setup=$SETUP_CS/$SETUP_FILE setup_manifest=$SETUP_MAN web=$WEBVER ref=$GITHUB_REF"
           if [ -z "$SRC" ]; then
             echo "::error::could not read VERSION from qoder_proxy.py"
             exit 1
           fi
-          if [ -n "$DESK" ] && [ "$DESK" != "${SRC}.0" ]; then
+          if [ -z "$DESK" ] || [ "$DESK" != "${SRC}.0" ]; then
             echo "::error::QoderManager.cs AssemblyVersion ($DESK) != ${SRC}.0"
             exit 1
           fi
-          if [ -n "$MANIFEST" ] && [ "$MANIFEST" != "${SRC}.0" ]; then
+          if [ -z "$DESK_FILE" ] || [ "$DESK_FILE" != "${SRC}.0" ]; then
+            echo "::error::QoderManager.cs AssemblyFileVersion ($DESK_FILE) != ${SRC}.0"
+            exit 1
+          fi
+          if [ -z "$MANIFEST" ] || [ "$MANIFEST" != "${SRC}.0" ]; then
             echo "::error::QoderManager.manifest version ($MANIFEST) != ${SRC}.0"
             exit 1
           fi
-          if [ -n "$SETUP_CS" ] && [ "$SETUP_CS" != "${SRC}.0" ]; then
+          if [ -z "$SETUP_CS" ] || [ "$SETUP_CS" != "${SRC}.0" ]; then
             echo "::error::QoderManagerSetup.cs AssemblyVersion ($SETUP_CS) != ${SRC}.0"
             exit 1
           fi
-          if [ -n "$SETUP_MAN" ] && [ "$SETUP_MAN" != "${SRC}.0" ]; then
+          if [ -z "$SETUP_FILE" ] || [ "$SETUP_FILE" != "${SRC}.0" ]; then
+            echo "::error::QoderManagerSetup.cs AssemblyFileVersion ($SETUP_FILE) != ${SRC}.0"
+            exit 1
+          fi
+          if [ -z "$SETUP_MAN" ] || [ "$SETUP_MAN" != "${SRC}.0" ]; then
             echo "::error::QoderManagerSetup.manifest version ($SETUP_MAN) != ${SRC}.0"
             exit 1
           fi

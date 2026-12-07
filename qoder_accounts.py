@@ -21,6 +21,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import sys
@@ -34,6 +35,7 @@ from pathlib import Path
 import uuid
 import weakref
 
+import qoder_net_policy
 from qoder_fingerprint import (derive_id, generate_request_id,
                                derive_machine_token, derive_machine_type,
                                vm_status)
@@ -66,6 +68,7 @@ CREDITS_PATHS = (
 )
 CREDITS_SOURCE_FILE = "credits-source.json"
 _CREDITS_PROBE_TTL = 6 * 3600
+_CREDITS_SOURCE_LOCK = threading.Lock()
 
 
 def credits_source_path(accounts_dir):
@@ -82,19 +85,29 @@ def load_credits_sources(accounts_dir):
 
 
 def save_credits_source(accounts_dir, realm, host, path, fields=None):
-    data = load_credits_sources(accounts_dir)
-    data[str(realm or "cn")] = {"host": host, "path": path,
-                                "fields": list(fields or []),
-                                "at": time.time()}
-    try:
-        os.makedirs(accounts_dir, exist_ok=True)
-        tmp = credits_source_path(accounts_dir) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, credits_source_path(accounts_dir))
-    except Exception:
-        pass
-    return data.get(str(realm or "cn"))
+    with _CREDITS_SOURCE_LOCK:
+        data = load_credits_sources(accounts_dir)
+        data[str(realm or "cn")] = {"host": host, "path": path,
+                                    "fields": list(fields or []),
+                                    "at": time.time()}
+        tmp = None
+        try:
+            os.makedirs(accounts_dir, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".credits-src-", suffix=".tmp",
+                                       dir=accounts_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, credits_source_path(accounts_dir))
+            tmp = None
+        except Exception:
+            pass
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return data.get(str(realm or "cn"))
 
 
 def _num_or_none(value):
@@ -1954,40 +1967,10 @@ def fold_daily_usage(log_path=None, day=None, max_lines=200000):
 # ---------------------------------------------------------------------------
 # 带重试的 HTTP JSON 工具
 # ---------------------------------------------------------------------------
-# 198.18.0.0/15 (RFC 2544 benchmarking) 与 fdfe:dcba:9876::/48 被 Clash/mihomo
-# 等本地代理用作 fake-IP DNS 段：开启透明代理的机器上所有公网域名都会解析到
-# 这些网段。命中它说明 DNS 已被本机代理接管、真实 IP 不可见，此时跳过解析级
-# 校验（名称级校验已完成）。
-_FAKEIP_NETS = [
-    ipaddress.ip_network("198.18.0.0/15"),
-    ipaddress.ip_network("2001:2::/48"),
-    ipaddress.ip_network("fdfe:dcba:9876::/48"),
-]
-# macOS 的 getaddrinfo 会把 fake-IP 以 IPv4-translated 形式（::ffff:0:c612:2d）
-# 一并返回；只认纯 IPv4 会让 all(...) 失败，于是所有公网域名都被误判成内网。
-_FAKEIP_V4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
-
-
-def _is_fake_ip(ip):
-    candidates = [ip]
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            candidates.append(ip.ipv4_mapped)
-        elif ip in _FAKEIP_V4_TRANSLATED:
-            candidates.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
-    return any(addr in net for addr in candidates for net in _FAKEIP_NETS)
-
-
-def _host_boundary_violation(ip, allow_local):
-    """True when the resolved/IP address must be refused."""
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if ip.is_loopback:
-        return not allow_local
-    if (ip.is_private or ip.is_reserved or ip.is_link_local
-            or ip.is_multicast or ip.is_unspecified or not ip.is_global):
-        return True
-    return False
+_FAKEIP_NETS = qoder_net_policy.FAKEIP_NETS
+_FAKEIP_V4_TRANSLATED = qoder_net_policy.FAKEIP_V4_TRANSLATED
+_is_fake_ip = qoder_net_policy.is_fake_ip
+_host_boundary_violation = qoder_net_policy.host_boundary_violation
 
 
 _ORIG_GETADDRINFO = socket.getaddrinfo
@@ -2283,58 +2266,17 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def validate_proxy_url(raw):
-    """校验账号级代理 URL，返回 (规范化值, 错误说明)。
-
-    合法取值：
-      - 空串 / None       -> ("", "")，继承全局环境变量代理
-      - "direct" / "none" -> ("direct", "")，显式直连（绕过全局环境变量代理）
-      - http://host:port（支持可选认证信息）
-    非法协议（含 https:// 与 socks5://，stdlib 无法先对代理建立 TLS，会导致
-    CONNECT 与代理凭据明文发送）、缺主机、非法端口、空白控制字符一律拒绝。
-    """
-    text = str(raw or "").strip()
-    if not text:
-        return "", ""
-    if text.lower() in ("direct", "none"):
-        return "direct", ""
-    if any(ch.isspace() or ord(ch) < 32 for ch in text):
-        return text, "proxy URL must not contain whitespace or control characters"
-    parsed = urllib.parse.urlsplit(text)
-    scheme = (parsed.scheme or "").lower()
-    if scheme == "https":
-        return text, ("unsupported proxy scheme 'https' (stdlib sends CONNECT and "
-                      "proxy credentials in cleartext before TLS; use http:// proxy instead)")
-    if scheme != "http":
-        return text, "unsupported proxy scheme %r (only http:// is supported)" % (scheme or "")
-    if not parsed.hostname:
-        return text, "proxy URL is missing hostname"
-    try:
-        port = parsed.port
-    except ValueError:
-        return text, "proxy URL has an invalid port"
-    if port is not None and not (1 <= port <= 65535):
-        return text, "proxy port out of range (1-65535)"
-    return text, ""
+    """校验账号级代理 URL，返回 (规范化值, 错误说明)。"""
+    return qoder_net_policy.validate_http_proxy_url(
+        raw, allow_direct=True, default_http_scheme=False, zh_errors=False
+    )
 
 
 def sanitize_proxy_url(raw):
     """脱敏代理 URL（隐藏密码与 query/path），用于日志和面板展示。"""
-    text = str(raw or "").strip()
-    if not text or text.lower() in ("direct", "none"):
-        return text.lower() if text else ""
-    try:
-        p = urllib.parse.urlsplit(text)
-        if not p.scheme or not p.hostname:
-            return "<invalid-proxy>"
-        host = ("[%s]" % p.hostname) if ":" in p.hostname else p.hostname
-        try:
-            port_part = (":%d" % p.port) if p.port else ""
-        except ValueError:
-            return "<invalid-proxy>"
-        auth = "***@" if (p.username is not None or p.password is not None) else ""
-        return "%s://%s%s%s" % (p.scheme.lower(), auth, host, port_part)
-    except Exception:
-        return "<invalid-proxy>"
+    return qoder_net_policy.mask_proxy_url(
+        raw, invalid_placeholder="<invalid-proxy>", allow_direct=True
+    )
 
 
 ENCRYPTED_ACCOUNT_FIELDS = ("accessToken", "refreshToken", "personalToken")
@@ -2342,8 +2284,7 @@ ENCRYPTED_ACCOUNT_FIELDS = ("accessToken", "refreshToken", "personalToken")
 
 def encrypt_accounts_enabled():
     """QD_ENCRYPT_ACCOUNTS=1 时，落盘 accounts/*.json 用 Windows DPAPI 加密凭证字段。"""
-    raw = str(os.environ.get("QD_ENCRYPT_ACCOUNTS") or "").strip().lower()
-    return raw in ("1", "on", "true", "yes", "enable", "enabled")
+    return qoder_net_policy.env_bool("QD_ENCRYPT_ACCOUNTS", default=False)
 
 
 _ACCOUNT_PROXY_CTX = threading.local()
@@ -2465,13 +2406,18 @@ def http_json(url, data=None, method=None, headers=None, timeout=30,
 # 导入一个 uid="settings" 的账号会写进 accounts/settings.json，把面板密码摘要与
 # API Key 列表整体覆盖（实测会导致默认密码 admin 重新可用、Key 全清）。
 RESERVED_ACCOUNT_UIDS = frozenset({
-"settings", "machine_identity", "usage", "usage-summary",
-"scheduler", "state", "models-cache", "max-output-limits",
+    "settings", "machine_identity", "usage", "usage-summary",
+    "scheduler", "state", "models-cache", "max-output-limits",
+    "agent-state", "credits-source", "account-order", "active_realm",
+    # Windows reserved device names (case-insensitive)
+    "con", "prn", "aux", "nul",
+    "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 })
 
 
 def is_reserved_account_uid(uid):
-    """该 uid 会不会撞上 accounts/ 里的系统文件（issue #131-4）。"""
+    """该 uid 会不会撞上 accounts/ 里的系统文件或 Windows 保留设备名（issue #131-4）。"""
     low = str(uid or "").strip().lower()
     if not low:
         return False
@@ -3548,11 +3494,22 @@ class Account(object):
                 body = exc.read().decode("utf-8", "replace")
             except Exception:
                 body = ""
+            dead = False
             with self._state_lock:
                 self.last_error = "refresh failed: HTTP %d %s" % (exc.code, body[:160])
                 if exc.code in (401, 403) and session_dead(body):
                     self.enabled = False
                     self.last_error = "session dead (TOKEN_EXPIRE): re-login required"
+                    dead = True
+            if dead:
+                with _SAVE_LOCK:
+                    if not getattr(self, "_superseded", False):
+                        target_dir = os.path.dirname(self.path) if self.path else ""
+                        if target_dir and os.path.exists(target_dir):
+                            try:
+                                self.save(target_dir)
+                            except Exception:
+                                pass
             return False
         except Exception as exc:
             with self._state_lock:
@@ -3912,8 +3869,10 @@ class Account(object):
             except Exception:
                 q2 = None
             if isinstance(q2, dict) and q2.get("showCampaign"):
-                log("campaigns: hidden list recovered with minimal machine headers "
-                    "(realm=%s)" % self.realm)
+                _identity_cache_log(
+                    "INFO",
+                    "campaigns: hidden list recovered with minimal machine headers (realm=%s)" % self.realm,
+                )
                 q, code, err = q2, 200, ""
         # 自愈条件必须与生产端同源：machine_identity_source 的合法值是
         # MACHINE_IDENTITY_NATIVE("runtime-info") 或 "derived"；"native" 仅为
@@ -4743,7 +4702,7 @@ class Account(object):
         # 「剩余」比官方少一块（现场：官方 1800+2000=3800，网关只显示 1800）。
         # 有构成时以构成为准重算主数字（不含共享池——组织级、单独去重）。
         _comp = [b for b in (self.credits.get("composition") or [])
-                 if b.get("kind") != "shared"]
+                 if b.get("kind") != "shared" and b.get("available", True)]
         if _comp:
             _r = sum(int(b.get("remain") or 0) for b in _comp)
             _u = sum(int(b.get("used") or 0) for b in _comp)
@@ -4841,18 +4800,35 @@ def token_family(acc):
     return "unknown"
 
 
+def _parse_rfc3339_epoch(raw):
+    """解析 RFC3339 时间戳为 UTC epoch 秒（无时区后缀默认按 UTC 解析）。"""
+    s = str(raw or "").strip()
+    if not s:
+        return 0
+    try:
+        iso = (s[:-1] + "+00:00") if s.endswith(("Z", "z")) else s
+        dt = datetime.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        pass
+    try:
+        dt = datetime.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return 0
+
+
 def _device_expiry(data):
     """deviceToken 响应的过期时间：expires_in(ms) / expires_at(RFC3339)，默认 30 天。"""
     if data.get("expires_in"):
         return int(time.time() + int(data["expires_in"]) / 1000)
     if data.get("expires_at"):
-        try:
-            import datetime
-            dt = datetime.datetime.strptime(str(data["expires_at"])[:19],
-                                             "%Y-%m-%dT%H:%M:%S")
-            return int(dt.timestamp())
-        except Exception:
-            pass
+        parsed = _parse_rfc3339_epoch(data["expires_at"])
+        if parsed > 0:
+            return parsed
     return int(time.time()) + 30 * 86400
 
 
@@ -4974,6 +4950,7 @@ class CreditsRefresher(object):
         self._parked = {}
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._state_lock = threading.Lock()
         self._thread = None
 
     # -- 生命周期 ---------------------------------------------------------
@@ -5100,6 +5077,7 @@ class CreditsUsageRefresher(object):
         self._fetcher = fetcher or (lambda acc: self._default_fetch(acc))
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._state_lock = threading.Lock()
         self._thread = None
 
     @staticmethod
@@ -5145,10 +5123,12 @@ class CreditsUsageRefresher(object):
         a = self._find(uid)
         if a is None or not a.enabled or not a.access_token:
             return False
-        if getattr(a, "credits_pending", False):
-            return False          # 已待刷新：本窗口内多次使用合并成一次
-        a.credits_pending = True
-        a.credits_refresh_state = "pending"
+        with self._state_lock:
+            a._credits_dirty_gen = int(getattr(a, "_credits_dirty_gen", 0) or 0) + 1
+            if getattr(a, "credits_pending", False):
+                return False          # 已待刷新：本窗口内多次使用合并成一次（代数已推进，避免在途刷新结束后误清）
+            a.credits_pending = True
+            a.credits_refresh_state = "pending"
         self._wake.set()
         return True
 
@@ -5157,11 +5137,12 @@ class CreditsUsageRefresher(object):
         a = self._find(uid)
         if a is None:
             return False
-        a.credits_pending = False
-        a.credits_refresh_state = "idle"
-        a.credits_refresh_error = ""
-        a.credits_refresh_failures = 0
-        a.credits_refresh_next = 0.0
+        with self._state_lock:
+            a.credits_pending = False
+            a.credits_refresh_state = "idle"
+            a.credits_refresh_error = ""
+            a.credits_refresh_failures = 0
+            a.credits_refresh_next = 0.0
         return True
 
     def due_accounts(self, now=None):
@@ -5169,11 +5150,14 @@ class CreditsUsageRefresher(object):
         now = time.time() if now is None else now
         out = []
         for a in _pool_accounts_snapshot(self.pool):
-            if not getattr(a, "credits_pending", False):
+            with self._state_lock:
+                pending = bool(getattr(a, "credits_pending", False))
+                next_at = float(getattr(a, "credits_refresh_next", 0) or 0)
+            if not pending:
                 continue
             if not a.enabled or not a.access_token:
                 continue
-            if float(getattr(a, "credits_refresh_next", 0) or 0) > now:
+            if next_at > now:
                 continue
             out.append(a)
             if len(out) >= _CREDITS_USAGE_MAX_PER_TICK:
@@ -5185,30 +5169,42 @@ class CreditsUsageRefresher(object):
         now = time.time() if now is None else now
         stats = {"refreshed": 0, "failed": 0}
         for a in self.due_accounts(now):
-            a.credits_refresh_state = "refreshing"
+            with self._state_lock:
+                gen_before = int(getattr(a, "_credits_dirty_gen", 0) or 0)
+                a.credits_refresh_state = "refreshing"
             try:
                 res = self._fetcher(a)
             except Exception as exc:
                 res = {"ok": False, "error": str(exc)}
             ok = bool(isinstance(res, dict) and res.get("ok"))
             if ok:
-                a.credits_pending = False
-                a.credits_refresh_state = "idle"
-                a.credits_refresh_error = ""
-                a.credits_refresh_failures = 0
-                a.credits_refresh_next = 0.0
+                need_wake = False
+                with self._state_lock:
+                    a.credits_refresh_error = ""
+                    a.credits_refresh_failures = 0
+                    a.credits_refresh_next = 0.0
+                    if int(getattr(a, "_credits_dirty_gen", 0) or 0) == gen_before:
+                        a.credits_pending = False
+                        a.credits_refresh_state = "idle"
+                    else:
+                        a.credits_pending = True
+                        a.credits_refresh_state = "pending"
+                        need_wake = True
+                if need_wake:
+                    self._wake.set()
                 stats["refreshed"] += 1
             else:
-                failures = int(getattr(a, "credits_refresh_failures", 0) or 0) + 1
-                a.credits_refresh_failures = failures
-                a.credits_refresh_state = "failed"
-                err = ""
-                if isinstance(res, dict):
-                    err = str(res.get("error") or "")
-                a.credits_refresh_error = err[:200]
-                delay = min(_CREDITS_USAGE_BACKOFF_MAX,
-                            _CREDITS_USAGE_BACKOFF_BASE * (2 ** (failures - 1)))
-                a.credits_refresh_next = time.time() + delay
+                with self._state_lock:
+                    failures = int(getattr(a, "credits_refresh_failures", 0) or 0) + 1
+                    a.credits_refresh_failures = failures
+                    a.credits_refresh_state = "failed"
+                    err = ""
+                    if isinstance(res, dict):
+                        err = str(res.get("error") or "")
+                    a.credits_refresh_error = err[:200]
+                    delay = min(_CREDITS_USAGE_BACKOFF_MAX,
+                                _CREDITS_USAGE_BACKOFF_BASE * (2 ** (failures - 1)))
+                    a.credits_refresh_next = time.time() + delay
                 stats["failed"] += 1
                 self._log("credits refresh failed for %s (try %d): %s - retry in %ds"
                           % (a.uid[:8], failures, err[:120], delay))
@@ -5248,7 +5244,8 @@ class AccountPool(object):
             for name in sorted(os.listdir(self.dir)):
                 if not name.endswith(".json"):
                     continue
-                if name in ("settings.json", "active_realm.json"):
+                stem = name[:-5]
+                if is_reserved_account_uid(stem):
                     continue
                 path = os.path.join(self.dir, name)
                 try:
@@ -5567,6 +5564,7 @@ class AccountPool(object):
             best_i, best_cur = 0, None
             for i, a in enumerate(candidates):
                 cur = state.get(a.uid, 0) + weights[i]
+                state[a.uid] = cur
                 if best_cur is None or cur > best_cur:
                     best_i, best_cur = i, cur
             winner = candidates[best_i]
@@ -5585,8 +5583,8 @@ class AccountPool(object):
                         if (not realm or a.realm == realm)
                         and (allowed_uids is None or a.uid in allowed_uids)]
         cands = [a for a in snapshot
-                 if a.uid not in exclude and a.ready(model=model)
-                 and a.in_expiring_window()]
+                 if a.uid not in exclude and a.in_expiring_window()
+                 and a.ready(model=model)]
         if not cands:
             return None
         return self._weighted_pick(cands)
@@ -5817,10 +5815,19 @@ class AccountPool(object):
             q["client_id"] = cfg["client_id"]
             q["machine_id"] = self._local_machine_id(realm, vpc)
         auth_url = cfg["website"] + "/device/selectAccounts?" + urllib.parse.urlencode(q)
-        state = "qd-%d" % time.time_ns()
+        state = "qd-" + secrets.token_urlsafe(16)
+        now = time.time()
         with self._lock:
+            expired = [k for k, v in self.logins.items()
+                       if now - float(v.get("created") or 0) > LOGIN_TTL_SECONDS]
+            for k in expired:
+                self.logins.pop(k, None)
+            while len(self.logins) >= 128:
+                oldest = min(self.logins.items(),
+                             key=lambda kv: float(kv[1].get("created") or 0))[0]
+                self.logins.pop(oldest, None)
             self.logins[state] = {
-                "created": time.time(),
+                "created": now,
                 "verifier": verifier,
                 "nonce": nonce,
                 "region": realm,
@@ -5831,7 +5838,7 @@ class AccountPool(object):
         return {"state": state, "authUrl": auth_url, "realm": realm,
                 "platform": platform, "vpcEndpoint": cfg.get("vpc_instance", "")}
 
-    def poll_login(self, state):
+    def poll_login(self, state, expected_uid=None):
         state = str(state or "").strip()
         with self._lock:
             info = self.logins.get(state)
@@ -5923,9 +5930,18 @@ class AccountPool(object):
             "organizationId": org_id,
             "organizationName": org_name,
         })
+        want_uid = str(expected_uid or "").strip()
         with self._lock:
             if self.logins.get(state) is not info:
                 return {"status": "cancelled", "message": "login was cancelled"}
+            if want_uid and account.uid != want_uid:
+                self.logins.pop(state, None)
+                return {
+                    "status": "account_mismatch",
+                    "expected_uid": want_uid,
+                    "got_uid": account.uid,
+                    "account": account.public(),
+                }
             self.add(account)
             self.logins.pop(state, None)
         return {"status": "ok", "account": account.public()}
@@ -6115,14 +6131,8 @@ def scan_desktop_credentials():
             item["readable"] = True
             exp = normalize_epoch(data.get("expiresAt")) or 0
             if not exp and data.get("token"):
-                # expiresAt 是 RFC3339 -> normalize_epoch 处理不了，单独解析
-                try:
-                    import datetime
-                    exp = int(datetime.datetime.strptime(
-                        str(data["expiresAt"])[:19], "%Y-%m-%dT%H:%M:%S"
-                    ).timestamp())
-                except Exception:
-                    exp = 0
+                # expiresAt 是 RFC3339 -> normalize_epoch 处理不了，单独按 UTC 解析
+                exp = _parse_rfc3339_epoch(data.get("expiresAt"))
             token_prefix = str(data.get("token") or "")[:3]
             item.update({
                 "valid": token_prefix == "dt-" or bool(data.get("refreshToken")),
@@ -6267,13 +6277,7 @@ def _import_desktop_file(path, target_realm, kind, imported_vpc, *, custom=False
                      or user.get("organizationId") or "")
         org_name = str(user.get("organization_name")
                        or user.get("organizationName") or "")
-        try:
-            import datetime
-            exp = int(datetime.datetime.strptime(
-                str(data.get("expiresAt") or "")[:19], "%Y-%m-%dT%H:%M:%S"
-            ).timestamp())
-        except Exception:
-            exp = 0
+        exp = normalize_epoch(data.get("expiresAt")) or _parse_rfc3339_epoch(data.get("expiresAt"))
     else:
         auth_dir = os.path.dirname(path)
         machine_key = ""

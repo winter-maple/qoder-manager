@@ -217,7 +217,80 @@ def scope_uids(accounts, ids=None, groups=None):
     return {a.uid for a in accounts if a.uid in ids or getattr(a, "group", "") in groups}
 
 
-def resolve(directory, accounts, model, key=None, explicit_realm=None, config=None):
+def _model_candidates(model, realm=None, extra_names=None):
+    """Expand a requested model to canonical catalog keys/display names/aliases.
+
+    Security invariant: when a model resolves to a known catalog key (including
+    via provider prefix stripping such as ``qwen/deepseek-v4-pro``), only the
+    resolved key's canonical names/aliases are returned so an attacker cannot
+    spoof a routing prefix to enter a privileged group.
+    """
+    raw = str(model or "").strip()
+    names = []
+    seen = set()
+
+    def _add(val):
+        s = str(val or "").strip().lower()
+        if s and s not in seen:
+            seen.add(s)
+            names.append(s)
+
+    if extra_names:
+        for item in extra_names:
+            _add(item)
+
+    if not raw:
+        return names or [""]
+
+    try:
+        import qoder_catalog
+    except Exception:
+        if not names:
+            _add(raw)
+        return names or [""]
+
+    key = qoder_catalog.resolve_upstream_key(raw, realm=realm)
+    known = bool(
+        key and (
+            qoder_catalog.is_known_upstream_key(key, realm)
+            or qoder_catalog.is_known_upstream_key(key)
+        )
+    )
+    if not known and "/" in raw:
+        tail = raw.rsplit("/", 1)[-1].strip()
+        if tail:
+            key2 = qoder_catalog.resolve_upstream_key(tail, realm=realm)
+            if key2 and (
+                qoder_catalog.is_known_upstream_key(key2, realm)
+                or qoder_catalog.is_known_upstream_key(key2)
+            ):
+                key = key2
+                known = True
+
+    if known:
+        _add(key)
+        realms = (realm,) if realm in ("cn", "intl") else ("cn", "intl")
+        for r in realms:
+            for entry in qoder_catalog.models_for_realm(r):
+                if entry.get("key") == key:
+                    for field in ("id", "name", "display_name"):
+                        _add(entry.get(field))
+            dnames = qoder_catalog.display_names(r) or {}
+            if key in dnames:
+                _add(dnames[key])
+        for ak, av in qoder_catalog.MODEL_ALIASES.items():
+            if av == key:
+                _add(ak)
+        for live_name, live_key in (qoder_catalog.live_display_names() or {}).items():
+            if live_key == key:
+                _add(live_name)
+    elif not names:
+        _add(raw)
+
+    return names or [raw.lower()]
+
+
+def resolve(directory, accounts, model, key=None, explicit_realm=None, config=None, model_names=None):
     key = key or {}
     config = load_config(directory, _shared=True) if config is None else config
     key_realm = key.get("realm") or ""
@@ -225,9 +298,11 @@ def resolve(directory, accounts, model, key=None, explicit_realm=None, config=No
         raise ValueError("API Key realm conflicts with requested realm")
     forced = key_realm or explicit_realm or ""
     allowed = scope_uids(accounts, key.get("account_ids"), key.get("account_groups"))
+    candidates = _model_candidates(model, realm=forced or None, extra_names=model_names)
     matched = None
     for rule in config["rules"]:
-        if not rule["enabled"] or not fnmatch.fnmatchcase(str(model).lower(), rule["model"].lower()):
+        pattern = str(rule["model"] or "").lower()
+        if not rule["enabled"] or not any(fnmatch.fnmatchcase(c, pattern) for c in candidates):
             continue
         if rule["key_ids"] and str(key.get("id") or "") not in rule["key_ids"]:
             continue
@@ -254,21 +329,33 @@ def resolve(directory, accounts, model, key=None, explicit_realm=None, config=No
             "scope_id": str(directory)+":"+str(key.get("id") or "")+":"+(matched or {}).get("id", "")}
 
 
-def _ready(account, model):
-    return bool(account and account.enabled and account.access_token and account.ready(model=model))
+def _ready(account, model, allow_refresh=True):
+    if not (account and account.enabled and account.access_token):
+        return False
+    try:
+        return bool(account.ready(model=model, allow_refresh=allow_refresh))
+    except TypeError:
+        return bool(account.ready(model=model))
 
 
 def candidates(pool, decision, realm, model, exclude=None):
     allowed, excluded = decision.get("allowed_uids"), set(exclude or [])
-    ready = {a.uid: a for a in list(pool.accounts) if a.realm == realm
-             and a.uid not in excluded and (allowed is None or a.uid in allowed)
-             and _ready(a, model)}
+    eligible = {a.uid: a for a in list(pool.accounts) if a.realm == realm
+                and a.uid not in excluded and (allowed is None or a.uid in allowed)}
     tiers = decision.get("tiers") or []
     if not tiers:
-        return list(ready.values()), None
+        return [a for a in eligible.values() if _ready(a, model)], None
+    # 按层惰性求值：高优层有可用账号时，不对备用层调用 _ready()（避免触发备用号 token 刷新）。
     for tier in tiers:
-        rows = [ready[uid] for uid in tier["accounts"] if uid in ready
-                and (decision["strategy"] != "weighted-round-robin" or tier["weights"].get(uid, 1) > 0)]
+        rows = []
+        for uid in tier["accounts"]:
+            acc = eligible.get(uid)
+            if acc is None:
+                continue
+            if decision["strategy"] == "weighted-round-robin" and tier["weights"].get(uid, 1) <= 0:
+                continue
+            if _ready(acc, model):
+                rows.append(acc)
         if rows:
             return rows, tier
     return [], None
@@ -338,7 +425,7 @@ def preview(directory, accounts, model, key=None, realm=None, config=None, fallb
                 continue
             allowed = (scope is None or uid in scope) and (not decision["realm"] or a.realm == decision["realm"])
             weight = tier.get("weights", {}).get(uid, 1)
-            ready = allowed and _ready(a, model) and (decision["strategy"] != "weighted-round-robin" or weight > 0)
+            ready = allowed and _ready(a, model, allow_refresh=False) and (decision["strategy"] != "weighted-round-robin" or weight > 0)
             members.append({"uid": uid, "nickname": a.nickname, "group": getattr(a, "group", ""),
                             "realm": a.realm, "ready": bool(ready), "allowed": bool(allowed), "weight": weight})
         serving = any(m["ready"] for m in members)

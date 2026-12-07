@@ -24,6 +24,24 @@ umid/
 
 # 本地调试环境（含 PAT 的 .env 绝不进构建上下文）
 .env
+.env.*
 .venv/
+venv/
 _tmp_*
 .tmp_*
+
+# 前端本地构建产物与宿主机 node_modules（防止 COPY web/ ./ 覆盖 Alpine 容器依赖）
+web/node_modules/
+web/.next/
+web/out/
+web/*.tsbuildinfo
+
+# 发布包、Windows 桌面端与测试文件（绝不进镜像构建上下文）
+dist/
+desktop-runtime/
+desktop-data/
+backups/
+tests/
+*.exe
+*.log
+*.pid

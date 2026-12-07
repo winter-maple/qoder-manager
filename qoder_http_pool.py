@@ -25,17 +25,18 @@ import urllib.parse
 import urllib.request
 
 _ENV_OFF = frozenset(("0", "off", "false", "no", "disable", "disabled"))
-_STALE_EXC = (
+_STALE_CLOSE_EXC = (
     http.client.RemoteDisconnected,
     http.client.BadStatusLine,
     http.client.CannotSendRequest,
     http.client.ResponseNotReady,
     ssl.SSLEOFError,
-    TimeoutError,
     BrokenPipeError,
     ConnectionResetError,
     ConnectionAbortedError,
 )
+_STALE_EXC = _STALE_CLOSE_EXC + (TimeoutError,)
+_IDEMPOTENT_METHODS = frozenset(("GET", "HEAD", "OPTIONS"))
 
 
 def pool_enabled():
@@ -77,6 +78,26 @@ class PooledHTTPResponse(object):
     def mark_done(self):
         """标记应用层已读到逻辑终止帧（如 SSE `[DONE]`），关闭时允许短暂排空尾部帧以复用连接。"""
         self._done_hint = True
+
+    def abort(self):
+        """Force-abort an active/stalled response without calling drain_eof() across threads."""
+        self._broken = True
+        conn = self._conn
+        sock = getattr(conn, "sock", None) if conn is not None else None
+        if sock is not None:
+            try:
+                sock.shutdown(2)  # SHUT_RDWR
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+        try:
+            if not self._resp.isclosed():
+                self._resp.close()
+        except Exception:
+            pass
 
     def drain_eof(self, max_bytes=8192, timeout=0.35):
         """有上限排空响应残留尾部（如 SSE `[DONE]` 后的 `event:finish` 与 chunked 0 块）。
@@ -480,7 +501,16 @@ class UpstreamHTTPPool(object):
             hdrs["Content-Length"] = str(len(body))
 
         for attempt in range(2):
-            conn, reused, gen = self._checkout_with_gen(key)
+            if attempt == 0:
+                conn, reused, gen = self._checkout_with_gen(key)
+            else:
+                # Retry after a stale socket MUST open a brand-new connection
+                # instead of popping another potentially stale socket from the pool.
+                conn = None
+                reused = False
+                with self._lock:
+                    gen = self._key_gen_locked(key)
+                    self._stats["misses"] += 1
             if conn is None:
                 conn, abs_target, proxy_auth = self._make_conn(
                     scheme, host, port, proxy_url, timeout)
@@ -501,9 +531,18 @@ class UpstreamHTTPPool(object):
             try:
                 conn.request(method, req_target, body=body, headers=send_hdrs)
                 resp = conn.getresponse()
-            except _STALE_EXC as exc:
+            except _STALE_CLOSE_EXC as exc:
                 self._discard(conn)
                 if reused and attempt == 0:
+                    with self._lock:
+                        self._stats["stale_retries"] += 1
+                    continue
+                raise urllib.error.URLError(exc) from exc
+            except TimeoutError as exc:
+                self._discard(conn)
+                # Never transparently replay non-idempotent requests (e.g. POST inference)
+                # after a response timeout: the upstream may have already accepted and billed it.
+                if reused and attempt == 0 and method in _IDEMPOTENT_METHODS:
                     with self._lock:
                         self._stats["stale_retries"] += 1
                     continue

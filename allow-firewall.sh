@@ -13,6 +13,17 @@ set -u
 
 PORT="${1:-8790}"
 
+case "$PORT" in
+    ''|*[!0-9]*)
+        echo "[ERROR] invalid port: $PORT (expected integer 1..65535)"
+        exit 1
+        ;;
+esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    echo "[ERROR] invalid port: $PORT (expected integer 1..65535)"
+    exit 1
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
     echo "[ERROR] root is required to change firewall rules."
     echo "        re-run as:  sudo $0 $PORT"
@@ -32,7 +43,10 @@ echo
 done_any=""
 
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "^Status: active"; then
-    ufw allow "$PORT"/tcp
+    if ! ufw allow "$PORT"/tcp; then
+        echo "[ERROR] ufw failed to add allow rule for TCP $PORT."
+        exit 1
+    fi
     done_any="ufw"
     echo
     echo "Added with ufw. To remove it later:"
@@ -40,8 +54,10 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "^Status:
 
 elif command -v firewall-cmd >/dev/null 2>&1 \
      && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --permanent --add-port="$PORT"/tcp
-    firewall-cmd --reload
+    if ! firewall-cmd --permanent --add-port="$PORT"/tcp || ! firewall-cmd --reload; then
+        echo "[ERROR] firewalld failed to add or reload rule for TCP $PORT."
+        exit 1
+    fi
     done_any="firewalld"
     echo
     echo "Added with firewalld. To remove it later:"
@@ -52,7 +68,10 @@ elif command -v firewall-cmd >/dev/null 2>&1 \
 # rule to a non-existent chain would fail with a cryptic error.
 elif command -v nft >/dev/null 2>&1 \
      && nft list chain inet filter input >/dev/null 2>&1; then
-    nft add rule inet filter input tcp dport "$PORT" accept
+    if ! nft add rule inet filter input tcp dport "$PORT" accept; then
+        echo "[ERROR] nftables failed to add rule for TCP $PORT."
+        exit 1
+    fi
     done_any="nftables"
     echo
     echo "Added with nftables (not persistent across reboot). To remove it later:"
@@ -64,7 +83,10 @@ elif command -v iptables >/dev/null 2>&1; then
     if iptables -C INPUT -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null; then
         echo "Rule already present - nothing to do."
     else
-        iptables -I INPUT -p tcp --dport "$PORT" -j ACCEPT
+        if ! iptables -I INPUT -p tcp --dport "$PORT" -j ACCEPT; then
+            echo "[ERROR] iptables failed to add rule for TCP $PORT."
+            exit 1
+        fi
     fi
     done_any="iptables"
     echo

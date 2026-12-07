@@ -19,6 +19,16 @@ fi
 
 PORT="${1:-8790}"
 KEY="${2:-}"
+case "$PORT" in
+    ''|*[!0-9]*)
+        echo "[ERROR] invalid port: $PORT (expected integer 1..65535)"
+        exit 1
+        ;;
+esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    echo "[ERROR] invalid port: $PORT (expected integer 1..65535)"
+    exit 1
+fi
 SRC="${BASH_SOURCE[0]:-$0}"
 HERE="$(cd -- "$(dirname -- "$SRC")" && pwd)"
 SCRIPT="$HERE/qoder_proxy.py"
@@ -103,14 +113,15 @@ echo "  Keep this terminal open. Ctrl+C stops the server."
 echo "==========================================================="
 echo
 
-# Pass --api-key only when the user supplied one; otherwise the gateway
-# mints a random key on first run and prints it below.
+# Pass the API key via environment variable rather than --api-key CLI args
+# so it is never exposed in `ps` output; when omitted, the gateway mints a
+# random key on first run and prints it below.
 #
 # exec (not a child process) so the server's lifetime is exactly this
 # terminal's: Ctrl+C or closing the terminal stops it, and killing the
 # launcher can never leave an orphan holding the port.
 if [ -n "$KEY" ]; then
-    exec "$PYEXE" "$SCRIPT" --port "$PORT" --lan --api-key "$KEY"
+    API_KEY="$KEY" exec "$PYEXE" "$SCRIPT" --port "$PORT" --lan
 else
     exec "$PYEXE" "$SCRIPT" --port "$PORT" --lan
 fi

@@ -14,9 +14,10 @@ Qoder 上游只认 function 类型，这类声明此前被直接丢弃（#63）�
   · 引擎链轮换 + TTL 缓存 + single-flight + 冷却，避免被限流。
 """
 import copy
-import ipaddress
-import http.client
 import html
+import http.client
+import io
+import ipaddress
 import json
 import os
 import re
@@ -26,6 +27,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+import qoder_net_policy
 
 WEB_SEARCH_NAME = "web_search"
 WEB_FETCH_NAME = "web_fetch"
@@ -115,15 +118,8 @@ _MAX_REDIRECTS = 5
 
 
 def _ip_is_public(ip):
-    """是否**全球可路由单播**地址（issue #131-6）。"""
-    try:
-        addr = ipaddress.ip_address(str(ip or "").strip().strip("[]"))
-    except Exception:
-        return False
-    # is_global 已排除 私网/环回/链路本地/保留/基准测试网段/CGNAT（100.64/10）；
-    # 组播与未指定地址在部分版本里 is_global 仍为 True，显式再挡一次。
-    return bool(addr.is_global and not addr.is_multicast
-                and not addr.is_unspecified and not addr.is_reserved)
+    """是否**全球可路由单播**地址（issue #131-6，委托 qoder_net_policy 统一判定）。"""
+    return qoder_net_policy.ip_is_public(ip)
 
 
 def _resolve_public_ip(host):
@@ -301,6 +297,9 @@ def _pinned_open(url, data=None, headers=None, max_bytes=MAX_BODY_BYTES):
             current = urllib.parse.urljoin(current, nxt)
             data = None if status in (301, 302, 303) else data
             continue
+        if status >= 400:
+            raise urllib.error.HTTPError(
+                current, status, "HTTP %d" % status, hdrs, io.BytesIO(body))
         return _PinnedResponse(status, hdrs, body, current)
     raise ValueError("too many redirects")
 
@@ -321,7 +320,8 @@ def _clean(text):
 
 def _search_duckduckgo(query, n):
     body = urllib.parse.urlencode({"q": query}).encode("utf-8")
-    with _open("https://html.duckduckgo.com/html/", data=body) as resp:
+    with _open("https://html.duckduckgo.com/html/", data=body,
+               headers={"Content-Type": "application/x-www-form-urlencoded"}) as resp:
         page = resp.read(MAX_BODY_BYTES).decode("utf-8", "replace")
     out = []
     for m in re.finditer(

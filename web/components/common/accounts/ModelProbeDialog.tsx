@@ -1,6 +1,6 @@
 'use client';
 
-import {useMemo, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {CheckCheck, Loader2, ScanSearch, TriangleAlert, X} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import {
@@ -83,6 +83,18 @@ export function ModelProbeDialog({
   const [completed, setCompleted] = useState(0);
   const [stopping, setStopping] = useState(false);
   const stopRequested = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopRequested.current = true;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
 
   const catalog = useAsyncAll({catalog: () => modelApi.catalog(realm)}, [realm]);
   const models = catalog.values.catalog?.models ?? [];
@@ -121,8 +133,11 @@ export function ModelProbeDialog({
     };
     try {
       for (const batch of batches) {
-        if (stopRequested.current) break;
-        const r = await accountApi.probeModels(batch.accounts, batch.models, upstreamId);
+        if (stopRequested.current || !mountedRef.current) break;
+        const ac = new AbortController();
+        abortRef.current = ac;
+        const r = await accountApi.probeModels(batch.accounts, batch.models, upstreamId, ac.signal);
+        if (!mountedRef.current) return;
         merged.results.push(...r.results);
         merged.requests += r.requests;
         for (const status of STATUS_ORDER) merged.summary[status] += r.summary[status] ?? 0;
@@ -131,10 +146,17 @@ export function ModelProbeDialog({
         onFinished?.();
       }
     } catch (e) {
-      setError(errText(e));
+      const code = (e as {code?: string; name?: string})?.code;
+      const name = (e as {name?: string})?.name;
+      if (mountedRef.current && !stopRequested.current && code !== 'ERR_CANCELED' && name !== 'AbortError' && name !== 'CanceledError') {
+        setError(errText(e));
+      }
     } finally {
-      setBusy(false);
-      setStopping(false);
+      abortRef.current = null;
+      if (mountedRef.current) {
+        setBusy(false);
+        setStopping(false);
+      }
     }
   }
 
@@ -324,8 +346,13 @@ export function ModelProbeDialog({
         <DialogFooter className="shrink-0 pt-2">
           <Button variant="ghost" size="sm" className="rounded-full"
                   disabled={stopping} onClick={() => {
-                    if (busy) { stopRequested.current = true; setStopping(true); }
-                    else onOpenChange(false);
+                    if (busy) {
+                      stopRequested.current = true;
+                      setStopping(true);
+                      abortRef.current?.abort();
+                    } else {
+                      onOpenChange(false);
+                    }
                   }}>
             {busy ? t(stopping ? 'accounts.probeStopping' : 'accounts.probeStop') : t('common.cancel')}
           </Button>

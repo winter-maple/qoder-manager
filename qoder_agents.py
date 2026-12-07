@@ -30,13 +30,15 @@ import os
 import re
 import shutil
 import sys
-import time
 import tempfile
+import threading
+import time
 try:
     import tomllib
 except ImportError:
     tomllib = None
 import urllib.error
+import urllib.parse
 import urllib.request
 
 PROVIDER_ID = "qoder-proxy"
@@ -44,6 +46,7 @@ PROVIDER_NAME = "Qoder Gateway"
 CREDENTIAL_REF = "QODER_PROXY_API_KEY"
 BACKUP_KEEP = 10
 MAX_EDIT_BYTES = 8 * 1024 * 1024   # 8MB：单文件超过即拒绝编辑
+_STATE_LOCK = threading.Lock()
 
 
 class AgentConfigError(Exception):
@@ -94,14 +97,28 @@ def _atomic_write_text(path, text):
 
 def _atomic_write_bytes(path, data):
     directory = os.path.dirname(os.path.abspath(path))
+    tmp = None
     try:
         os.makedirs(directory, exist_ok=True)
-        tmp = path + ".qagent.tmp"
-        with open(tmp, "wb") as fh:
+        fd, tmp = tempfile.mkstemp(prefix=".qagent-", suffix=".tmp",
+                                   dir=directory)
+        with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
         os.replace(tmp, path)
+        tmp = None
     except OSError as exc:
         raise AgentConfigError("cannot write %s: %s" % (path, exc))
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _prune_empty_parents(path, home=None):
@@ -1179,128 +1196,150 @@ def integrate(accounts_dir, client_id, base_url, api_key, model=None,
     （restore 永远回到**第一次接入前**）。多文件客户端两阶段写入：
     任一文件失败，已写文件整体回滚。
     """
-    built = plan(client_id, base_url, api_key, model=model, models=models,
-                 home=home)
-    state = _load_state(accounts_dir)
-    record = state.get(client_id) or {}
-    previous_files = {entry.get("path"): entry
-                      for entry in record.get("files") or []
-                      if isinstance(entry, dict)}
-    # Phase 1：先备份，后动手。
-    staged = []
-    rollback_bytes = {}
-    for entry in built["files"]:
-        path, content, existed = entry["path"], entry["content"], entry["existed"]
-        rollback_bytes[path] = _read_bytes(path) if os.path.exists(path) else None
-        prior = previous_files.get(path)
-        if prior is not None and not prior.get("existed") and existed:
-            # 上次 apply 我们建的文件：仍是原样就还是「我们的」，restore 删它
-            # 而不是复活我们写的字节（可能含 Key）；被手改过才算用户的文件。
-            try:
-                if _sha256_bytes(_read_bytes(path)) == prior.get("sha256"):
-                    existed = False
-            except AgentConfigError:
-                pass
-        backup = None
-        if existed and prior and prior.get("backup"):
-            backup = prior.get("backup")
-        elif existed:
-            backup = _backup_file(accounts_dir, client_id, path,
-                                  _read_bytes(path))
-        staged.append((path, content, existed, backup))
+    with _STATE_LOCK:
+        built = plan(client_id, base_url, api_key, model=model, models=models,
+                     home=home)
+        state = _load_state(accounts_dir)
+        record = state.get(client_id) or {}
+        previous_files = {entry.get("path"): entry
+                          for entry in record.get("files") or []
+                          if isinstance(entry, dict)}
+        # Phase 1：先备份，后动手。
+        staged = []
+        rollback_bytes = {}
+        for entry in built["files"]:
+            path, content, existed = entry["path"], entry["content"], entry["existed"]
+            rollback_bytes[path] = _read_bytes(path) if os.path.exists(path) else None
+            prior = previous_files.get(path)
+            if prior is not None and not prior.get("existed") and existed:
+                # 上次 apply 我们建的文件：仍是原样就还是「我们的」，restore 删它
+                # 而不是复活我们写的字节（可能含 Key）；被手改过才算用户的文件。
+                try:
+                    if _sha256_bytes(_read_bytes(path)) == prior.get("sha256"):
+                        existed = False
+                except AgentConfigError:
+                    pass
+            backup = None
+            if existed and prior and prior.get("backup"):
+                backup = prior.get("backup")
+            elif existed:
+                backup = _backup_file(accounts_dir, client_id, path,
+                                      _read_bytes(path))
+            staged.append((path, content, existed, backup))
 
-    # Phase 2：事务式写入；失败回滚已写的。
-    written = []
-    entries = []
-    try:
-        for path, content, existed, backup in staged:
-            _atomic_write_text(path, content)
-            written.append((path, existed, backup))
-            entries.append({
-                "path": path,
-                "existed": existed,
-                "backup": backup,
-                "sha256": _sha256_bytes(content.encode("utf-8")),
-                "bytes": len(content.encode("utf-8")),
-            })
-    except Exception as exc:
-        for w_path, w_existed, w_backup in reversed(written):
-            try:
-                if rollback_bytes[w_path] is not None:
-                    _atomic_write_bytes(w_path, rollback_bytes[w_path])
-                elif os.path.exists(w_path):
-                    os.unlink(w_path)
-            except Exception:
-                pass
-        raise AgentConfigError("failed to write %s files: %s" % (client_id, exc))
+        # Phase 2：事务式写入；失败回滚已写的。
+        written = []
+        entries = []
+        try:
+            for path, content, existed, backup in staged:
+                _atomic_write_text(path, content)
+                written.append((path, existed, backup))
+                entries.append({
+                    "path": path,
+                    "existed": existed,
+                    "backup": backup,
+                    "sha256": _sha256_bytes(content.encode("utf-8")),
+                    "bytes": len(content.encode("utf-8")),
+                })
+        except Exception as exc:
+            for w_path, w_existed, w_backup in reversed(written):
+                try:
+                    if rollback_bytes[w_path] is not None:
+                        _atomic_write_bytes(w_path, rollback_bytes[w_path])
+                    elif os.path.exists(w_path):
+                        os.unlink(w_path)
+                except Exception:
+                    pass
+            raise AgentConfigError("failed to write %s files: %s" % (client_id, exc))
 
-    state[client_id] = {
-        "applied_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "base_url": built["base_url"],
-        "model": built["model"],
-        "files": entries,
-    }
-    _save_state(accounts_dir, state)
-    return {
-        "client": client_id,
-        "label": built["label"],
-        "applied_at": state[client_id]["applied_at"],
-        "base_url": built["base_url"],
-        "model": built["model"],
-        "files": entries,
-    }
+        state[client_id] = {
+            "applied_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "base_url": built["base_url"],
+            "model": built["model"],
+            "files": entries,
+        }
+        _save_state(accounts_dir, state)
+        return {
+            "client": client_id,
+            "label": built["label"],
+            "applied_at": state[client_id]["applied_at"],
+            "base_url": built["base_url"],
+            "model": built["model"],
+            "files": entries,
+        }
 
 
 def restore(accounts_dir, client_id, home=None):
     """撤销 integrate()：byte-exact 放回原件；我们建的文件删除。"""
     client = _client(client_id)
     home = _resolve_home(home)
-    state = _load_state(accounts_dir)
-    record = state.get(client_id)
-    if not isinstance(record, dict) or not record.get("files"):
+    with _STATE_LOCK:
+        state = _load_state(accounts_dir)
+        record = state.get(client_id)
+        if not isinstance(record, dict) or not record.get("files"):
+            raise AgentConfigError(
+                "%s has no recorded integration to restore" % client["label"])
+        restored = []
+        for entry in record.get("files") or []:
+            path = entry.get("path")
+            if not path:
+                continue
+            if entry.get("existed") and entry.get("backup"):
+                backup = entry["backup"]
+                if not os.path.exists(backup):
+                    raise AgentConfigError(
+                        "backup missing for %s: %s" % (path, backup))
+                _atomic_write_bytes(path, _read_bytes(backup))
+                restored.append({"path": path, "action": "restored"})
+            else:
+                try:
+                    os.remove(path)
+                    restored.append({"path": path, "action": "deleted"})
+                except FileNotFoundError:
+                    restored.append({"path": path, "action": "already-absent"})
+                _prune_empty_parents(path, home)
+        state.pop(client_id, None)
+        _save_state(accounts_dir, state)
+        return {
+            "client": client_id,
+            "label": client["label"],
+            "restored": restored,
+        }
+
+
+_MAX_GATEWAY_MODELS_BYTES = 2 * 1024 * 1024
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects so Bearer API keys cannot leak to third-party hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise AgentConfigError(
-            "%s has no recorded integration to restore" % client["label"])
-    restored = []
-    for entry in record.get("files") or []:
-        path = entry.get("path")
-        if not path:
-            continue
-        if entry.get("existed") and entry.get("backup"):
-            backup = entry["backup"]
-            if not os.path.exists(backup):
-                raise AgentConfigError(
-                    "backup missing for %s: %s" % (path, backup))
-            _atomic_write_bytes(path, _read_bytes(backup))
-            restored.append({"path": path, "action": "restored"})
-        else:
-            try:
-                os.remove(path)
-                restored.append({"path": path, "action": "deleted"})
-            except FileNotFoundError:
-                restored.append({"path": path, "action": "already-absent"})
-            _prune_empty_parents(path, home)
-    state.pop(client_id, None)
-    _save_state(accounts_dir, state)
-    return {
-        "client": client_id,
-        "label": client["label"],
-        "restored": restored,
-    }
+            "gateway /v1/models returned unexpected redirect (HTTP %s)" % code)
 
 
 def fetch_models_from_gateway(base_url, api_key, timeout=10):
     """网关模型清单（顺带验证 Key：401 = Key 被拒）。"""
     base = str(base_url or "").strip().rstrip("/")
-    if not re.match(r"^https?://", base):
+    if not base or any(ord(c) < 32 or ord(c) == 127 for c in base):
+        raise AgentConfigError("base_url contains invalid control characters")
+    parsed = urllib.parse.urlsplit(base)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise AgentConfigError("base_url must start with http:// or https://")
     if base.endswith("/v1"):
         base = base[:-3]
     request = urllib.request.Request(
         base + "/v1/models",
         headers={"Authorization": "Bearer " + str(api_key or "")})
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(_MAX_GATEWAY_MODELS_BYTES + 1)
+            if len(raw) > _MAX_GATEWAY_MODELS_BYTES:
+                raise AgentConfigError("gateway /v1/models response exceeds 2 MB limit")
+            payload = json.loads(raw.decode("utf-8"))
+    except AgentConfigError:
+        raise
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
             raise AgentConfigError(
@@ -1371,8 +1410,20 @@ def main(argv=None):
             print("%-12s %-28s %s" % (c["id"], mark, c["label"]))
         return 0
     if cmd in ("plan", "apply", "restore"):
-        args = dict(zip(argv[1::2], argv[2::2]))
-        client_id = args.get("--client")
+        import argparse
+        ap = argparse.ArgumentParser(prog="qoder_agents.py %s" % cmd, add_help=False)
+        ap.add_argument("--client", default=None)
+        ap.add_argument("--base-url", dest="base_url", default=None)
+        ap.add_argument("--key", default=None)
+        ap.add_argument("--model", default=None)
+        ap.add_argument("--no-models", dest="no_models", action="store_true")
+        try:
+            parsed = ap.parse_args(argv[1:])
+        except SystemExit:
+            print("usage: %s --client <id> [--base-url URL] [--key KEY] "
+                  "[--model M] [--no-models]" % cmd)
+            return 2
+        client_id = parsed.client
         if not client_id:
             print("usage: %s --client <id> [--base-url URL] [--key KEY] "
                   "[--model M] [--no-models]" % cmd)
@@ -1387,15 +1438,15 @@ def main(argv=None):
                 print("  %-40s %s" % (r["path"], r["action"]))
             print("restored %s" % result["label"])
             return 0
-        base_url = args.get("--base-url") or os.environ.get("QODER_BASE_URL")
-        api_key = args.get("--key") or os.environ.get(CREDENTIAL_REF)
-        model = args.get("--model")
+        base_url = parsed.base_url or os.environ.get("QODER_BASE_URL")
+        api_key = parsed.key or os.environ.get(CREDENTIAL_REF)
+        model = parsed.model
         if not base_url or not api_key:
             print("[ERROR] --base-url and --key are required "
                   "(or env QODER_BASE_URL / %s)" % CREDENTIAL_REF)
             return 2
         models = []
-        if "--no-models" not in args:
+        if not parsed.no_models:
             try:
                 models = fetch_models_from_gateway(base_url, api_key)
                 print("fetched %d models from the gateway" % len(models))

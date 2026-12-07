@@ -21,7 +21,7 @@ import {AiChatInput, type ChatModelOption} from '@/components/ui/ai-chat-input';
 import {CopyButton} from '@/components/ui/copy-button';
 import {playgroundApi, errText} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
-import {withBasePath} from '@/lib/base-path';
+import {BASE_PATH, withBasePath} from '@/lib/base-path';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
 import {fmtCredit} from '@/lib/format';
@@ -83,8 +83,16 @@ export default function PlaygroundPage() {
   const [sessionCredit, setSessionCredit] = useState(0);
 
   const abortRef = useRef<AbortController | null>(null);
+  const streamGenRef = useRef(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const pinToBottom = useRef(true);
+
+  // 组件卸载时中止在途流，避免离开页面后继续消耗积分与更新卸载态
+  useEffect(() => () => {
+    streamGenRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, []);
 
   // 模型列表变了就重置选择：切版本后旧模型多半不在新列表里，直接选第一个，
   // 避免发出去被上游拒。`NO_MODELS` 是模块级常量，所以首屏还没数据时这个
@@ -94,8 +102,12 @@ export default function PlaygroundPage() {
     setEffort('');
   }, [models]);
 
-  // 切换版本 = 换了一套账号池与模型，旧对话留着会造成误解（模型不同、额度不同）
+  // 切换版本 = 换了一套账号池与模型，必须先中止在途流再清旧对话，避免串区扣费或空数组崩溃
   useEffect(() => {
+    streamGenRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
     setMsgs([]);
     setSessionCredit(0);
   }, [realm]);
@@ -123,6 +135,7 @@ export default function PlaygroundPage() {
     setMsgs([...nextMsgs, {role: 'assistant', content: '', done: false}]);
     setStreaming(true);
 
+    const gen = ++streamGenRef.current;
     const ac = new AbortController();
     abortRef.current = ac;
     try {
@@ -141,6 +154,20 @@ export default function PlaygroundPage() {
           messages: nextMsgs.map((m) => ({role: m.role, content: m.content})),
         }),
       });
+      if (gen !== streamGenRef.current) return;
+      if (res.status === 401) {
+        if (typeof window !== 'undefined') {
+          let hadSession = false;
+          try {
+            hadSession = !!window.sessionStorage.getItem('wb-me');
+            window.sessionStorage.removeItem('wb-me');
+          } catch {
+            /* ignore storage errors */
+          }
+          window.location.href = `${BASE_PATH}/login${hadSession ? '?expired=1' : ''}`;
+        }
+        return;
+      }
       if (!res.ok) {
         let detail = `HTTP ${res.status}`;
         try {
@@ -149,7 +176,9 @@ export default function PlaygroundPage() {
         } catch {
           /* 响应不是 JSON，保留状态码 */
         }
+        if (gen !== streamGenRef.current) return;
         setMsgs((cur) => {
+          if (cur.length === 0) return cur;
           const copy = [...cur];
           copy[copy.length - 1] = {role: 'assistant', content: detail, error: true, done: true};
           return copy;
@@ -170,11 +199,12 @@ export default function PlaygroundPage() {
 
       const flushDraft = () => {
         rafId = null;
-        if (!dirty) return;
+        if (!dirty || gen !== streamGenRef.current) return;
         dirty = false;
         const snapAnswer = answer;
         const snapReasoning = reasoning || undefined;
         setMsgs((cur) => {
+          if (cur.length === 0) return cur;
           const copy = [...cur];
           copy[copy.length - 1] = {
             ...copy[copy.length - 1],
@@ -200,7 +230,7 @@ export default function PlaygroundPage() {
       try {
         for (;;) {
           const {done, value} = await reader.read();
-          if (done) break;
+          if (done || gen !== streamGenRef.current) break;
           buf += decoder.decode(value, {stream: true});
           let idx: number;
           while ((idx = buf.indexOf('\n')) >= 0) {
@@ -240,7 +270,9 @@ export default function PlaygroundPage() {
         }
       }
 
+      if (gen !== streamGenRef.current) return;
       setMsgs((cur) => {
+        if (cur.length === 0) return cur;
         const copy = [...cur];
         copy[copy.length - 1] = {
           role: 'assistant',
@@ -254,15 +286,19 @@ export default function PlaygroundPage() {
       });
       if (typeof credit === 'number') setSessionCredit((v) => v + credit!);
     } catch (e) {
+      if (gen !== streamGenRef.current) return;
       if ((e as Error).name === 'AbortError') {
         setMsgs((cur) => {
+          if (cur.length === 0) return cur;
           const copy = [...cur];
           const last = copy[copy.length - 1];
+          if (!last) return cur;
           copy[copy.length - 1] = {...last, done: true, content: last.content || t('playground.stopped')};
           return copy;
         });
       } else {
         setMsgs((cur) => {
+          if (cur.length === 0) return cur;
           const copy = [...cur];
           copy[copy.length - 1] = {
             role: 'assistant',
@@ -274,8 +310,10 @@ export default function PlaygroundPage() {
         });
       }
     } finally {
-      setStreaming(false);
-      abortRef.current = null;
+      if (gen === streamGenRef.current) {
+        setStreaming(false);
+        abortRef.current = null;
+      }
     }
   }, [input, msgs, model, effort, realm, streaming, t]);
 
@@ -300,9 +338,10 @@ export default function PlaygroundPage() {
               variant="outline"
               size="sm"
               className="rounded-full"
-              onClick={() => {
-                reloadModels();
-                notify.info(t('playground.modelsRefreshed'));
+              onClick={async () => {
+                const ok = await reloadModels();
+                if (ok) notify.info(t('playground.modelsRefreshed'));
+                else notify.err(t('state.loadFailed'));
               }}
             >
               <RefreshCw />

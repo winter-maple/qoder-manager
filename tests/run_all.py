@@ -17,6 +17,33 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 TAIL_LINES = 25
 JOBS = max(1, int(os.environ.get("QD_TESTS_JOBS") or 4))
+DEFAULT_TIMEOUT = max(0, int(os.environ.get("QD_TESTS_TIMEOUT") or 120))
+
+_STRIP_EXACT_ENV = frozenset({
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "ACCOUNTS_DIR", "API_KEY", "HOST", "PORT",
+    "QODER_BASE_URL", "QODER_API_KEY", "QODER_AGENT_STATE",
+})
+
+
+def build_base_env(source_env=None):
+    """构造洁净的子进程基础环境：剥离宿主机 QD_*（除 QD_TESTS_*）、代理与网关覆盖变量。"""
+    src = os.environ if source_env is None else source_env
+    env = {}
+    for k, v in src.items():
+        ku = k.upper()
+        if ku in _STRIP_EXACT_ENV:
+            continue
+        if ku.startswith("QD_") and not ku.startswith("QD_TESTS_"):
+            continue
+        env[k] = v
+    env["PYTHONPATH"] = os.pathsep.join(
+        [ROOT] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    env["PYTHONIOENCODING"] = "utf-8"
+    if not shutil.which("node"):
+        env.pop("NODE_OK", None)
+    return env
 
 
 def suites(pattern=""):
@@ -95,11 +122,33 @@ def _ensure_suite_line(name, log):
     return line
 
 
-def run_one(name, logdir, env):
+def run_one(name, logdir, env, timeout=DEFAULT_TIMEOUT):
     log = os.path.join(logdir, name + ".log")
-    with open(log, "wb") as fh:
-        rc = subprocess.call(command(name), stdout=fh,
-                             stderr=subprocess.STDOUT, env=env, cwd=HERE)
+    iso_dir = tempfile.mkdtemp(prefix="qd-suite-iso-")
+    acc_dir = os.path.join(iso_dir, "_acc")
+    usage_dir = os.path.join(acc_dir, "usage")
+    os.makedirs(usage_dir, exist_ok=True)
+    suite_env = dict(env)
+    suite_env["ACCOUNTS_DIR"] = acc_dir
+    suite_env["QD_PROXY_USAGE_DIR"] = usage_dir
+    eff_timeout = timeout if (timeout and timeout > 0) else None
+    try:
+        with open(log, "wb") as fh:
+            try:
+                res = subprocess.run(
+                    command(name),
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    env=suite_env,
+                    cwd=HERE,
+                    timeout=eff_timeout,
+                )
+                rc = res.returncode
+            except subprocess.TimeoutExpired:
+                fh.write(("\n[runner] TIMEOUT after %ss\n" % eff_timeout).encode("utf-8"))
+                rc = 124
+    finally:
+        shutil.rmtree(iso_dir, ignore_errors=True)
     return name, rc, log
 
 
@@ -108,16 +157,18 @@ def main(argv):
         print(__doc__)
         return 0
     # 兼容两种调用：python tests/run_all.py dashboard（位置参数=过滤模式）
-    # 与 --jobs 4 --logs suite-logs（CI：日志落可见目录、限制并发）。
+    # 与 --jobs 4 --logs suite-logs --timeout 120（CI：日志落可见目录、限制并发与超时）。
     # wb 同款接口——CI 步骤与本地命令一条心。
     import argparse
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("pattern", nargs="?", default="")
     ap.add_argument("--jobs", type=int, default=0)
     ap.add_argument("--logs", default="")
+    ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     known, _rest = ap.parse_known_args(argv[1:])
     pattern = known.pattern
     jobs = known.jobs or JOBS
+    timeout = known.timeout
     logdir = known.logs or tempfile.mkdtemp(prefix="qd-suites-")
     if known.logs:
         os.makedirs(known.logs, exist_ok=True)
@@ -125,38 +176,9 @@ def main(argv):
     if not selected:
         print("  no suite matches %r in %s" % (pattern, HERE))
         return 2
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(
-        [ROOT] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
-    env["PYTHONIOENCODING"] = "utf-8"
-    if not shutil.which("node"):
-        env.pop("NODE_OK", None)
-    # 测试用量目录：所有套件都走临时目录，一个字节都不写仓库的 usage/。
-    # 这里是**唯一能可靠覆盖所有套件**的地方 —— 有些套件（_test_model_gates /
-    # _test_anthropic_wiring / _test_failure_families / _test_credits_guard）
-    # 绕过 bootstrap() 自己 import qoder_proxy，靠 _suite_head 的 setdefault
-    # 管不到它们，必须由 runner 直接注入环境变量。
-    _acc_usage = os.path.join(ROOT, "_acc", "usage")
-    env.setdefault("QD_PROXY_USAGE_DIR", _acc_usage)
-    # issue #87：测试里的本机 HTTP 不能被系统代理劫持。开发机常设
-    # HTTP(S)_PROXY（如 127.0.0.1:7897），一旦带上，套件对 127.0.0.1 的请求会
-    # 走代理并被回 502 —— 表现为「整批套件莫名全红」，而真实代码没问题。
-    # 这里在**子进程环境**里统一清掉（个别套件需要时会自己 set）。
-    for _k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-               "http_proxy", "https_proxy", "all_proxy",
-               "NO_PROXY", "no_proxy"):
-        env.pop(_k, None)
-    # 跑前清一次：套件每次请求都会 append 一行，不清则越跑越大。
-    # 只删隔离区，真实用量在 <ROOT>/usage，绝不被碰。
-    # 不用 ignore_errors：Windows 上杀软/残留句柄导致的 PermissionError 会被
-    # 吞掉，目录没清却看着「清过了」。清不掉就直说。
-    if os.path.isdir(_acc_usage):
-        try:
-            shutil.rmtree(_acc_usage)
-        except OSError as exc:
-            print("  [warn] could not clear %s: %s" % (_acc_usage, exc))
+    env = build_base_env()
     with _cf.ThreadPoolExecutor(max_workers=jobs) as ex:
-        results = list(ex.map(lambda n: run_one(n, logdir, env), selected))
+        results = list(ex.map(lambda n: run_one(n, logdir, env, timeout=timeout), selected))
     failed = []
     grand = 0
     unknown = []
@@ -166,8 +188,8 @@ def main(argv):
             unknown.append(name)
         else:
             grand += n
-        print("  %-34s %-10s checks=%s" % (name, "PASS" if rc == 0 else "FAIL(rc=%d)" % rc,
-                                            n if n is not None else "?"))
+        status = "PASS" if rc == 0 else ("TIMEOUT" if rc == 124 else "FAIL(rc=%d)" % rc)
+        print("  %-34s %-10s checks=%s" % (name, status, n if n is not None else "?"))
         _fb = _ensure_suite_line(name, log)
         if _fb:
             print("      " + _fb)

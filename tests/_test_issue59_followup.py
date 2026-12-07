@@ -30,11 +30,13 @@ check("#59F-A 413 文案：type=payload_too_large 且文案含「请求体过大
 # ---- 2) HTTP 端到端：出站超限就地 413（照 _test_anthropic_wiring 桩法） ----
 _keep = {"body": P.MAX_UPSTREAM_BODY_BYTES, "pool": P.POOL,
          "api_key": P.API_KEY, "keys": P.configured_keys,
-         "auth": P.auth_required, "usage_dir": P.USAGE_DIR,
+         "auth": P.auth_required, "accounts_dir": P.ACCOUNTS_DIR,
+         "usage_dir": P.USAGE_DIR,
          "usage_log": P.USAGE_LOG, "usage_sum": P.USAGE_SUMMARY}
 _srv = None
 _tmp = tempfile.mkdtemp(prefix="qd59e2e-")
 try:
+    P.ACCOUNTS_DIR = _tmp
     _pool = A.AccountPool(_tmp, log=lambda *a, **k: None)
     _acc = A.Account({"uid": "e2e0", "realm": "cn", "accessToken": "dt-x"})
     _acc.enabled = True
@@ -78,6 +80,7 @@ finally:
     P.API_KEY = _keep["api_key"]
     P.configured_keys = _keep["keys"]
     P.auth_required = _keep["auth"]
+    P.ACCOUNTS_DIR = _keep["accounts_dir"]
     P.USAGE_DIR = _keep["usage_dir"]
     P.USAGE_LOG = _keep["usage_log"]
     P.USAGE_SUMMARY = _keep["usage_sum"]

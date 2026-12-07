@@ -20,10 +20,15 @@ export default function MainLayout({
   const {me, loading} = useAuth();
   const router = useRouter();
 
-  // 仅在确认未登录时跳转；不阻塞内容渲染，避免每次切页闪一下
+  // 仅在确认未登录时跳转
   useEffect(() => {
     if (!loading && !me) router.replace('/login');
   }, [loading, me, router]);
+
+  // 未完成鉴权或未登录时不提前挂载业务页面，避免首屏并发触发 401 请求风暴
+  if (loading || !me) {
+    return <div className="min-h-screen" />;
+  }
 
   return (
     <RealmProvider>

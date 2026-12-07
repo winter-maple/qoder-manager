@@ -53,12 +53,15 @@ if ($proxyTxt -notmatch 'VERSION\s*=\s*"([^"]+)"') {
 $AppVer = $Matches[1]
 
 $setupCsTxt = Get-Content -Raw -Encoding UTF8 $SourceFile
-if ($setupCsTxt -match 'AssemblyVersion\("([^"]+)"\)' -and $Matches[1] -ne "$AppVer.0") {
-    throw "QoderManagerSetup.cs AssemblyVersion ($($Matches[1])) does not match $AppVer.0"
+if ($setupCsTxt -notmatch 'AssemblyVersion\("([^"]+)"\)' -or $Matches[1] -ne "$AppVer.0") {
+    throw "QoderManagerSetup.cs AssemblyVersion missing or does not match $AppVer.0"
+}
+if ($setupCsTxt -notmatch 'AssemblyFileVersion\("([^"]+)"\)' -or $Matches[1] -ne "$AppVer.0") {
+    throw "QoderManagerSetup.cs AssemblyFileVersion missing or does not match $AppVer.0"
 }
 $setupManTxt = Get-Content -Raw -Encoding UTF8 $ManifestFile
-if ($setupManTxt -match 'assemblyIdentity\s+version="([^"]+)"' -and $Matches[1] -ne "$AppVer.0") {
-    throw "QoderManagerSetup.manifest version ($($Matches[1])) does not match $AppVer.0"
+if ($setupManTxt -notmatch 'assemblyIdentity\s+version="([^"]+)"' -or $Matches[1] -ne "$AppVer.0") {
+    throw "QoderManagerSetup.manifest version missing or does not match $AppVer.0"
 }
 
 # 2. Locate .NET Framework 4.x csc.exe (x64 preferred)
@@ -240,9 +243,20 @@ try {
 
     if ($VerifySilentInstall) {
         $e2eDir = Join-Path ([System.IO.Path]::GetTempPath()) ("qm-setup-e2e-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+        $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\QoderManager"
+        $regBackup = $null
+        if (Test-Path $regPath) {
+            $regBackup = @{}
+            $props = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue
+            if ($props) {
+                foreach ($p in $props.PSObject.Properties) {
+                    if ($p.Name -notlike "PS*") { $regBackup[$p.Name] = $p.Value }
+                }
+            }
+        }
         try {
             Write-Host "      Running silent install E2E check into $e2eDir ..."
-            $inst = Start-Process -FilePath $OutputPath -ArgumentList "--silent", "--dir", $e2eDir, "--no-shortcuts", "--no-launch" -Wait -PassThru -NoNewWindow
+            $inst = Start-Process -FilePath $OutputPath -ArgumentList "--silent", "--dir", $e2eDir, "--no-shortcuts", "--no-launch", "--no-register" -Wait -PassThru -NoNewWindow
             if ($inst.ExitCode -ne 0) {
                 throw "Silent install E2E failed with exit code $($inst.ExitCode)"
             }
@@ -262,9 +276,13 @@ try {
             }
             Write-Host "      [OK] Silent install E2E check PASSED!"
         } finally {
-            # Clean up registry entry written during E2E test only if it points to e2eDir
-            $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\QoderManager"
-            if (Test-Path $regPath) {
+            # Restore pre-existing Uninstall entry if any, or remove E2E entry if one was created
+            if ($regBackup -ne $null) {
+                if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
+                foreach ($k in $regBackup.Keys) {
+                    Set-ItemProperty -Path $regPath -Name $k -Value $regBackup[$k] -ErrorAction SilentlyContinue
+                }
+            } elseif (Test-Path $regPath) {
                 $loc = (Get-ItemProperty -Path $regPath -Name InstallLocation -ErrorAction SilentlyContinue).InstallLocation
                 if ($loc -eq $e2eDir) {
                     Remove-Item -Path $regPath -Recurse -Force -ErrorAction SilentlyContinue

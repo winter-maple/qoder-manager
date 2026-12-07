@@ -129,6 +129,7 @@ class AdaptiveThrottle(object):
         self._buckets = [[0, 0, 0, 0, 0] for _ in range(self.BUCKETS)]  # [epoch, req, ok, queue, rate]
         self._level = THROTTLE_NORMAL
         self._level_changed_at = self._clock()
+        self._last_dirty_at = self._level_changed_at
         self._consec_queue = 0
         self._consec_rate = 0
 
@@ -173,15 +174,22 @@ class AdaptiveThrottle(object):
         if severe and self._level < THROTTLE_STRICT:
             self._level = THROTTLE_STRICT
             self._level_changed_at = now
+            self._last_dirty_at = now
         elif tight and self._level < THROTTLE_TIGHT:
             self._level = THROTTLE_TIGHT
             self._level_changed_at = now
+            self._last_dirty_at = now
         elif self._level > THROTTLE_NORMAL:
-            clean = (q_pct < self.queue_recover_pct and r_pct < self.rate_recover_pct
-                     and self._consec_queue == 0 and self._consec_rate == 0)
-            elapsed = now - self._level_changed_at
+            rates_clean = (q_pct < self.queue_recover_pct and r_pct < self.rate_recover_pct)
+            if not rates_clean:
+                self._last_dirty_at = now
+                return
+            if self._consec_queue != 0 or self._consec_rate != 0:
+                return
+            since = max(self._level_changed_at, self._last_dirty_at)
+            elapsed = now - since
             need = self.window_sec * self.recover_clean_windows
-            if clean and elapsed >= need:
+            if elapsed >= need:
                 self._level -= 1
                 self._level_changed_at = now
 
@@ -207,6 +215,7 @@ class AdaptiveThrottle(object):
             b, _ = self._slot(now)
             b[3] += 1
             self._consec_queue += 1
+            self._last_dirty_at = now
             self._evaluate_locked(now)
 
     def note_rate(self):
@@ -215,6 +224,7 @@ class AdaptiveThrottle(object):
             b, _ = self._slot(now)
             b[4] += 1
             self._consec_rate += 1
+            self._last_dirty_at = now
             self._evaluate_locked(now)
 
     def level(self):
@@ -395,7 +405,7 @@ class _LeaseHeartbeater(object):
     """全局单线程活跃租约心跳器（按需启停），覆盖建流、重试等待与静默读阻塞全过程。"""
 
     def __init__(self):
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._entries = {}      # token -> [account, lease_id, interval, next_due, clock]
         self._finalizers = {}   # token -> weakref.finalize

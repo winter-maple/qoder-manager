@@ -142,8 +142,9 @@ with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror("offli
 # ---------------------------------------------------------------- 5) Dockerfile, scripts, CI & cross-file version sync
 print("[5] Dockerfile, launcher scripts, CI workflows & docs invariants")
 _docker = open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8").read()
-check("Dockerfile runs as non-root appuser and excludes _test_qoder.py",
-      "USER appuser" in _docker and "adduser" in _docker and "_test_qoder.py" not in _docker)
+check("Dockerfile runs as non-root appuser (via su-exec entrypoint) and excludes _test_qoder.py",
+      ("USER appuser" in _docker or ("docker-entrypoint.sh" in _docker and "su-exec" in _docker))
+      and "adduser" in _docker and "_test_qoder.py" not in _docker)
 
 _start_bat = open(os.path.join(ROOT, "start-qoder-proxy.bat"), encoding="ascii").read()
 _stop_bat = open(os.path.join(ROOT, "stop-qoder-proxy.bat"), encoding="ascii").read()
@@ -161,8 +162,9 @@ check("tests.yml includes tsc, eslint, desktop-compile, and manifest/package.jso
       "tsc --noEmit" in _tests_yml and "npx eslint ." in _tests_yml
       and "desktop-compile:" in _tests_yml and "QoderManager.manifest" in _tests_yml
       and "web/package.json" in _tests_yml)
-check("release.yml pins pywebview range and validates manifest + web/package.json versions",
-      "pywebview>=5.3,<6" in _rel_yml and "QoderManager.manifest" in _rel_yml
+check("release.yml pins pywebview and validates manifest + web/package.json versions",
+      ("pywebview==5.4" in _rel_yml or "pywebview>=5.3,<6" in _rel_yml)
+      and "QoderManager.manifest" in _rel_yml
       and "web\\package.json" in _rel_yml)
 
 # Live cross-file version check across all 4 sources

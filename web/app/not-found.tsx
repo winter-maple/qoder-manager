@@ -9,9 +9,10 @@ import {useI18n} from '@/lib/i18n/provider';
 export default function NotFound() {
   const {t, locale} = useI18n();
   // 逐字入场动画对中文/日文成立；拉丁文字按字符拆会变成 P-a-g-e，改为按词拆
-  const split = (text: string) => (isCjkLocale(locale) ? text.split('') : text.split(' '));
-  const lead = t('notFound.line1');
-  const tail = t('notFound.line2');
+  const cjk = isCjkLocale(locale);
+  const split = (text: string) => (cjk ? text.split('') : text.split(' ').filter(Boolean));
+  const leadWords = split(t('notFound.line1'));
+  const tailWords = split(t('notFound.line2'));
 
   return (
     <div className="fixed inset-0 flex items-center justify-center dark:bg-black bg-white">
@@ -22,10 +23,10 @@ export default function NotFound() {
           transition={{duration: 0.6, delay: 0.2}}
         >
           <p className="font-bold text-xl md:text-4xl dark:text-white text-black">
-            {split(lead).map((word, idx) => (
+            {leadWords.map((word, idx) => (
               <motion.span
                 key={idx}
-                className="inline-block"
+                className={cjk ? 'inline-block' : 'inline-block mr-[0.28em]'}
                 initial={{x: -10, opacity: 0}}
                 animate={{x: 0, opacity: 1}}
                 transition={{duration: 0.5, delay: idx * 0.04}}
@@ -34,10 +35,10 @@ export default function NotFound() {
               </motion.span>
             ))}
             <span className="text-neutral-400">
-              {split(tail).map((word, idx) => (
+              {tailWords.map((word, idx) => (
                 <motion.span
                   key={idx}
-                  className="inline-block"
+                  className={cjk || idx === tailWords.length - 1 ? 'inline-block' : 'inline-block mr-[0.28em]'}
                   initial={{x: -10, opacity: 0}}
                   animate={{x: 0, opacity: 1}}
                   transition={{duration: 0.5, delay: (idx + 2) * 0.04}}

@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {Check, Copy, Loader2, Share2} from 'lucide-react';
 import {copyText} from '@/lib/format';
 import {notify} from '@/lib/toast';
@@ -45,6 +45,14 @@ export function CopyButton({
 }) {
   const t = useT();
   const [state, setState] = useState<'idle' | 'done' | 'busy'>('idle');
+  const resetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
+  }, []);
 
   async function onCopy() {
     if (!value || state === 'busy') return;
@@ -53,7 +61,11 @@ export function CopyButton({
     if (ok) {
       setState('done');
       notify.ok(t('common.copiedToClipboard'));
-      window.setTimeout(() => setState('idle'), 1500);
+      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = window.setTimeout(() => {
+        resetTimerRef.current = null;
+        setState('idle');
+      }, 1500);
     } else {
       setState('idle');
       notify.err(t('common.copyFailed'), t('common.manualCopy'));

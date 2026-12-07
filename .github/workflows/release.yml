@@ -40,6 +40,10 @@ jobs:
       - name: Resolve and validate release tag
         id: ver
         shell: pwsh
+        env:
+          GH_REF: ${{ github.ref }}
+          GH_REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
           $proxyContent = Get-Content -Raw -Encoding UTF8 "qoder_proxy.py"
@@ -48,12 +52,20 @@ jobs:
           }
           $srcVer = $Matches[1]
 
-          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
-            $tag = "${{ github.ref_name }}"
-          } elseif ("${{ inputs.tag }}".Trim() -ne "") {
-            $tag = "${{ inputs.tag }}".Trim()
+          $ghRef = [string]$env:GH_REF
+          $ghRefName = [string]$env:GH_REF_NAME
+          $inputTag = ([string]$env:INPUT_TAG).Trim()
+
+          if ($ghRef.StartsWith("refs/tags/v")) {
+            $tag = $ghRefName
+          } elseif ($inputTag -ne "") {
+            $tag = $inputTag
           } else {
             $tag = "v$srcVer"
+          }
+
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Invalid release tag format ($tag): expected vMAJOR.MINOR.PATCH"
           }
 
           $cleanTag = $tag.TrimStart("v")
@@ -62,20 +74,26 @@ jobs:
           }
 
           $csContent = Get-Content -Raw -Encoding UTF8 "windows\desktop\QoderManager.cs"
-          if ($csContent -match 'AssemblyVersion\("([^"]+)"\)' -and $Matches[1] -ne "$srcVer.0") {
-            throw "QoderManager.cs AssemblyVersion ($($Matches[1])) does not match $srcVer.0"
+          if ($csContent -notmatch 'AssemblyVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
+            throw "QoderManager.cs AssemblyVersion missing or does not match $srcVer.0"
+          }
+          if ($csContent -notmatch 'AssemblyFileVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
+            throw "QoderManager.cs AssemblyFileVersion missing or does not match $srcVer.0"
           }
           $manifestContent = Get-Content -Raw -Encoding UTF8 "windows\desktop\QoderManager.manifest"
-          if ($manifestContent -match 'assemblyIdentity\s+version="([^"]+)"' -and $Matches[1] -ne "$srcVer.0") {
-            throw "QoderManager.manifest version ($($Matches[1])) does not match $srcVer.0"
+          if ($manifestContent -notmatch 'assemblyIdentity\s+version="([^"]+)"' -or $Matches[1] -ne "$srcVer.0") {
+            throw "QoderManager.manifest version missing or does not match $srcVer.0"
           }
           $setupCsContent = Get-Content -Raw -Encoding UTF8 "windows\installer\QoderManagerSetup.cs"
-          if ($setupCsContent -match 'AssemblyVersion\("([^"]+)"\)' -and $Matches[1] -ne "$srcVer.0") {
-            throw "QoderManagerSetup.cs AssemblyVersion ($($Matches[1])) does not match $srcVer.0"
+          if ($setupCsContent -notmatch 'AssemblyVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
+            throw "QoderManagerSetup.cs AssemblyVersion missing or does not match $srcVer.0"
+          }
+          if ($setupCsContent -notmatch 'AssemblyFileVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
+            throw "QoderManagerSetup.cs AssemblyFileVersion missing or does not match $srcVer.0"
           }
           $setupManContent = Get-Content -Raw -Encoding UTF8 "windows\installer\QoderManagerSetup.manifest"
-          if ($setupManContent -match 'assemblyIdentity\s+version="([^"]+)"' -and $Matches[1] -ne "$srcVer.0") {
-            throw "QoderManagerSetup.manifest version ($($Matches[1])) does not match $srcVer.0"
+          if ($setupManContent -notmatch 'assemblyIdentity\s+version="([^"]+)"' -or $Matches[1] -ne "$srcVer.0") {
+            throw "QoderManagerSetup.manifest version missing or does not match $srcVer.0"
           }
           $webPkg = Get-Content -Raw -Encoding UTF8 "web\package.json" | ConvertFrom-Json
           if ($webPkg.version -ne $srcVer) {
@@ -101,13 +119,13 @@ jobs:
             throw "web/out/index.html was not generated"
           }
 
-      - name: Install pywebview for WebView2 runtime DLLs
+      - name: Install pinned pywebview for WebView2 runtime DLLs
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           python -m pip install --upgrade pip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install "pywebview>=5.3,<6"
+          python -m pip install "pywebview==5.4"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build QoderManager.exe desktop shell
@@ -123,9 +141,11 @@ jobs:
       - name: Stage clean portable bundle and run self-test
         id: pkg
         shell: pwsh
+        env:
+          REL_TAG: ${{ steps.ver.outputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ steps.ver.outputs.tag }}"
+          $tag = [string]$env:REL_TAG
           $bundleName = "QoderManager-$tag-windows-x64"
           $distDir = Join-Path (Get-Location) "dist"
           $stageDir = Join-Path $distDir $bundleName
@@ -207,19 +227,93 @@ jobs:
           $setupHash = (Get-FileHash -Path $setupExePath -Algorithm SHA256).Hash.ToLowerInvariant()
           Add-Content -Path $shaPath -Value "$setupHash  QoderManagerSetup.exe" -Encoding Ascii
 
+          # Build deterministic self-update tarball (runtime Python + catalogs + prebuilt web/out; zero tests/accounts/exe)
+          $updateTarName = "qoder-manager-$tag-update.tar.gz"
+          $updateTarPath = Join-Path $distDir $updateTarName
+          $env:UPD_TAR_PATH = $updateTarPath
+          $env:UPD_TAG = $tag
+          @'
+          import gzip, os, tarfile
+
+          tag = os.environ["UPD_TAG"]
+          out_path = os.environ["UPD_TAR_PATH"]
+          root_prefix = f"qoder-manager-{tag}"
+
+          files = []
+          for name in sorted(os.listdir(".")):
+              if not os.path.isfile(name):
+                  continue
+              if name.startswith("qoder_") and name.endswith(".py"):
+                  files.append(name)
+              elif name in (
+                  "_install_umid.py",
+                  "_diag_gateway.py",
+                  "_diag_campaign.py",
+                  "_verify_models.py",
+                  "_refresh_catalog.py",
+                  "baseprompt.json",
+                  "qoder_catalog_cn.json",
+                  "qoder_catalog_intl.json",
+                  "start-qoder-proxy.bat",
+                  "stop-qoder-proxy.bat",
+                  "allow-firewall.bat",
+                  "start-qoder-proxy.sh",
+                  "start-qoder-proxy-lan.sh",
+                  "stop-qoder-proxy.sh",
+                  "allow-firewall.sh",
+                  "README.md",
+                  "WEBUI.md",
+                  "CHANGELOG.md",
+                  "LICENSE",
+                  "SECURITY.md",
+                  "THIRD_PARTY_NOTICES.md",
+              ):
+                  files.append(name)
+
+          for dirpath, dirnames, filenames in os.walk(os.path.join("web", "out")):
+              dirnames.sort()
+              for fn in sorted(filenames):
+                  files.append(os.path.join(dirpath, fn).replace("\\", "/"))
+
+          files = sorted(set(files))
+          with gzip.GzipFile(filename=out_path, mode="wb", mtime=0) as gz:
+              with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                  for rel in files:
+                      ti = tf.gettarinfo(rel, arcname=f"{root_prefix}/{rel}")
+                      ti.uid = 0
+                      ti.gid = 0
+                      ti.uname = ""
+                      ti.gname = ""
+                      ti.mtime = 0
+                      ti.mode = 0o755 if rel.endswith(".sh") else 0o644
+                      with open(rel, "rb") as fh:
+                          tf.addfile(ti, fh)
+          print(f"Built self-update tarball {out_path} ({len(files)} files)")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path $updateTarPath)) {
+            throw "Self-update tarball $updateTarPath was not built"
+          }
+          $updateTarHash = (Get-FileHash -Path $updateTarPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Add-Content -Path $shaPath -Value "$updateTarHash  $updateTarName" -Encoding Ascii
+          Write-Host "Self-update tarball SHA256: $updateTarHash"
+
           echo "zip_path=$zipPath" >> $env:GITHUB_OUTPUT
           echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
           echo "sha_path=$shaPath" >> $env:GITHUB_OUTPUT
           echo "setup_path=$setupExePath" >> $env:GITHUB_OUTPUT
           echo "setup_sha_path=$setupShaPath" >> $env:GITHUB_OUTPUT
+          echo "update_tar_path=$updateTarPath" >> $env:GITHUB_OUTPUT
+          echo "update_tar_name=$updateTarName" >> $env:GITHUB_OUTPUT
 
       - name: Generate Release Notes from CHANGELOG.md
         shell: pwsh
+        env:
+          REL_TAG: ${{ steps.ver.outputs.tag }}
+          REL_VER: ${{ steps.ver.outputs.version }}
+          REL_ZIP: ${{ steps.pkg.outputs.zip_name }}
         run: |
           $ErrorActionPreference = "Stop"
-          $env:REL_TAG = "${{ steps.ver.outputs.tag }}"
-          $env:REL_VER = "${{ steps.ver.outputs.version }}"
-          $env:REL_ZIP = "${{ steps.pkg.outputs.zip_name }}"
           @'
           import os, re, textwrap
 
@@ -279,20 +373,28 @@ jobs:
             ${{ steps.pkg.outputs.zip_path }}
             ${{ steps.pkg.outputs.setup_path }}
             ${{ steps.pkg.outputs.setup_sha_path }}
+            ${{ steps.pkg.outputs.update_tar_path }}
             ${{ steps.pkg.outputs.sha_path }}
             dist/RELEASE_NOTES.md
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.ver.outputs.tag }}
+          ZIP_PATH: ${{ steps.pkg.outputs.zip_path }}
+          SETUP_PATH: ${{ steps.pkg.outputs.setup_path }}
+          SETUP_SHA_PATH: ${{ steps.pkg.outputs.setup_sha_path }}
+          UPDATE_TAR_PATH: ${{ steps.pkg.outputs.update_tar_path }}
+          SHA_PATH: ${{ steps.pkg.outputs.sha_path }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ steps.ver.outputs.tag }}"
-          $zipPath = "${{ steps.pkg.outputs.zip_path }}"
-          $setupPath = "${{ steps.pkg.outputs.setup_path }}"
-          $setupShaPath = "${{ steps.pkg.outputs.setup_sha_path }}"
-          $shaPath = "${{ steps.pkg.outputs.sha_path }}"
+          $tag = [string]$env:REL_TAG
+          $zipPath = [string]$env:ZIP_PATH
+          $setupPath = [string]$env:SETUP_PATH
+          $setupShaPath = [string]$env:SETUP_SHA_PATH
+          $updateTarPath = [string]$env:UPDATE_TAR_PATH
+          $shaPath = [string]$env:SHA_PATH
           $notesPath = "dist\RELEASE_NOTES.md"
 
           $exists = $false
@@ -302,9 +404,9 @@ jobs:
           if ($exists) {
             gh release edit $tag --title "Qoder Manager $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release upload $tag $setupPath $setupShaPath $zipPath $shaPath --clobber
+            gh release upload $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create $tag $setupPath $setupShaPath $zipPath $shaPath --title "Qoder Manager $tag" --notes-file $notesPath
+            gh release create $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --title "Qoder Manager $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

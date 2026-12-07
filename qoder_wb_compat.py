@@ -322,7 +322,9 @@ def track_inflight():
 # ---------------------------------------------------------------------------
 
 _USAGE_CACHE_LOCK = threading.Lock()
+_USAGE_BUILD_LOCK = threading.Lock()
 _USAGE_CACHE = {"path": "", "mtime": 0.0, "size": -1, "realm": "", "rows": [], "acct_counts": None}
+_ACCOUNT_ORDER_LOCK = threading.Lock()
 
 
 def _pool_accounts(px):
@@ -353,6 +355,51 @@ def _safe_float(val, default=0.0):
     return default
 
 
+def _safe_int(val, default=0):
+    """Safely convert integer values; reject bools/dicts/lists without raising."""
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return default
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return default
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                f = float(s)
+                if math.isnan(f) or math.isinf(f):
+                    return default
+                return int(f)
+            except ValueError:
+                return default
+    return default
+
+
+def _parse_query_int(query, name, default, min_val=None, max_val=None):
+    """Parse an integer query param strictly; returns ``(value, error_or_None)``."""
+    raw_list = query.get(name) if isinstance(query, dict) else None
+    raw = str((raw_list or [""])[0] or "").strip()
+    if not raw:
+        val = default
+    else:
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return None, "参数 %s 必须为整数" % name
+    if min_val is not None:
+        val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val, None
+
+
 def _iso_utc(ts):
     return datetime.datetime.fromtimestamp(float(ts), datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -362,7 +409,7 @@ def _account_order_path(px):
 
 
 def _load_account_order(px):
-    pool_uids = [a.uid for a in (px.POOL.accounts if px.POOL else [])]
+    pool_uids = [a.uid for a in _pool_accounts(px)]
     saved = []
     try:
         p = _account_order_path(px)
@@ -391,7 +438,7 @@ def _load_account_order(px):
 
 
 def _save_account_order(px, raw_order):
-    pool_uids = [a.uid for a in (px.POOL.accounts if px.POOL else [])]
+    pool_uids = [a.uid for a in _pool_accounts(px)]
     pool_set = set(pool_uids)
     out = []
     seen = set()
@@ -404,15 +451,25 @@ def _save_account_order(px, raw_order):
         if uid not in seen:
             seen.add(uid)
             out.append(uid)
-    try:
-        os.makedirs(px.ACCOUNTS_DIR, exist_ok=True)
-        p = _account_order_path(px)
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"order": out}, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, p)
-    except OSError:
-        pass
+    with _ACCOUNT_ORDER_LOCK:
+        tmp = None
+        try:
+            os.makedirs(px.ACCOUNTS_DIR, exist_ok=True)
+            p = _account_order_path(px)
+            fd, tmp = tempfile.mkstemp(prefix=".account-order-", suffix=".tmp",
+                                       dir=px.ACCOUNTS_DIR)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"order": out}, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, p)
+            tmp = None
+        except OSError:
+            pass
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     return out
 
 
@@ -438,9 +495,11 @@ def _model_display_map(px):
     except Exception:
         pass
     try:
-        for k, v in (px.qoder_catalog.live_display_names() or {}).items():
-            if k and v:
-                dmap[str(k).lower()] = str(v)
+        # live_display_names() maps {display_name_lower: upstream_key};
+        # invert direction and use setdefault so properly cased static names win.
+        for disp_low, up_key in (px.qoder_catalog.live_display_names() or {}).items():
+            if disp_low and up_key:
+                dmap.setdefault(str(up_key).lower(), str(disp_low))
     except Exception:
         pass
     return dmap
@@ -470,163 +529,181 @@ def _load_usage_rows(px):
                 and _USAGE_CACHE.get("realm") == cur_realm):
             return _USAGE_CACHE["rows"]
 
-    qoder_pricing = px.qoder_pricing
-    overrides = qoder_pricing.load_overrides(px.USAGE_DIR)
-    display_map = _model_display_map(px)
-    rows = []
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for idx, raw_line in enumerate(fh, 1):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    raw = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(raw, dict):
-                    continue
-                ts = raw.get("at") or raw.get("ts") or 0
-                try:
-                    ts = float(ts)
-                except (TypeError, ValueError):
-                    ts = 0.0
-                if ts <= 0:
-                    continue
-                is_err = bool(raw.get("error"))
-                status = raw.get("status")
-                try:
-                    status = int(status) if status is not None else (500 if is_err else 200)
-                except (TypeError, ValueError):
-                    status = 500 if is_err else 200
+    with _USAGE_BUILD_LOCK:
+        with _USAGE_CACHE_LOCK:
+            if (_USAGE_CACHE["path"] == path
+                    and _USAGE_CACHE["mtime"] == mtime
+                    and _USAGE_CACHE["size"] == size
+                    and _USAGE_CACHE.get("realm") == cur_realm):
+                return _USAGE_CACHE["rows"]
 
-                prompt_tok = int(raw.get("prompt_tokens") or 0)
-                comp_tok = int(raw.get("completion_tokens") or 0)
-                total_tok = int(raw.get("total_tokens") or (prompt_tok + comp_tok))
-                cached_raw = raw.get("cached_tokens")
-                cached_reported = raw.get("cached_reported")
-                if cached_reported is False and (cached_raw is None or int(cached_raw or 0) == 0):
-                    cached_tok = None
-                else:
-                    cached_tok = int(cached_raw) if cached_raw is not None else None
-                if cached_tok is not None and prompt_tok > 0:
-                    miss_tok = max(0, prompt_tok - cached_tok)
-                elif cached_tok is not None:
-                    miss_tok = 0
-                else:
-                    miss_tok = None
-
-                raw_req = str(raw.get("requested_model") or raw.get("model") or "").strip()
-                raw_res = str(raw.get("resolved_model") or "").strip()
-                raw_up = str(raw.get("upstream_model_key") or "").strip()
-                raw_act = str(raw.get("model") or "").strip()
-
-                req_model = _resolve_model_display(raw_req, display_map)
-                target_raw = ""
-                if raw_up and raw_up.lower() != "auto":
-                    target_raw = raw_up
-                elif raw_res and raw_res.lower() != "auto":
-                    target_raw = raw_res
-                elif raw_act and raw_act.lower() != "auto":
-                    target_raw = raw_act
-                target_disp = _resolve_model_display(target_raw, display_map) if target_raw else ""
-                mapped = (
-                    target_disp
-                    if (target_disp and target_disp.lower() != "auto" and target_disp.lower() != req_model.lower())
-                    else None
-                )
-
-                cost = None
-                if not is_err and (prompt_tok > 0 or comp_tok > 0):
-                    # When upstream_model_key is "auto", prefer the resolved/mapped model before "auto".
-                    price_cands = []
-                    if raw_up and raw_up.lower() != "auto":
-                        price_cands.append(raw_up)
-                    for cand in (target_raw, mapped, raw_res, raw_req, req_model):
-                        if cand and cand not in price_cands:
-                            price_cands.append(cand)
-                    for cand in price_cands:
-                        cost = _estimate_row_cost_usd(
-                            qoder_pricing, overrides,
-                            cand, prompt_tok, cached_tok or 0, comp_tok,
-                        )
-                        if cost is not None:
-                            break
-
-                effort = raw.get("reasoning_effort_requested") or raw.get("reasoning_effort") or None
-                if effort == "":
-                    effort = None
-
-                elapsed_ms = raw.get("elapsed_ms")
-                try:
-                    elapsed_ms = int(elapsed_ms) if elapsed_ms is not None else 0
-                except (TypeError, ValueError):
-                    elapsed_ms = 0
-
-                ttft_ms = raw.get("ttft_ms")
-                try:
-                    ttft_ms = int(ttft_ms) if ttft_ms is not None else None
-                except (TypeError, ValueError):
-                    ttft_ms = None
-
-                gen_ms = raw.get("gen_ms")
-                try:
-                    gen_ms = int(gen_ms) if gen_ms is not None else None
-                except (TypeError, ValueError):
-                    gen_ms = None
-
-                tps = raw.get("tokens_per_sec")
-                try:
-                    tps = float(tps) if tps is not None else None
-                except (TypeError, ValueError):
-                    tps = None
-
-                ua = raw.get("ua") or None
-                row_realm_raw = raw.get("realm")
-                if not row_realm_raw:
+        qoder_pricing = px.qoder_pricing
+        overrides = qoder_pricing.load_overrides(px.USAGE_DIR)
+        display_map = _model_display_map(px)
+        rows = []
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for idx, raw_line in enumerate(fh, 1):
+                    line = raw_line.strip()
+                    if not line:
+                        continue
                     try:
-                        row_realm_raw = px.exclusive_realm(raw_up or raw_req or raw_act)
+                        raw = json.loads(line)
                     except Exception:
-                        row_realm_raw = ""
-                rows.append({
-                    "id": idx,
-                    "ts": ts,
-                    "day": _local_day(ts),
-                    "hour": _local_hour(ts),
-                    "realm": to_ui_realm(row_realm_raw or cur_realm),
-                    "error": is_err,
-                    "status": status,
-                    "message": str(raw.get("message") or "") if is_err else None,
-                    "model": req_model or None,
-                    "mapped_model": str(mapped) if mapped else None,
-                    "effort": str(effort) if effort else None,
-                    "stream": bool(raw.get("stream")),
-                    "prompt_tokens": prompt_tok,
-                    "completion_tokens": comp_tok,
-                    "total_tokens": total_tok,
-                    "cache_hit_tokens": cached_tok,
-                    "cache_miss_tokens": miss_tok,
-                    "latency_ms": elapsed_ms,
-                    "first_token_ms": ttft_ms,
-                    "gen_ms": gen_ms,
-                    "tokens_per_sec": tps,
-                    "cost": cost,
-                    "credit": float(raw["credit"]) if raw.get("credit") is not None else None,
-                    "account_uid": str(raw.get("account") or ""),
-                    "key_id_raw": str(raw.get("key_id") or ""),
-                    "ip": str(raw.get("client_ip") or raw.get("ip") or ""),
-                    "ua": ua,
-                    "channel": _classify_channel(ua),
-                })
-    except OSError:
-        return []
+                        continue
+                    if not isinstance(raw, dict):
+                        continue
+                    ts = raw.get("at") or raw.get("ts") or 0
+                    try:
+                        ts = float(ts)
+                    except (TypeError, ValueError):
+                        ts = 0.0
+                    if ts <= 0:
+                        continue
+                    is_err = bool(raw.get("error"))
+                    status = raw.get("status")
+                    try:
+                        status = int(status) if status is not None else (500 if is_err else 200)
+                    except (TypeError, ValueError):
+                        status = 500 if is_err else 200
 
-    with _USAGE_CACHE_LOCK:
-        _USAGE_CACHE.update({
-            "path": path, "mtime": mtime, "size": size, "realm": cur_realm,
-            "rows": rows, "acct_counts": None,
-        })
-    return rows
+                    prompt_tok = max(0, _safe_int(raw.get("prompt_tokens"), 0))
+                    comp_tok = max(0, _safe_int(raw.get("completion_tokens"), 0))
+                    total_tok_raw = raw.get("total_tokens")
+                    total_tok = max(0, _safe_int(total_tok_raw, prompt_tok + comp_tok)) if total_tok_raw is not None else (prompt_tok + comp_tok)
+                    cached_raw = raw.get("cached_tokens")
+                    cached_reported = raw.get("cached_reported")
+                    if cached_reported is False and (cached_raw is None or _safe_int(cached_raw, 0) == 0):
+                        cached_tok = None
+                    elif cached_raw is not None:
+                        c_parsed = _safe_int(cached_raw, -1)
+                        cached_tok = c_parsed if c_parsed >= 0 else None
+                    else:
+                        cached_tok = None
+                    if cached_tok is not None and prompt_tok > 0:
+                        miss_tok = max(0, prompt_tok - cached_tok)
+                    elif cached_tok is not None:
+                        miss_tok = 0
+                    else:
+                        miss_tok = None
+
+                    raw_req = str(raw.get("requested_model") or raw.get("model") or "").strip()
+                    raw_res = str(raw.get("resolved_model") or "").strip()
+                    raw_up = str(raw.get("upstream_model_key") or "").strip()
+                    raw_act = str(raw.get("model") or "").strip()
+
+                    req_model = _resolve_model_display(raw_req, display_map)
+                    target_raw = ""
+                    if raw_up and raw_up.lower() != "auto":
+                        target_raw = raw_up
+                    elif raw_res and raw_res.lower() != "auto":
+                        target_raw = raw_res
+                    elif raw_act and raw_act.lower() != "auto":
+                        target_raw = raw_act
+                    target_disp = _resolve_model_display(target_raw, display_map) if target_raw else ""
+                    mapped = (
+                        target_disp
+                        if (target_disp and target_disp.lower() != "auto" and target_disp.lower() != req_model.lower())
+                        else None
+                    )
+
+                    cost = None
+                    if not is_err and (prompt_tok > 0 or comp_tok > 0):
+                        # When upstream_model_key is "auto", prefer the resolved/mapped model before "auto".
+                        price_cands = []
+                        if raw_up and raw_up.lower() != "auto":
+                            price_cands.append(raw_up)
+                        for cand in (target_raw, mapped, raw_res, raw_req, req_model):
+                            if cand and cand not in price_cands:
+                                price_cands.append(cand)
+                        for cand in price_cands:
+                            cost = _estimate_row_cost_usd(
+                                qoder_pricing, overrides,
+                                cand, prompt_tok, cached_tok or 0, comp_tok,
+                            )
+                            if cost is not None:
+                                break
+
+                    effort = raw.get("reasoning_effort_requested") or raw.get("reasoning_effort") or None
+                    if effort == "":
+                        effort = None
+
+                    elapsed_ms = raw.get("elapsed_ms")
+                    try:
+                        elapsed_ms = int(elapsed_ms) if elapsed_ms is not None else 0
+                    except (TypeError, ValueError):
+                        elapsed_ms = 0
+
+                    ttft_ms = raw.get("ttft_ms")
+                    try:
+                        ttft_ms = int(ttft_ms) if ttft_ms is not None else None
+                    except (TypeError, ValueError):
+                        ttft_ms = None
+
+                    gen_ms = raw.get("gen_ms")
+                    try:
+                        gen_ms = int(gen_ms) if gen_ms is not None else None
+                    except (TypeError, ValueError):
+                        gen_ms = None
+
+                    tps = raw.get("tokens_per_sec")
+                    try:
+                        tps = float(tps) if tps is not None else None
+                    except (TypeError, ValueError):
+                        tps = None
+
+                    credit_val = None
+                    if raw.get("credit") is not None:
+                        credit_parsed = _safe_float(raw.get("credit"), None)
+                        if credit_parsed is not None and not (math.isnan(credit_parsed) or math.isinf(credit_parsed)):
+                            credit_val = credit_parsed
+
+                    ua = raw.get("ua") or None
+                    row_realm_raw = raw.get("realm")
+                    if not row_realm_raw:
+                        try:
+                            row_realm_raw = px.exclusive_realm(raw_up or raw_req or raw_act)
+                        except Exception:
+                            row_realm_raw = ""
+                    rows.append({
+                        "id": idx,
+                        "ts": ts,
+                        "day": _local_day(ts),
+                        "hour": _local_hour(ts),
+                        "realm": to_ui_realm(row_realm_raw or cur_realm),
+                        "error": is_err,
+                        "status": status,
+                        "message": str(raw.get("message") or "") if is_err else None,
+                        "model": req_model or None,
+                        "mapped_model": str(mapped) if mapped else None,
+                        "effort": str(effort) if effort else None,
+                        "stream": bool(raw.get("stream")),
+                        "prompt_tokens": prompt_tok,
+                        "completion_tokens": comp_tok,
+                        "total_tokens": total_tok,
+                        "cache_hit_tokens": cached_tok,
+                        "cache_miss_tokens": miss_tok,
+                        "latency_ms": elapsed_ms,
+                        "first_token_ms": ttft_ms,
+                        "gen_ms": gen_ms,
+                        "tokens_per_sec": tps,
+                        "cost": cost,
+                        "credit": credit_val,
+                        "account_uid": str(raw.get("account") or ""),
+                        "key_id_raw": str(raw.get("key_id") or ""),
+                        "ip": str(raw.get("client_ip") or raw.get("ip") or ""),
+                        "ua": ua,
+                        "channel": _classify_channel(ua),
+                    })
+        except OSError:
+            return []
+
+        with _USAGE_CACHE_LOCK:
+            _USAGE_CACHE.update({
+                "path": path, "mtime": mtime, "size": size, "realm": cur_realm,
+                "rows": rows, "acct_counts": None,
+            })
+        return rows
 
 
 # ---------------------------------------------------------------------------
@@ -1504,12 +1581,21 @@ _HEATMAP_LOCK = threading.Lock()
 _HEATMAP_CACHE = {}  # ui_realm -> {"at": ts, "daily": {day: float}}
 
 
-def _cached_official_daily_credits(px, ui_realm="cn"):
+def _cached_official_daily_credits(px, ui_realm=None):
     """Read per-day official credit consumption from accounts' in-memory heatmap cache.
 
+    When ``ui_realm`` is None/empty, sums both ``cn`` and ``global`` realms so
+    all-realm summary/daily endpoints match ``_build_credits_flow``.
     Never forces slow blocking upstream calls on hot /api/stats/* paths unless
     an account already has a cached credit_usage snapshot.
     """
+    if ui_realm is None or str(ui_realm).strip() == "":
+        merged = {}
+        for hr in ("cn", "global"):
+            for d, v in _cached_official_daily_credits(px, hr).items():
+                merged[d] = merged.get(d, 0.0) + float(v or 0.0)
+        return merged
+
     qr = to_qoder_realm(ui_realm) or "cn"
     now = time.time()
     with _HEATMAP_LOCK:
@@ -1518,7 +1604,7 @@ def _cached_official_daily_credits(px, ui_realm="cn"):
             return cached["daily"]
 
     daily = {}
-    for acc in (px.POOL.accounts if px.POOL else []):
+    for acc in _pool_accounts(px):
         if getattr(acc, "realm", "cn") != qr:
             continue
         # Check cached attribute on account first (avoids blocking HTTP calls)
@@ -1529,7 +1615,7 @@ def _cached_official_daily_credits(px, ui_realm="cn"):
             for item in (cu.get("daily") or []):
                 d = item.get("date") or ""
                 if d:
-                    daily[d] = daily.get(d, 0.0) + float(item.get("value") or 0)
+                    daily[d] = daily.get(d, 0.0) + _safe_float(item.get("value"), 0.0)
     with _HEATMAP_LOCK:
         _HEATMAP_CACHE[qr] = {"at": now, "daily": daily}
     return daily
@@ -1562,9 +1648,17 @@ def _key_usage_map(rows):
 
 def _sanitize_key_models(raw_models):
     """Strip WorkBuddy-style realm prefixes (global:/intl:/cn:) from Qoder key model patterns."""
+    if raw_models is None:
+        return []
+    if isinstance(raw_models, str):
+        items = re.split(r"[,;\r\n]+", raw_models)
+    elif isinstance(raw_models, (list, tuple, set)):
+        items = raw_models
+    else:
+        return []
     out = []
     seen = set()
-    for item in (raw_models or []):
+    for item in items:
         s = str(item or "").strip()
         if not s:
             continue
@@ -1680,6 +1774,8 @@ def _date_window(days=7, start=None, end=None):
             d1 = datetime.date.fromisoformat(end[:10])
             if d0 > d1:
                 d0, d1 = d1, d0
+            if (d1 - d0).days > 3650:
+                d0 = d1 - datetime.timedelta(days=3650)
             return d0.isoformat(), d1.isoformat()
         except ValueError:
             pass
@@ -1714,7 +1810,7 @@ def _key_name_lookup(px):
 
 def _account_label_lookup(px):
     out = {}
-    for a in (px.POOL.accounts if px.POOL else []):
+    for a in _pool_accounts(px):
         nick = str(getattr(a, "nickname", "") or "")
         uid8 = a.uid[:8]
         label = ("%s(%s)" % (nick, uid8)) if nick else uid8
@@ -1790,7 +1886,7 @@ def _build_stats_summary(px, ui_realm=None):
 
     # Prefer real per-request credits logged in usage.jsonl; fall back to
     # official heatmap cache only when usage.jsonl has 0 credit recorded.
-    daily_cr = _cached_official_daily_credits(px, ui_realm or "cn")
+    daily_cr = _cached_official_daily_credits(px, ui_realm)
     today_cr = round(today_cr_sum if today_cr_sum > 0 else daily_cr.get(today, 0.0), 4)
     week_cr = round(
         week_cr_sum if week_cr_sum > 0 else sum(v for k, v in daily_cr.items() if k >= week_start),
@@ -1842,7 +1938,7 @@ def _build_stats_summary(px, ui_realm=None):
 def _build_stats_daily(px, days=14, ui_realm=None, start=None, end=None):
     d0, d1 = _date_window(days, start, end)
     rows = _filter_rows(_load_usage_rows(px), ui_realm=ui_realm, start_day=d0, end_day=d1)
-    daily_cr = _cached_official_daily_credits(px, ui_realm or "cn")
+    daily_cr = _cached_official_daily_credits(px, ui_realm)
     buckets = {}
     for r in rows:
         day = r["day"]
@@ -2144,8 +2240,12 @@ def _build_logs_page(px, query):
     knames = _key_name_lookup(px)
     alookup = _account_label_lookup(px)
 
-    page = max(1, int((query.get("page") or ["1"])[0] or 1))
-    size = max(1, min(200, int((query.get("size") or ["20"])[0] or 20)))
+    page, err_p = _parse_query_int(query, "page", 1, min_val=1)
+    if err_p:
+        raise ValueError(err_p)
+    size, err_s = _parse_query_int(query, "size", 20, min_val=1, max_val=200)
+    if err_s:
+        raise ValueError(err_s)
     days_raw = (query.get("days") or [""])[0]
     realm_raw = (query.get("realm") or [""])[0]
     ui_realm = to_ui_realm(realm_raw) if realm_raw else None
@@ -2415,10 +2515,34 @@ def _close_handler_conn(handler):
         handler.close_connection = True
 
 
+_PROXY_FORWARD_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP")
+
+
+def _has_proxy_forward_headers(handler):
+    hdrs = getattr(handler, "headers", None)
+    if not hdrs:
+        return False
+    if isinstance(hdrs, dict):
+        low = {str(k).lower() for k in hdrs.keys()}
+        return any(name.lower() in low for name in _PROXY_FORWARD_HEADERS)
+    return any(name in hdrs for name in _PROXY_FORWARD_HEADERS)
+
+
+def _is_direct_loopback(handler):
+    """True only for direct loopback clients with no reverse-proxy forwarding headers."""
+    try:
+        if not handler._client_is_loopback():
+            return False
+    except Exception:
+        return False
+    return not _has_proxy_forward_headers(handler)
+
+
 def _read_chunked_bytes(handler, max_bytes):
     """Decode a Transfer-Encoding: chunked request body with a hard byte cap."""
     chunks = []
     total = 0
+    empty_lines = 0
     while True:
         line = handler.rfile.readline(65536)
         if not line:
@@ -2426,20 +2550,31 @@ def _read_chunked_bytes(handler, max_bytes):
             raise BadRequestBody("incomplete chunked request body", status=400, close_connection=True)
         size_field = line.split(b";", 1)[0].strip()
         if not size_field:
+            empty_lines += 1
+            if empty_lines > 8:
+                _close_handler_conn(handler)
+                raise BadRequestBody("too many empty lines in chunked body", status=400, close_connection=True)
             continue
-        try:
-            size = int(size_field, 16)
-        except ValueError:
+        empty_lines = 0
+        if not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size_field):
             _close_handler_conn(handler)
             raise BadRequestBody("invalid chunked transfer size", status=400, close_connection=True)
-        if size < 0:
-            _close_handler_conn(handler)
-            raise BadRequestBody("negative chunked transfer size", status=400, close_connection=True)
+        size = int(size_field, 16)
         if size == 0:
+            trailer_lines = 0
+            trailer_bytes = 0
             while True:
                 trailer = handler.rfile.readline(65536)
-                if not trailer or trailer in (b"\r\n", b"\n"):
+                if not trailer:
+                    _close_handler_conn(handler)
+                    raise BadRequestBody("incomplete chunked trailers", status=400, close_connection=True)
+                if trailer in (b"\r\n", b"\n"):
                     break
+                trailer_lines += 1
+                trailer_bytes += len(trailer)
+                if trailer_lines > 64 or trailer_bytes > 65536:
+                    _close_handler_conn(handler)
+                    raise BadRequestBody("chunked trailers too large", status=400, close_connection=True)
             break
         total += size
         if total > max_bytes:
@@ -2712,11 +2847,53 @@ def _handle_api_inner(px, handler, method, path, query):
         except Exception as exc:
             _detail_error(handler, 400, str(exc))
             return True
-        current = px.qoder_settings.verified_panel_password_binding(
-            px.ACCOUNTS_DIR, body.get("current"))
-        if not current:
-            _detail_error(handler, 403, "当前密码不正确")
-            return True
+        client_ip = (getattr(handler, "client_address", None) or ("127.0.0.1", 0))[0]
+        now = time.time()
+        reserve = getattr(px, "_reserve_login_slot", None)
+        finish = getattr(px, "_finish_login_slot", None)
+        if callable(reserve) and callable(finish):
+            allowed, wait_sec = reserve(client_ip, now)
+            if not allowed:
+                _detail_error(handler, 429, "密码尝试过多，请等待 %d 秒" % max(1, wait_sec))
+                return True
+            current = ""
+            completed = False
+            try:
+                current = px.qoder_settings.verified_panel_password_binding(
+                    px.ACCOUNTS_DIR, body.get("current"))
+                completed = True
+            finally:
+                finish(client_ip, bool(current), now, record_failure=completed)
+            if not current:
+                time.sleep(0.5)
+                _detail_error(handler, 403, "当前密码不正确")
+                return True
+        elif hasattr(px, "_login_lock") and hasattr(px, "_login_attempts"):
+            with px._login_lock:
+                if hasattr(px, "_prune_login_attempts"):
+                    px._prune_login_attempts(now)
+                attempts = [t for t in px._login_attempts.get(client_ip, []) if now - t < 60]
+                px._login_attempts[client_ip] = attempts
+                if len(attempts) >= 5:
+                    wait_sec = max(1, int(60 - (now - attempts[0])))
+                    _detail_error(handler, 429, "密码尝试过多，请等待 %d 秒" % wait_sec)
+                    return True
+            current = px.qoder_settings.verified_panel_password_binding(
+                px.ACCOUNTS_DIR, body.get("current"))
+            if not current:
+                with px._login_lock:
+                    px._login_attempts.setdefault(client_ip, []).append(now)
+                time.sleep(0.5)
+                _detail_error(handler, 403, "当前密码不正确")
+                return True
+            with px._login_lock:
+                px._login_attempts.pop(client_ip, None)
+        else:
+            current = px.qoder_settings.verified_panel_password_binding(
+                px.ACCOUNTS_DIR, body.get("current"))
+            if not current:
+                _detail_error(handler, 403, "当前密码不正确")
+                return True
         try:
             binding = px.qoder_settings.set_panel_password(
                 px.ACCOUNTS_DIR, body.get("new"), expected_binding=current)
@@ -2951,7 +3128,7 @@ def _handle_api_inner(px, handler, method, path, query):
     if path == "/api/accounts/export" and method == "GET":
         qr_exp = to_qoder_realm((query.get("realm") or [""])[0])
         doc = px.qoder_accounts.build_export_document(
-            px.POOL.accounts if px.POOL else [], realm=qr_exp, include_secrets=False)
+            _pool_accounts(px), realm=qr_exp, include_secrets=False)
         body = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
         handler.send_response(200)
         handler.send_header("Content-Type", "application/json; charset=utf-8")
@@ -3050,9 +3227,33 @@ def _handle_api_inner(px, handler, method, path, query):
             body = _read_json_body(handler) or {}
             state = str(body.get("state") or "")
             req_realm = body.get("realm") or "cn"
-        res = px.POOL.poll_login(state) or {}
+        with _OAUTH_TARGETS_LOCK:
+            peek_expected = (_OAUTH_TARGETS.get(state) or {}).get("uid") or ""
+        if peek_expected:
+            try:
+                res = px.POOL.poll_login(state, expected_uid=peek_expected) or {}
+            except TypeError:
+                res = px.POOL.poll_login(state) or {}
+        else:
+            res = px.POOL.poll_login(state) or {}
         st = str(res.get("status") or "pending").lower()
         detail_msg = str(res.get("message") or res.get("error") or "").strip()
+        if st == "account_mismatch":
+            acc = res.get("account") or {}
+            got_uid = str(res.get("got_uid") or acc.get("uid") or "")
+            with _OAUTH_TARGETS_LOCK:
+                expected_info = _OAUTH_TARGETS.pop(state, None)
+            expected_uid = str(res.get("expected_uid") or (expected_info or {}).get("uid") or peek_expected)
+            handler._json(200, {
+                "status": "account_mismatch",
+                "uid": got_uid,
+                "expected_uid": expected_uid,
+                "nickname": acc.get("nickname") or "",
+                "realm": to_ui_realm(acc.get("realm") or req_realm or "cn"),
+                "message": "授权的账号（%s）与待重新登录的目标账号（%s）不一致，请切换账号后重试" % (
+                    acc.get("nickname") or got_uid[:8], expected_uid[:8]),
+            })
+            return True
         if st in ("ok", "success", "done", "completed"):
             acc = res.get("account") or {}
             got_uid = str(acc.get("uid") or "")
@@ -3113,6 +3314,9 @@ def _handle_api_inner(px, handler, method, path, query):
         return True
 
     if path == "/api/accounts/import-desktop" and method == "POST":
+        if not _is_direct_loopback(handler):
+            _detail_error(handler, 403, "仅允许本机回环扫描或导入本机客户端凭证")
+            return True
         body = _read_json_body(handler) or {}
         target_path = body.get("path")
         if target_path:
@@ -3140,7 +3344,7 @@ def _handle_api_inner(px, handler, method, path, query):
             item for item in raw_detected
             if isinstance(item, dict) and item.get("readable") and item.get("valid")
         ]
-        pool_uids = [a.uid for a in (px.POOL.accounts if px.POOL else [])]
+        pool_uids = [a.uid for a in _pool_accounts(px)]
         handler._json(200, {"detected": detected, "pool_uids": pool_uids})
         return True
 
@@ -3154,7 +3358,7 @@ def _handle_api_inner(px, handler, method, path, query):
             one = px.POOL.get(target_file) if px.POOL else None
             accs = [one] if one else []
         else:
-            accs = list(px.POOL.accounts) if px.POOL else []
+            accs = _pool_accounts(px)
             if want_qr:
                 accs = [a for a in accs if getattr(a, "realm", "cn") == want_qr]
         credits_map = {}
@@ -3206,7 +3410,7 @@ def _handle_api_inner(px, handler, method, path, query):
         import qoder_tasks
         qa = _checkin_accounts_mod(px)
         now_ts = time.time()
-        all_accs = list(px.POOL.accounts) if px.POOL else []
+        all_accs = _pool_accounts(px)
         realm_q = (query.get("realm") or [""])[0].strip().lower()
         if realm_q in ("cn", "global", "intl"):
             want_qr = to_qoder_realm(realm_q)
@@ -3282,7 +3486,7 @@ def _handle_api_inner(px, handler, method, path, query):
         body = _read_json_body(handler, allow_empty=True) or {}
         realm_raw = str((query.get("realm") or [body.get("realm") if isinstance(body, dict) else ""])[0] or "").strip()
         want_qr = to_qoder_realm(realm_raw) if realm_raw else None
-        pool_accs = list(px.POOL.accounts) if px.POOL else []
+        pool_accs = _pool_accounts(px)
         if want_qr:
             pool_accs = [a for a in pool_accs if getattr(a, "realm", "cn") == want_qr]
         targets, skipped = px._refreshable_accounts(pool_accs)
@@ -3323,16 +3527,23 @@ def _handle_api_inner(px, handler, method, path, query):
         return True
 
     if path == "/api/accounts/probe-models" and method == "POST":
+        from concurrent.futures import ThreadPoolExecutor
         body = _read_json_body(handler) or {}
         files = body.get("accounts") or body.get("files") or []
         models = body.get("models") or []
-        results = []
         summary = {"ok": 0, "rate": 0, "credit": 0, "auth": 0, "no_model": 0, "error": 0}
-        for uid in files[:20]:
+        target_accs = []
+        for uid in (files[:20] if isinstance(files, list) else []):
             acc = px.POOL.get(uid) if px.POOL else None
-            if not acc:
-                continue
-            for m in models[:10]:
+            if acc is not None:
+                target_accs.append(acc)
+        target_models = [str(m) for m in (models[:10] if isinstance(models, list) else []) if m]
+
+        def _probe_account(acc):
+            rows_acc = []
+            for idx_m, m in enumerate(target_models):
+                if idx_m > 0:
+                    time.sleep(0.4)
                 t0 = time.time()
                 try:
                     resp, _, _ = px.open_upstream(
@@ -3341,9 +3552,7 @@ def _handle_api_inner(px, handler, method, path, query):
                     )
                     with resp:
                         px.aggregate_stream(resp, m, None)
-                    status = "ok"
-                    msg = "OK"
-                    code = "200"
+                    status, code, msg = "ok", "200", "OK"
                 except px.RateLimited as exc:
                     status, code, msg = "rate", "429", str(exc.detail)[:120]
                 except px.UpstreamStatus as exc:
@@ -3352,13 +3561,28 @@ def _handle_api_inner(px, handler, method, path, query):
                     code, msg = str(exc.status), det[:120]
                 except Exception as exc:
                     status, code, msg = "error", "500", str(exc)[:120]
-                summary[status] += 1
-                results.append({
+                rows_acc.append({
                     "file": acc.uid, "uid": acc.uid, "nickname": acc.nickname or acc.uid[:8],
                     "realm": to_ui_realm(getattr(acc, "realm", "cn")), "model": m,
                     "status": status, "code": code, "message": msg,
                     "latency_ms": int((time.time() - t0) * 1000),
                 })
+            return rows_acc
+
+        results = []
+        if target_accs and target_models:
+            workers = min(4, len(target_accs))
+            if workers <= 1:
+                for acc in target_accs:
+                    results.extend(_probe_account(acc))
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    for rows_acc in ex.map(_probe_account, target_accs):
+                        results.extend(rows_acc)
+        for item in results:
+            st_key = item.get("status")
+            if st_key in summary:
+                summary[st_key] += 1
         handler._json(200, {"results": results, "summary": summary, "requests": len(results)})
         return True
 
@@ -3437,22 +3661,43 @@ def _handle_api_inner(px, handler, method, path, query):
             if action == "force-cooling" and method == "POST":
                 body = _read_json_body(handler) or {}
                 now = time.time()
+                max_cool_ts = now + 100 * 365 * 86400
                 if body.get("permanent"):
                     cool_ts = _parse_epoch(body.get("until")) or (now + 73 * 365 * 86400)
                 elif body.get("until"):
                     cool_ts = _parse_epoch(body.get("until")) or (now + 3600)
                 elif body.get("duration_seconds") is not None:
-                    secs = max(60, int(body.get("duration_seconds") or 3600))
+                    raw_d = body.get("duration_seconds")
+                    if isinstance(raw_d, bool):
+                        _detail_error(handler, 400, "duration_seconds 必须为整数")
+                        return True
+                    try:
+                        secs = max(60, int(raw_d if raw_d != "" else 3600))
+                    except (TypeError, ValueError):
+                        _detail_error(handler, 400, "duration_seconds 必须为整数")
+                        return True
                     cool_ts = now + secs
                 else:
-                    mins = max(1, int(body.get("minutes") or 10))
+                    raw_m = body.get("minutes")
+                    if isinstance(raw_m, bool):
+                        _detail_error(handler, 400, "minutes 必须为整数")
+                        return True
+                    try:
+                        mins = max(1, int(raw_m if (raw_m is not None and raw_m != "") else 10))
+                    except (TypeError, ValueError):
+                        _detail_error(handler, 400, "minutes 必须为整数")
+                        return True
                     cool_ts = now + mins * 60
+                cool_ts = max(now + 1, min(cool_ts, max_cool_ts))
                 acc.cooldown_until = cool_ts
                 reason = str(body.get("reason") or "").strip()[:120]
                 if reason:
                     acc.last_error = "手动冷却: %s" % reason
                 acc.save(px.ACCOUNTS_DIR)
-                until_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cool_ts))
+                try:
+                    until_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cool_ts))
+                except (OverflowError, OSError, ValueError):
+                    until_str = str(int(cool_ts))
                 handler._json(200, {
                     "ok": True, "uid": acc.uid, "until": until_str,
                     "message": "已冷却至 %s" % until_str,
@@ -3608,7 +3853,7 @@ def _handle_api_inner(px, handler, method, path, query):
         realm_raw = str((query.get("realm") or [body.get("realm") if isinstance(body, dict) else ""])[0] or "").strip()
         want_qr = to_qoder_realm(realm_raw) if realm_raw else None
         targets = [
-            a for a in (px.POOL.accounts if px.POOL else [])
+            a for a in _pool_accounts(px)
             if a.checkin_eligible() and (not want_qr or getattr(a, "realm", "cn") == want_qr)
         ]
         results = []
@@ -3669,7 +3914,7 @@ def _handle_api_inner(px, handler, method, path, query):
         realm_raw = str((query.get("realm") or [body.get("realm") if isinstance(body, dict) else ""])[0] or "").strip()
         want_qr = to_qoder_realm(realm_raw) if realm_raw else None
         targets = [
-            a for a in (px.POOL.accounts if px.POOL else [])
+            a for a in _pool_accounts(px)
             if a.checkin_eligible() and (not want_qr or getattr(a, "realm", "cn") == want_qr)
         ]
         results = []
@@ -3720,16 +3965,21 @@ def _handle_api_inner(px, handler, method, path, query):
                 want = not bool(getattr(px.SCHEDULER, "enabled", False))
             else:
                 want = bool(want)
-            px.SCHEDULER.enabled = want
-            if want:
-                px.SCHEDULER.start()
-            if hasattr(px.SCHEDULER, "_save_state"):
-                try:
-                    px.SCHEDULER._save_state()
-                except Exception:
-                    pass
-            if hasattr(px.SCHEDULER, "log"):
-                px.SCHEDULER.log("用户切换调度器状态为: %s" % ("启用" if want else "暂停"))
+            if hasattr(px.SCHEDULER, "set_enabled"):
+                px.SCHEDULER.set_enabled(want)
+                if want and hasattr(px.SCHEDULER, "start"):
+                    px.SCHEDULER.start()
+            else:
+                px.SCHEDULER.enabled = want
+                if want and hasattr(px.SCHEDULER, "start"):
+                    px.SCHEDULER.start()
+                if hasattr(px.SCHEDULER, "_save_state"):
+                    try:
+                        px.SCHEDULER._save_state()
+                    except Exception:
+                        pass
+                if hasattr(px.SCHEDULER, "log"):
+                    px.SCHEDULER.log("用户切换调度器状态为: %s" % ("启用" if want else "暂停"))
             handler._json(200, _format_scheduler_status(px))
         else:
             handler._json(200, {"enabled": False})
@@ -3879,13 +4129,13 @@ def _handle_api_inner(px, handler, method, path, query):
             return True
         if method == "POST":
             body = _read_json_body(handler) or {}
-            entries = px.qoder_settings.api_keys(px.ACCOUNTS_DIR)
             custom = str(body.get("custom_token") or body.get("key") or "").strip()
             if custom and len(custom) < 4:
                 _detail_error(handler, 400, "自定义密钥至少需要 4 个字符")
                 return True
-            if custom and any(str(e.get("key") or "") == custom for e in entries):
-                _detail_error(handler, 409, "该自定义密钥已存在，请更换其他值")
+            raw_models = body.get("models")
+            if raw_models is not None and not isinstance(raw_models, (list, tuple, str)):
+                _detail_error(handler, 400, "models 必须为字符串列表")
                 return True
             new_secret = custom if custom else ("qd-" + secrets.token_urlsafe(24))
             qr = to_qoder_realm(body.get("realm")) or ""
@@ -3896,12 +4146,33 @@ def _handle_api_inner(px, handler, method, path, query):
                 "realm": qr,
                 "enabled": body.get("enabled", True) is not False,
                 "created_at": time.strftime("%Y/%m/%d %H:%M"),
-                "models": _sanitize_key_models(body.get("models") or []),
+                "models": _sanitize_key_models(raw_models),
                 "note": str(body.get("note") or "").strip()[:120],
             }
-            entries.append(new_entry)
+
+            class _DupKeyError(Exception):
+                pass
+
+            def _add_key(entries):
+                if custom and any(str(e.get("key") or "") == custom for e in entries):
+                    raise _DupKeyError("该自定义密钥已存在，请更换其他值")
+                out = list(entries)
+                out.append(new_entry)
+                return out, new_secret
+
             try:
-                saved = px.qoder_settings.set_api_keys(px.ACCOUNTS_DIR, entries)
+                if hasattr(px.qoder_settings, "mutate_api_keys"):
+                    saved, _ = px.qoder_settings.mutate_api_keys(px.ACCOUNTS_DIR, _add_key)
+                else:
+                    entries = px.qoder_settings.api_keys(px.ACCOUNTS_DIR)
+                    out, _ = _add_key(entries)
+                    saved = px.qoder_settings.set_api_keys(px.ACCOUNTS_DIR, out)
+            except _DupKeyError as exc:
+                _detail_error(handler, 409, str(exc))
+                return True
+            except OSError as exc:
+                _detail_error(handler, 500, "保存密钥失败: %s" % exc)
+                return True
             except Exception as exc:
                 _detail_error(handler, 400, str(exc))
                 return True
@@ -3923,38 +4194,92 @@ def _handle_api_inner(px, handler, method, path, query):
         return True
 
     if path == "/api/keys/import-local/status" and method == "GET":
-        handler._json(200, {"enabled": False, "local_caller": handler._client_is_loopback(), "clients": []})
+        handler._json(200, {"enabled": False, "local_caller": _is_direct_loopback(handler), "clients": []})
         return True
 
     m_key = re.match(r"^/api/keys/([^/]+)(?:/([^/]+))?$", path)
     if m_key:
         kid = urllib.parse.unquote(m_key.group(1))
         action = m_key.group(2) or ""
+        if not action and method == "PATCH":
+            body = _read_json_body(handler) or {}
+            if "models" in body and body["models"] is not None and not isinstance(body["models"], (list, tuple, str)):
+                _detail_error(handler, 400, "models 必须为字符串列表")
+                return True
+
+            def _patch_key(entries):
+                target_idx = next(
+                    (i for i, e in enumerate(entries)
+                     if str(e.get("id") or "") == kid or str(key_int_id(e.get("id") or "")) == kid),
+                    -1,
+                )
+                if target_idx < 0:
+                    raise KeyError("密钥不存在")
+                out = list(entries)
+                cur = dict(out[target_idx])
+                if "name" in body:
+                    cur["name"] = str(body["name"] or "").strip() or cur["name"]
+                if "enabled" in body:
+                    cur["enabled"] = bool(body["enabled"])
+                if "realm" in body:
+                    r = str(body["realm"] or "").strip().lower()
+                    cur["realm"] = "intl" if r in ("intl", "global") else ("cn" if r == "cn" else "")
+                if "models" in body and body["models"] is not None:
+                    cur["models"] = _sanitize_key_models(body["models"])
+                if "note" in body:
+                    cur["note"] = str(body["note"] or "").strip()[:120]
+                out[target_idx] = cur
+                return out, cur
+
+            try:
+                if hasattr(px.qoder_settings, "mutate_api_keys"):
+                    _, updated = px.qoder_settings.mutate_api_keys(px.ACCOUNTS_DIR, _patch_key)
+                else:
+                    entries = px.qoder_settings.api_keys(px.ACCOUNTS_DIR)
+                    out, updated = _patch_key(entries)
+                    px.qoder_settings.set_api_keys(px.ACCOUNTS_DIR, out)
+            except KeyError:
+                _detail_error(handler, 404, "密钥不存在")
+                return True
+            except OSError as exc:
+                _detail_error(handler, 500, "更新密钥失败: %s" % exc)
+                return True
+            except Exception as exc:
+                _detail_error(handler, 400, str(exc))
+                return True
+            handler._json(200, _map_key_entry(updated, _key_usage_map(_load_usage_rows(px))))
+            return True
+        if not action and method == "DELETE":
+            def _delete_key(entries):
+                target_idx = next(
+                    (i for i, e in enumerate(entries)
+                     if str(e.get("id") or "") == kid or str(key_int_id(e.get("id") or "")) == kid),
+                    -1,
+                )
+                if target_idx < 0:
+                    raise KeyError("密钥不存在")
+                out = list(entries)
+                out.pop(target_idx)
+                return out, True
+
+            try:
+                if hasattr(px.qoder_settings, "mutate_api_keys"):
+                    px.qoder_settings.mutate_api_keys(px.ACCOUNTS_DIR, _delete_key)
+                else:
+                    entries = px.qoder_settings.api_keys(px.ACCOUNTS_DIR)
+                    out, _ = _delete_key(entries)
+                    px.qoder_settings.set_api_keys(px.ACCOUNTS_DIR, out)
+            except KeyError:
+                _detail_error(handler, 404, "密钥不存在")
+                return True
+            except OSError as exc:
+                _detail_error(handler, 500, "删除密钥失败: %s" % exc)
+                return True
+            handler._json(200, {"ok": True})
+            return True
         entries, idx, entry = _find_key_entry(px, kid)
         if idx < 0:
             _detail_error(handler, 404, "密钥不存在")
-            return True
-        if not action and method == "PATCH":
-            body = _read_json_body(handler) or {}
-            if "name" in body:
-                entry["name"] = str(body["name"] or "").strip() or entry["name"]
-            if "enabled" in body:
-                entry["enabled"] = bool(body["enabled"])
-            if "realm" in body:
-                r = str(body["realm"] or "").strip().lower()
-                entry["realm"] = "intl" if r in ("intl", "global") else ("cn" if r == "cn" else "")
-            if "models" in body and isinstance(body["models"], list):
-                entry["models"] = _sanitize_key_models(body["models"])
-            if "note" in body:
-                entry["note"] = str(body["note"] or "").strip()[:120]
-            entries[idx] = entry
-            px.qoder_settings.set_api_keys(px.ACCOUNTS_DIR, entries)
-            handler._json(200, _map_key_entry(entry, _key_usage_map(_load_usage_rows(px))))
-            return True
-        if not action and method == "DELETE":
-            entries.pop(idx)
-            px.qoder_settings.set_api_keys(px.ACCOUNTS_DIR, entries)
-            handler._json(200, {"ok": True})
             return True
         if action == "reveal" and method == "POST":
             if px.qoder_settings.panel_password_is_default(px.ACCOUNTS_DIR):
@@ -3977,7 +4302,10 @@ def _handle_api_inner(px, handler, method, path, query):
 
     if path == "/api/stats/daily" and method == "GET":
         r = (query.get("realm") or [""])[0]
-        days = int((query.get("days") or ["14"])[0] or 14)
+        days, err = _parse_query_int(query, "days", 14, min_val=1, max_val=3650)
+        if err:
+            _detail_error(handler, 400, err)
+            return True
         start = (query.get("start") or [None])[0]
         end = (query.get("end") or [None])[0]
         handler._json(200, _build_stats_daily(
@@ -3992,7 +4320,10 @@ def _handle_api_inner(px, handler, method, path, query):
 
     if path == "/api/stats/credits" and method == "GET":
         r = (query.get("realm") or [""])[0]
-        days = int((query.get("days") or ["7"])[0] or 7)
+        days, err = _parse_query_int(query, "days", 7, min_val=1, max_val=3650)
+        if err:
+            _detail_error(handler, 400, err)
+            return True
         start = (query.get("start") or [None])[0]
         end = (query.get("end") or [None])[0]
         handler._json(200, _build_credits_flow(
@@ -4001,7 +4332,10 @@ def _handle_api_inner(px, handler, method, path, query):
 
     if path == "/api/stats/by-model" and method == "GET":
         r = (query.get("realm") or [""])[0]
-        days = int((query.get("days") or ["7"])[0] or 7)
+        days, err = _parse_query_int(query, "days", 7, min_val=1, max_val=3650)
+        if err:
+            _detail_error(handler, 400, err)
+            return True
         handler._json(200, _build_breakdown(
             px, by="model", days=days, ui_realm=to_ui_realm(r) if r else None,
             start=(query.get("start") or [None])[0], end=(query.get("end") or [None])[0]))
@@ -4009,7 +4343,10 @@ def _handle_api_inner(px, handler, method, path, query):
 
     if path == "/api/stats/by-key" and method == "GET":
         r = (query.get("realm") or [""])[0]
-        days = int((query.get("days") or ["7"])[0] or 7)
+        days, err = _parse_query_int(query, "days", 7, min_val=1, max_val=3650)
+        if err:
+            _detail_error(handler, 400, err)
+            return True
         handler._json(200, _build_breakdown(
             px, by="key", days=days, ui_realm=to_ui_realm(r) if r else None,
             start=(query.get("start") or [None])[0], end=(query.get("end") or [None])[0]))
@@ -4017,7 +4354,10 @@ def _handle_api_inner(px, handler, method, path, query):
 
     if path == "/api/stats/by-account" and method == "GET":
         r = (query.get("realm") or [""])[0]
-        days = int((query.get("days") or ["7"])[0] or 7)
+        days, err = _parse_query_int(query, "days", 7, min_val=1, max_val=3650)
+        if err:
+            _detail_error(handler, 400, err)
+            return True
         handler._json(200, _build_by_account(
             px, days=days, ui_realm=to_ui_realm(r) if r else None,
             start=(query.get("start") or [None])[0], end=(query.get("end") or [None])[0]))
@@ -4025,14 +4365,20 @@ def _handle_api_inner(px, handler, method, path, query):
 
     if path == "/api/stats/by-account-model" and method == "GET":
         r = (query.get("realm") or [""])[0]
-        days = int((query.get("days") or ["7"])[0] or 7)
+        days, err = _parse_query_int(query, "days", 7, min_val=1, max_val=3650)
+        if err:
+            _detail_error(handler, 400, err)
+            return True
         handler._json(200, _build_by_account_model(
             px, days=days, ui_realm=to_ui_realm(r) if r else None,
             start=(query.get("start") or [None])[0], end=(query.get("end") or [None])[0]))
         return True
 
     if path == "/api/stats/realtime" and method == "GET":
-        days = int((query.get("days") or ["1"])[0] or 1)
+        days, err = _parse_query_int(query, "days", 1, min_val=1, max_val=365)
+        if err:
+            _detail_error(handler, 400, err)
+            return True
         rows = _load_usage_rows(px)
         cn_c = _pool_counts_for(px, "cn")
         gl_c = _pool_counts_for(px, "global")
@@ -4106,7 +4452,12 @@ def _handle_api_inner(px, handler, method, path, query):
 
     # ── 9. Request Logs ───────────────────────────────────────────────────
     if path == "/api/logs" and method == "GET":
-        handler._json(200, _build_logs_page(px, query))
+        try:
+            payload = _build_logs_page(px, query)
+        except ValueError as exc:
+            _detail_error(handler, 400, str(exc))
+            return True
+        handler._json(200, payload)
         return True
 
     if path == "/api/logs/clear" and method == "POST":
@@ -4176,7 +4527,7 @@ def _handle_api_inner(px, handler, method, path, query):
         return True
 
     if path in ("/api/agents/apply", "/api/agents/restore") and method == "POST":
-        if not handler._client_is_loopback():
+        if not _is_direct_loopback(handler):
             _detail_error(handler, 403, "仅允许本机回环写入客户端配置")
             return True
         body = _read_json_body(handler) or {}
@@ -4188,7 +4539,10 @@ def _handle_api_inner(px, handler, method, path, query):
                 model = str(body.get("model") or "").strip() or None
                 models = None
                 if body.get("fetch_models"):
-                    models = px.qoder_agents.fetch_models_from_gateway(base_url, api_key)
+                    if hasattr(px, "gateway_models_for_agents_for_key"):
+                        models = px.gateway_models_for_agents_for_key(api_key)
+                    else:
+                        models = px.qoder_agents.fetch_models_from_gateway(base_url, api_key)
                 res = px.qoder_agents.integrate(
                     px.ACCOUNTS_DIR, cid, base_url, api_key, model=model, models=models)
             else:
@@ -4207,12 +4561,7 @@ def _handle_api_inner(px, handler, method, path, query):
             v["anthropic_thinking_setting"] = px.qoder_settings.anthropic_thinking(px.ACCOUNTS_DIR)
             sd = v.get("shutdown")
             if isinstance(sd, dict) and sd.get("can_shutdown"):
-                is_loop = handler._client_is_loopback()
-                has_fwd = any(
-                    (handler.headers.get(h) or "").strip()
-                    for h in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "CF-Connecting-IP")
-                )
-                if not is_loop or has_fwd:
+                if not _is_direct_loopback(handler):
                     sd = dict(sd)
                     sd["can_shutdown"] = False
                     v["shutdown"] = sd
@@ -4504,7 +4853,7 @@ def _handle_api_inner(px, handler, method, path, query):
         handler._json(200, {
             "manager": px.VERSION,
             "upstream_connected": True,
-            "upstream_accounts": len(px.POOL.accounts) if px.POOL else 0,
+            "upstream_accounts": len(_pool_accounts(px)),
             "upstream_dir": px.ACCOUNTS_DIR,
         })
         return True

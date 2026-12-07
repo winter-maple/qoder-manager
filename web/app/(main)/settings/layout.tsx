@@ -196,31 +196,30 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   }
 
   async function saveGatewaySettings() {
-    const concRaw = teamMaxConcurrency.trim();
-    let concPayload: number = 0;
-    if (concRaw !== '') {
-      if (!/^\d+$/.test(concRaw)) {
-        notify.warn(t('settings.teamConcurrencyInvalidInt'));
-        return;
+    let concPayload: number | undefined;
+    if (!teamMaxConcurrencyEnv) {
+      const concRaw = teamMaxConcurrency.trim();
+      concPayload = 0;
+      if (concRaw !== '') {
+        if (!/^\d+$/.test(concRaw)) {
+          notify.warn(t('settings.teamConcurrencyInvalidInt'));
+          return;
+        }
+        const parsed = Number(concRaw);
+        if (parsed < 1 || parsed > 16) {
+          notify.warn(t('settings.teamConcurrencyInvalidRange'));
+          return;
+        }
+        concPayload = parsed;
       }
-      const parsed = Number(concRaw);
-      if (parsed < 1 || parsed > 16) {
-        notify.warn(t('settings.teamConcurrencyInvalidRange'));
-        return;
-      }
-      concPayload = parsed;
     }
     setSaving(true);
     try {
       const payload: Record<string, unknown> = {
         realm,
         omit_default_system_prompt: omitSysPrompt,
-        team_max_concurrency: concPayload,
-        banned_models: bannedModels
-          .split(/[\n,;]+/)
-          .map((s) => s.trim())
-          .filter(Boolean),
       };
+      if (concPayload !== undefined) payload.team_max_concurrency = concPayload;
       if (!identityGuardEnv) payload.identity_guard = identityGuard;
       if (!webToolsEnv) payload.web_tools = webTools;
       if (!toolEchoModeEnv) {
@@ -230,6 +229,24 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
         payload.anthropic_thinking = anthropicThinking === '__default__' ? '' : anthropicThinking;
       }
       await qoderApi.saveSettings(payload);
+      notify.ok(t('settings.gatewaySaved'));
+      await reload();
+    } catch (e) {
+      notify.err(errText(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveBannedModels() {
+    setSaving(true);
+    try {
+      await qoderApi.saveSettings({
+        banned_models: bannedModels
+          .split(/[\n,;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      });
       notify.ok(t('settings.gatewaySaved'));
       await reload();
     } catch (e) {
@@ -387,12 +404,16 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                         ? t('settings.teamConcurrencyEffectiveEnv', {n: effectiveTeamConcurrency, env: teamMaxConcurrencyEnv})
                         : t('settings.teamConcurrencyEffective', {n: effectiveTeamConcurrency})}
                     </span>
+                    {teamMaxConcurrencyEnv && (
+                      <span className="ml-1.5 text-[10px] text-amber-500">{t('settings.envLockedShort')}</span>
+                    )}
                   </Label>
                   <Input
                     type="number"
                     min={1}
                     max={16}
                     step={1}
+                    disabled={Boolean(teamMaxConcurrencyEnv)}
                     value={teamMaxConcurrency}
                     onChange={(e) => setTeamMaxConcurrency(e.target.value)}
                     placeholder={t('settings.teamConcurrencyPlaceholder', {n: effectiveTeamConcurrency})}
@@ -628,7 +649,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   <h2 className="text-sm font-medium">{t('settings.bannedModelsTitle')}</h2>
                   <p className="text-xs text-muted-foreground">{t('settings.bannedModelsDesc')}</p>
                 </div>
-                <Button size="sm" className="rounded-full" disabled={saving || isInitialLoading} onClick={() => void saveGatewaySettings()}>
+                <Button size="sm" className="rounded-full" disabled={saving || isInitialLoading} onClick={() => void saveBannedModels()}>
                   {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
                   {t('settings.bannedModelsSave')}
                 </Button>

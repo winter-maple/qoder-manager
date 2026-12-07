@@ -151,8 +151,13 @@ http.interceptors.response.use(
       // 会话失效：清掉缓存的登录态，避免仍显示管理员入口。
       // `hadSession` 决定要不要说「会话已过期」：首次访问本来就没有会话，
       // 那是「请登录」而不是「过期了」（用户会以为面板坏了）。
-      const hadSession = !!window.sessionStorage.getItem('wb-me');
-      window.sessionStorage.removeItem('wb-me');
+      let hadSession = false;
+      try {
+        hadSession = !!window.sessionStorage.getItem('wb-me');
+        window.sessionStorage.removeItem('wb-me');
+      } catch {
+        /* ignore restricted storage */
+      }
       const path = window.location.pathname;
       // **公开页不跳登录页**：红包抽奖页就是给没账号的人看的（同事朋友收到链接
       // 直接打开），而它自己也会加载 /api/me（根 layout 的 AuthProvider 一挂载
@@ -475,9 +480,12 @@ export const accountApi = {
     post<{ok: boolean; message: string}>(
       `/api/accounts/${encodeURIComponent(file)}/refresh${groupQs(upstreamId)}`),
   /** 账号 × 模型主动探测（issue #270）：files 为账号文件名，models 为模型 id。 */
-  probeModels: (files: string[], models: string[], upstreamId?: number | null) =>
-    post<ProbeModelsResponse>(`/api/accounts/probe-models${groupQs(upstreamId)}`,
-                              {accounts: files, models}),
+  probeModels: (files: string[], models: string[], upstreamId?: number | null, signal?: AbortSignal) =>
+    http.post<ProbeModelsResponse>(
+      `/api/accounts/probe-models${groupQs(upstreamId)}`,
+      {accounts: files, models},
+      {timeout: 180000, signal},
+    ).then((r) => r.data),
   /** 一键刷新所有账号的 accessToken（真实续期，末尾只重载一次上游） */
   refreshAllTokens: (upstreamId?: number | null, realm?: Realm) => {
     const qs = new URLSearchParams();

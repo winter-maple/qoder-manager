@@ -72,6 +72,7 @@ import qoder_identity_guard
 import qoder_routing
 import qoder_admin
 import qoder_logpaths
+import qoder_net_policy
 import qoder_pricing
 import qoder_settings
 import qoder_session_cache
@@ -195,40 +196,10 @@ def key_model_message(entry, model):
             % (name, asked, allowed))
 
 
-# 198.18.0.0/15 (RFC 2544 benchmarking) 与 fdfe:dcba:9876::/48 被 Clash/mihomo
-# 等本地代理用作 fake-IP DNS 段：开启透明代理的机器上所有公网域名都会解析到
-# 这些网段。命中它说明 DNS 已被本机代理接管、真实 IP 不可见，此时跳过解析级
-# 校验（名称级校验已完成）。
-_FAKEIP_NETS = [
-    ipaddress.ip_network("198.18.0.0/15"),
-    ipaddress.ip_network("2001:2::/48"),
-    ipaddress.ip_network("fdfe:dcba:9876::/48"),
-]
-# 与 qoder_accounts 同款：macOS 的 getaddrinfo 会同时返回 IPv4 与
-# IPv4-translated IPv6（::ffff:0:c612:2d），需要按内嵌 IPv4 识别 fake-IP。
-_FAKEIP_V4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
-
-
-def _is_fake_ip(ip):
-    candidates = [ip]
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            candidates.append(ip.ipv4_mapped)
-        elif ip in _FAKEIP_V4_TRANSLATED:
-            candidates.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
-    return any(addr in net for addr in candidates for net in _FAKEIP_NETS)
-
-
-def _host_boundary_violation(ip, allow_local):
-    """True when the resolved/IP address must be refused."""
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if ip.is_loopback:
-        return not allow_local
-    if (ip.is_private or ip.is_reserved or ip.is_link_local
-            or ip.is_multicast or ip.is_unspecified or not ip.is_global):
-        return True
-    return False
+_FAKEIP_NETS = qoder_net_policy.FAKEIP_NETS
+_FAKEIP_V4_TRANSLATED = qoder_net_policy.FAKEIP_V4_TRANSLATED
+_is_fake_ip = qoder_net_policy.is_fake_ip
+_host_boundary_violation = qoder_net_policy.host_boundary_violation
 
 
 _ORIG_GETADDRINFO = socket.getaddrinfo
@@ -309,10 +280,17 @@ def _resolve_host_addrs(host, port, timeout=None):
         try:
             threading.Thread(target=_worker, name="qd-dns-resolve", daemon=True).start()
         except Exception:
-            with _DNS_INFLIGHT_LOCK:
-                if _DNS_INFLIGHT.get(key) is slot:
-                    _DNS_INFLIGHT.pop(key, None)
-            return resolver(host, port, type=socket.SOCK_STREAM)
+            try:
+                slot["infos"] = resolver(host, port, type=socket.SOCK_STREAM)
+                return slot["infos"]
+            except Exception as exc:
+                slot["err"] = exc
+                raise
+            finally:
+                with _DNS_INFLIGHT_LOCK:
+                    if _DNS_INFLIGHT.get(key) is slot:
+                        _DNS_INFLIGHT.pop(key, None)
+                slot["event"].set()
     if not slot["event"].wait(float(eff_timeout)):
         raise socket.gaierror(
             getattr(socket, "EAI_AGAIN", 11002),
@@ -388,6 +366,9 @@ def validate_public_http_url(url, allow_local=False):
         with _DNS_PUBLIC_CACHE_LOCK:
             _DNS_PUBLIC_CACHE[(host, port)] = time.monotonic() + _DNS_PUBLIC_CACHE_TTL
     return url
+
+
+_ORIG_VALIDATE_PUBLIC_URL = validate_public_http_url
 
 
 # 双区自动路由（#26 步1/步2）：默认开启。**显式指定永远优先** —— 本开关只作用于
@@ -690,7 +671,8 @@ class UpstreamStatus(Exception):
 # and get no ACAO header - that keeps a stray LAN page from reading them.
 CORS_PATH_PREFIXES = ("/v1", "/chat", "/completions", "/models", "/responses")
 MANAGEMENT_PATH_PREFIXES = ("/v1/usage", "/usage", "/accounts", "/settings",
-                            "/tasks", "/scheduler", "/panel", "/logs")
+                            "/tasks", "/scheduler", "/panel", "/logs",
+                            "/v1/models/refresh", "/models/refresh")
 
 
 def cors_origin_allowed(path):
@@ -704,7 +686,7 @@ def cors_origin_allowed(path):
 def _normalize_origin(origin):
     """Return canonical scheme://host[:port] for an HTTP(S) Origin header, or ''."""
     raw = str(origin or "").strip()
-    if not raw:
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         return ""
     try:
         parsed = urlparse(raw)
@@ -741,7 +723,7 @@ def cors_allowed_origin(path, origin=""):
     - Explicit QD_CORS_ORIGINS (comma-separated origins, or '*') takes precedence.
     - By default (QD_CORS_ORIGINS unset), never emit wildcard '*' on unauthenticated
       localhost: only loopback browser origins (http(s)://127.0.0.1 / localhost / [::1])
-      are echoed back, blocking arbitrary internet pages from reading local inference APIs.
+      are echoed back (normalized), blocking arbitrary internet pages and control-char injection.
     """
     if not cors_origin_allowed(path):
         return ""
@@ -755,9 +737,10 @@ def cors_allowed_origin(path, origin=""):
         if not norm_req:
             return ""
         allowed_set = {_normalize_origin(e) for e in entries if _normalize_origin(e)}
-        return req_origin if norm_req in allowed_set else ""
-    if req_origin and _is_loopback_origin(req_origin):
-        return req_origin
+        return norm_req if norm_req in allowed_set else ""
+    norm_req = _normalize_origin(req_origin)
+    if norm_req and _is_loopback_origin(norm_req):
+        return norm_req
     return ""
 
 
@@ -903,11 +886,11 @@ def auth_required():
 def identify_key(supplied):
     """Return the key entry a caller used, or None when nothing matches.
 
-    Once the panel has at least one key, those keys are the only accepted
-    credentials - otherwise a launcher key left in a .bat file would silently
-    keep working after the panel was locked down.
+    Once panel API-key authentication has been provisioned (including after
+    disabling or deleting all managed keys), a legacy launcher API_KEY must
+    never silently resurrect access.
     """
-    extra = () if configured_keys() else (API_KEY,)
+    extra = () if qoder_settings.api_keys_configured(ACCOUNTS_DIR) else (API_KEY,)
     return qoder_settings.match_api_key(ACCOUNTS_DIR, supplied, extra_keys=extra)
 
 
@@ -1807,11 +1790,23 @@ ACCOUNTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "account
 REALM_STATE_FILE = os.path.join(ACCOUNTS_DIR, "active_realm.json")
 
 
+def _realm_state_path():
+    state_dir = Path(ACCOUNTS_DIR).resolve()
+    state_file = state_dir / os.path.basename(REALM_STATE_FILE)
+    if not state_file.is_relative_to(state_dir):
+        raise ValueError("realm state path escapes base directory")
+    return state_file
+
+
 def load_persisted_realm():
     global CURRENT_REALM
-    if os.path.isfile(REALM_STATE_FILE):
+    try:
+        state_file = _realm_state_path()
+    except Exception:
+        state_file = Path(REALM_STATE_FILE)
+    if state_file.is_file():
         try:
-            with open(REALM_STATE_FILE, "r", encoding="utf-8") as fh:
+            with open(state_file, "r", encoding="utf-8") as fh:
                 d = json.load(fh)
                 r = d.get("realm")
                 if r in ("intl", "cn"):
@@ -1829,9 +1824,7 @@ def save_persisted_realm(realm):
         try:
             state_dir = Path(ACCOUNTS_DIR).resolve()
             state_dir.mkdir(parents=True, exist_ok=True)
-            state_file = state_dir / os.path.basename(REALM_STATE_FILE)
-            if not state_file.is_relative_to(state_dir):
-                raise ValueError("realm state path escapes base directory")
+            state_file = _realm_state_path()
             _atomic_write_text(
                 state_file,
                 json.dumps({"realm": realm, "updated_at": time.time(),
@@ -3051,6 +3044,37 @@ def gateway_models_for_agents(realm=None):
     return {"models": out[:80]}
 
 
+def gateway_models_for_agents_for_key(api_key=""):
+    """Resolve agent-apply model list locally from this gateway without outbound HTTP (anti-SSRF).
+
+    Validates ``api_key`` when gateway auth is required, applies the key's realm
+    and model whitelist as well as global ``banned_models``, and returns up to
+    80 model entries compatible with ``qoder_agents.integrate(..., models=...)``.
+    """
+    supplied = str(api_key or "").strip()
+    entry = identify_key(supplied) if supplied else None
+    if auth_required() and entry is None:
+        raise qoder_agents.AgentConfigError(
+            "the gateway rejected the API key (HTTP 401)")
+    key_realm = str((entry or {}).get("realm") or "").strip() or None
+    raw_models = (gateway_models_for_agents(realm=key_realm) or {}).get("models") or []
+    filtered = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        if is_model_banned(mid, realm=key_realm):
+            continue
+        if entry and entry.get("models"):
+            cands = _model_names_for_gate(mid, realm=key_realm, include_raw_on_resolve=False)
+            if not (cands and any(qoder_settings.key_allows_model(entry, cand) for cand in cands)):
+                continue
+        filtered.append(item)
+    return filtered[:80]
+
+
 def runtime_settings_view():
     """Current panel-visible settings (never returns the password or the key)."""
     key = API_KEY or ""
@@ -3572,9 +3596,18 @@ def read_local_models(realm=None):
 _MODELS_DISK_CACHE_TTL = 7 * 24 * 3600      # 7 天（动态失败时保底，issue #58）
 
 
+def _normalize_realm_name(realm, default=None):
+    """Validate and normalize realm name strictly to 'cn' or 'intl'."""
+    raw = str(realm or "").strip().lower()
+    if raw in ("cn", "intl"):
+        return raw
+    return default
+
+
 def _models_cache_path(realm):
-    """动态模型清单的磁盘缓存路径（issue #58）。"""
-    return os.path.join(ACCOUNTS_DIR, "models-cache-%s.json" % (realm or "cn"))
+    """动态模型清单的磁盘缓存路径（issue #58；严防非法 realm 路径穿越）。"""
+    safe = _normalize_realm_name(realm, default="cn")
+    return os.path.join(ACCOUNTS_DIR, "models-cache-%s.json" % safe)
 
 
 def _save_models_cache(realm, live):
@@ -3762,7 +3795,7 @@ def fetch_models(realm=None, allow_network=True):
     60s memo——磁盘 IO 每分钟至多一次。请求路径里调 read_dynamic_models
     会多一次 model/list 出站调用（打乱 failover 序列）并触发 POOL.pick。
     """
-    r = realm or CURRENT_REALM
+    r = _normalize_realm_name(realm, default=CURRENT_REALM)
     with _lock:
         c = _models_cache.get(r) or {"at": 0.0, "data": None}
         if c["data"] and time.time() - c["at"] < 300:
@@ -4668,7 +4701,26 @@ def reasoning_extra_params(payload):
 # ---------------------------------------------------------------------------
 # 一键更新（面板按钮 -> 下载 release -> 校验 -> 备份 -> 替换 -> 自动重启）
 # ---------------------------------------------------------------------------
-_LAUNCH_ARGV = list(sys.argv)          # 更新后按原参数重启
+def _sanitize_restart_argv(argv):
+    """Strip one-shot secret bootstrap flags (--panel-password) before self-update restart."""
+    out = []
+    skip_next = False
+    for arg in list(argv or []):
+        if skip_next:
+            skip_next = False
+            continue
+        s = str(arg)
+        if s == "--panel-password":
+            skip_next = True
+            continue
+        if s.startswith("--panel-password="):
+            continue
+        out.append(arg)
+    return out
+
+
+_LAUNCH_ARGV = list(sys.argv)                    # 更新后按原参数重启（原地剔除一次性口令参数）
+_LAUNCH_ARGV[:] = _sanitize_restart_argv(_LAUNCH_ARGV)
 APP_ROOT = os.path.dirname(os.path.abspath(__file__))
 UPDATE_DISABLED = str(os.environ.get("QD_UPDATE_DISABLE") or "").strip().lower() \
     in ("1", "on", "true", "yes", "enable", "enabled")
@@ -4676,19 +4728,11 @@ _UPDATE_LOCK = threading.Lock()
 
 
 def _update_allow_remote():
-    return str(os.environ.get("QD_UPDATE_ALLOW_REMOTE") or "").strip().lower() \
-        in ("1", "on", "true", "yes", "enable", "enabled")
+    return qoder_net_policy.env_bool("QD_UPDATE_ALLOW_REMOTE", default=False)
 
 
 def _is_loopback(host):
-    host = str(host or "").lower()
-    if host == "localhost":
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+    return qoder_net_policy.is_loopback_host(host)
 
 
 # ---------------------------------------------------------------------------
@@ -5336,6 +5380,7 @@ BAD_ARGS_ERROR_DETAIL = ("upstream tool-call echo contains invalid JSON "
 
 # issue #49 方向 C 的节流状态：一分钟最多一条 WARN，其余只计数——
 # 形态3（54 组空壳）一次会话就能刷出几十条，不节流会把日志淹掉。
+_LEAK_WARN_LOCK = threading.Lock()
 _LEAK_WARN_STATE = {"last": 0.0, "suppressed": 0, "total": 0}
 _LEAK_WARN_INTERVAL = 60.0
 
@@ -5354,18 +5399,20 @@ def _log_unrecovered_leak(text, where="chat"):
         dsml = t.count("DSML")
         if not marks and not dsml:
             return
-        st = _LEAK_WARN_STATE
-        st["total"] += 1
-        now = time.time()
-        if now - st["last"] < _LEAK_WARN_INTERVAL:
-            st["suppressed"] += 1
-            return
-        sup = st["suppressed"]
-        st["last"] = now
-        st["suppressed"] = 0
+        with _LEAK_WARN_LOCK:
+            st = _LEAK_WARN_STATE
+            st["total"] += 1
+            now = time.time()
+            if now - st["last"] < _LEAK_WARN_INTERVAL:
+                st["suppressed"] += 1
+                return
+            sup = st["suppressed"]
+            total = st["total"]
+            st["last"] = now
+            st["suppressed"] = 0
         log("unrecovered tool-protocol leak passed through (%d chars, "
             "markers=%d, dsml=%d) at %s — issue #49 (total=%d, suppressed=%d)"
-            % (len(t), marks, dsml, where, st["total"], sup),
+            % (len(t), marks, dsml, where, total, sup),
             level="WARN", tag="chat")
     except Exception:
         pass
@@ -9176,8 +9223,22 @@ def _reset_gateway_host_health():
         _HOST_PROBE_INFLIGHT.clear()
 
 
+def _probe_gateway_tcp(origin, timeout=2.0):
+    """Verify bounded TCP reachability to a gateway host origin after DNS validation."""
+    parsed = urllib.parse.urlsplit(str(origin or ""))
+    host = (parsed.hostname or "").strip().strip("[]")
+    if not host:
+        return
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    sock = socket.create_connection((host, port), timeout=max(0.2, min(float(timeout or 2.0), 5.0)))
+    try:
+        sock.close()
+    except Exception:
+        pass
+
+
 def _start_gateway_host_probe(origin, gen):
-    """后台异步探测冷却到期的候选主机 DNS 连通性，避免在用户请求热路径上同步阻塞恢复探测。"""
+    """后台异步探测冷却到期的候选主机连通性（DNS + 直连 TCP），避免在热路径阻塞恢复探测。"""
     def _run():
         ok = False
         err = None
@@ -9185,6 +9246,9 @@ def _start_gateway_host_probe(origin, gen):
             probe_timeout = _HOST_DNS_TIMEOUT if _HOST_DNS_TIMEOUT > 0.0 else None
             with _dns_resolve_timeout(probe_timeout):
                 validate_public_http_url(origin + CHAT_PATH)
+            if (validate_public_http_url is _ORIG_VALIDATE_PUBLIC_URL
+                    and not qoder_accounts.effective_global_proxy_map()):
+                _probe_gateway_tcp(origin, timeout=probe_timeout or 2.0)
             ok = True
         except Exception as exc:
             err = exc
@@ -9836,6 +9900,14 @@ def learn_max_output_limit(detail, model="", realm=None):
         now = time.time()
         for key in keys:
             _MAX_OUT_LIMITS[key] = (limit, now)
+        if len(_MAX_OUT_LIMITS) > 256:
+            expired = [k for k, (_lim, ts) in _MAX_OUT_LIMITS.items()
+                       if ts and (now - ts) >= _MAX_OUT_LIMIT_TTL]
+            for k in expired:
+                _MAX_OUT_LIMITS.pop(k, None)
+            while len(_MAX_OUT_LIMITS) > 256:
+                oldest = min(_MAX_OUT_LIMITS.items(), key=lambda kv: kv[1][1])[0]
+                _MAX_OUT_LIMITS.pop(oldest, None)
     _save_max_out_limits()
     log("learned max_tokens limit for %s/%s = %d (clamping from now on)"
         % (realm, model or "?", limit), level="WARN", tag="chat")
@@ -10556,8 +10628,12 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         entry = usage_ctx.get("_key_entry") or getattr(_CLIENT_CTX, "key_entry", None) or {}
         if only_account is None or entry:
             try:
-                route = qoder_routing.resolve(ACCOUNTS_DIR, list(POOL.accounts), model,
-                    key=entry, explicit_realm=target_realm)
+                _route_names = _model_names_for_gate(
+                    model, realm=target_realm, include_raw_on_resolve=False)
+                route = qoder_routing.resolve(
+                    ACCOUNTS_DIR, list(POOL.accounts), model,
+                    key=entry, explicit_realm=target_realm,
+                    model_names=_route_names)
             except ValueError as error:
                 raise UpstreamStatus(503, "routing configuration error: " + str(error))
             allowed_uids = route["allowed_uids"]
@@ -10882,28 +10958,26 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     if _is_transient_transport(exc):
                         if len(hosts) > 1:
                             _note_gateway_host_failure(hosts[host_i])
+                        if host_i + 1 < len(hosts):
+                            host_i += 1
+                            raw_url = hosts[host_i] + CHAT_PATH
+                            log("transient transport error on '%s' model '%s' "
+                                "(host %d/%d): %s - switching gateway host to %s"
+                                % (account.uid[:8], model, host_i + 1,
+                                   len(hosts), str(exc)[:120],
+                                   hosts[host_i]),
+                                level="WARN", tag="chat")
+                            continue
                         if tries < TRANSIENT_MAX_RETRIES:
-                            if host_i + 1 < len(hosts):
-                                host_i += 1
-                                raw_url = hosts[host_i] + CHAT_PATH
-                                log("transient transport error on '%s' model '%s' "
-                                    "(try %d/%d): %s - switching gateway host to %s"
-                                    % (account.uid[:8], model, tries + 1,
-                                       TRANSIENT_MAX_RETRIES + 1, str(exc)[:120],
-                                       hosts[host_i]),
-                                    level="WARN", tag="chat")
-                                tries += 1
-                                continue
-                            else:
-                                log("transient transport error on '%s' model '%s' "
-                                    "(try %d/%d): %s - retry in %ds"
-                                    % (account.uid[:8], model, tries + 1,
-                                       TRANSIENT_MAX_RETRIES + 1,
-                                       str(exc)[:120], tries + 1),
-                                    level="WARN", tag="chat")
-                                tries += 1
-                                time.sleep(tries)
-                                continue
+                            log("transient transport error on '%s' model '%s' "
+                                "(try %d/%d): %s - retry in %ds"
+                                % (account.uid[:8], model, tries + 1,
+                                   TRANSIENT_MAX_RETRIES + 1,
+                                   str(exc)[:120], tries + 1),
+                                level="WARN", tag="chat")
+                            tries += 1
+                            time.sleep(tries)
+                            continue
                     break
 
             if resp is not None:
@@ -11117,7 +11191,7 @@ def _upstream_stream_source(source):
         raise UpstreamStreamError("upstream stream read failed (%s)" % type(exc).__name__) from exc
 
 
-def sse_with_heartbeat(source, send, interval=None, idle_limit=None, maxsize=None):
+def sse_with_heartbeat(source, send, interval=None, idle_limit=None, maxsize=None, on_cancel=None):
     """在等待上游数据的空档里发送 SSE 注释心跳（`: ping`），并原样转发数据。
 
     背景：`xhigh` 长上下文请求的上游首字延迟可达 40–71 秒（实测日志），
@@ -11200,6 +11274,7 @@ def sse_with_heartbeat(source, send, interval=None, idle_limit=None, maxsize=Non
     reader.start()
 
     waited = 0.0
+    finished_cleanly = False
     try:
         while True:
             try:
@@ -11212,6 +11287,7 @@ def sse_with_heartbeat(source, send, interval=None, idle_limit=None, maxsize=Non
                         "upstream stream idle timeout after %.0fs" % waited)
                 continue
             if item is done:
+                finished_cleanly = True
                 return
             if isinstance(item, BaseException):
                 raise item
@@ -11224,6 +11300,11 @@ def sse_with_heartbeat(source, send, interval=None, idle_limit=None, maxsize=Non
                 box.get_nowait()
             except _queue.Empty:
                 break
+        if not finished_cleanly and callable(on_cancel):
+            try:
+                on_cancel()
+            except Exception:
+                pass
         _close_iter(raw_source)
         reader.join(timeout=1.0)
 
@@ -11829,16 +11910,25 @@ CUSTOM_TOOL_HINT = (
 )
 
 
+_UNSUPPORTED_TOOL_LOCK = threading.Lock()
 _UNSUPPORTED_TOOL_LOG = {}
 
 
 def _log_unsupported_tool(kind, where="tools"):
     """未知工具类型被丢弃时记一次 WARN（同类每 10 分钟一条，issue #63）。"""
-    key = str(kind or "?")
+    key = str(kind or "?")[:64]
     now = time.time()
-    if now - _UNSUPPORTED_TOOL_LOG.get(key, 0) < 600:
-        return
-    _UNSUPPORTED_TOOL_LOG[key] = now
+    with _UNSUPPORTED_TOOL_LOCK:
+        if now - _UNSUPPORTED_TOOL_LOG.get(key, 0) < 600:
+            return
+        if len(_UNSUPPORTED_TOOL_LOG) >= 256 and key not in _UNSUPPORTED_TOOL_LOG:
+            expired = [k for k, ts in _UNSUPPORTED_TOOL_LOG.items() if now - ts >= 600]
+            for k in expired:
+                _UNSUPPORTED_TOOL_LOG.pop(k, None)
+            if len(_UNSUPPORTED_TOOL_LOG) >= 256:
+                oldest = min(_UNSUPPORTED_TOOL_LOG.items(), key=lambda kv: kv[1])[0]
+                _UNSUPPORTED_TOOL_LOG.pop(oldest, None)
+        _UNSUPPORTED_TOOL_LOG[key] = now
     log("dropped unsupported tool type %r at %s - Qoder upstream only accepts "
         '"function" (issue #63)' % (key, where), level="WARN", tag="chat")
 
@@ -13193,14 +13283,48 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _drain_small_unread_body(self, limit=65536):
+        """Drain small unread Content-Length body before closing on early error (avoids Windows TCP RST 10053)."""
+        if getattr(self, "_body_consumed", False):
+            return
+        if getattr(self, "command", None) not in ("POST", "PUT", "PATCH"):
+            return
+        hdrs = getattr(self, "headers", None)
+        rfile = getattr(self, "rfile", None)
+        if not hdrs or rfile is None:
+            return
+        te = str(hdrs.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            return
+        raw_cl = str(hdrs.get("Content-Length") or "").strip()
+        if not raw_cl or not re.fullmatch(r"[0-9]+", raw_cl):
+            return
+        cl = int(raw_cl)
+        if 0 < cl <= limit:
+            try:
+                rfile.read(cl)
+                self._body_consumed = True
+            except Exception:
+                pass
+
     def _error(self, code, message, err_type="server_error", retry_after=None, *, close_connection=False):
         code = _client_error_status(code, err_type)   # issue #137
         extra = {"Retry-After": int(retry_after)} if retry_after else {}
         if close_connection:
+            self._drain_small_unread_body()
             self.close_connection = True
             extra["Connection"] = "close"
         self._json(code, {"error": {"message": message, "type": err_type,
                                     "code": code}}, extra_headers=extra or None)
+        if close_connection:
+            try:
+                if getattr(self, "wfile", None) is not None:
+                    self.wfile.flush()
+                conn = getattr(self, "connection", None)
+                if conn is not None and hasattr(conn, "shutdown"):
+                    conn.shutdown(socket.SHUT_WR)
+            except Exception:
+                pass
 
     def _unknown_path_error(self, path):
         """404，并针对最常见的「接入地址填错」给出可执行提示。
@@ -13415,15 +13539,16 @@ class Handler(BaseHTTPRequestHandler):
         model-based detection.
         """
         if explicit:
-            return explicit
+            return _normalize_realm_name(explicit)
         bound = self._key_realm()
         if bound:
-            return bound
+            return _normalize_realm_name(bound)
         header = self.headers.get("X-Realm")
         if header:
-            return header
+            return _normalize_realm_name(header)
         try:
-            return parse_qs(urlparse(self.path).query).get("realm", [None])[0]
+            q_val = parse_qs(urlparse(self.path).query).get("realm", [None])[0]
+            return _normalize_realm_name(q_val)
         except Exception:
             return None
 
@@ -13465,6 +13590,21 @@ class Handler(BaseHTTPRequestHandler):
             return ipaddress.ip_address(host).is_loopback
         except Exception:
             return False
+
+    def _has_proxy_forward_headers(self):
+        """True if the request carries any reverse-proxy forwarding provenance header."""
+        hdrs = getattr(self, "headers", None)
+        if not hdrs:
+            return False
+        names = ("Forwarded", "X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP")
+        if isinstance(hdrs, dict):
+            low = {str(k).lower() for k in hdrs.keys()}
+            return any(n.lower() in low for n in names)
+        return any(name in hdrs for name in names)
+
+    def _client_is_direct_loopback(self):
+        """Direct loopback caller with no reverse-proxy forwarding headers."""
+        return self._client_is_loopback() and not self._has_proxy_forward_headers()
 
     @staticmethod
     def _is_panel_route(path):
@@ -13532,6 +13672,7 @@ class Handler(BaseHTTPRequestHandler):
         self.realm_used = ""
         self.realm_reason = ""
         self.key_entry = None
+        self._body_consumed = False
         _CLIENT_CTX.key_entry = None
         # issue #56：记录客户端 IP（团队账号的「是否被共用」统计用）
         try:
@@ -13621,9 +13762,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/update/check":
             # 项目新版本检测（看板「运行信息 · 新版本检测」；结果缓存 6h，force=1 强制刷新）
             _u = parse_qs(urlparse(self.path).query)
+            _force = bool(_u.get("force", [None])[0])
+            if _force and not _same_origin_request_ok(self.headers):
+                return self._error(403, "cross-origin state-changing GET blocked", "permission_error")
             try:
-                return self._json(200, check_for_update(
-                    force=bool(_u.get("force", [None])[0])))
+                return self._json(200, check_for_update(force=_force))
             except Exception as exc:
                 return self._error(500, "update check failed: %s" % exc)
         if path == "/update/plan":
@@ -13636,8 +13779,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
             _info = update_plan_info()
-            _client = (self.client_address or ["?"])[0]
-            _loopback = _is_loopback(_client)
+            _loopback = self._client_is_direct_loopback()
             _reasons = []
             if _info.get("disabled"):
                 _reasons.append("已被环境变量禁用（QD_UPDATE_DISABLE=1）")
@@ -13662,9 +13804,12 @@ class Handler(BaseHTTPRequestHandler):
             # issue #123 后续：把「判定来源」与「桥是否真的可用」一并回显，
             # 否则用户看到「本地：单板计算机」+「官方风控：KVM」会以为是自相矛盾。
             _q = parse_qs(urlparse(self.path).query)
+            _force_vm = bool(_q.get("force", [None])[0])
+            if _force_vm and not _same_origin_request_ok(self.headers):
+                return self._error(403, "cross-origin state-changing GET blocked", "permission_error")
             try:
-                _realm = _q.get("realm", [None])[0] or CURRENT_REALM
-                _st = local_vm_status(_realm, force=bool(_q.get("force", [None])[0]))
+                _realm = _normalize_realm_name(_q.get("realm", [None])[0], default=CURRENT_REALM)
+                _st = local_vm_status(_realm, force=_force_vm)
                 _exe = qoder_accounts.runtime_info_exe(_realm)
                 _raw = qoder_accounts.run_runtime_info(_realm) or {}
                 _vmi = _raw.get("vmInfo") if isinstance(_raw.get("vmInfo"), dict) else {}
@@ -13828,6 +13973,8 @@ class Handler(BaseHTTPRequestHandler):
             # ?uid= 只看单个账号；不传则汇总全部账号（realm 可选过滤）
             if not self._authorized():
                 return
+            if not _same_origin_request_ok(self.headers):
+                return self._error(403, "cross-origin state-changing GET blocked", "permission_error")
             want_uid = (query.get("uid") or [None])[0]
             want_realm = (query.get("realm") or [None])[0]
             rows = []
@@ -13945,7 +14092,7 @@ class Handler(BaseHTTPRequestHandler):
                             row = json.loads(line)
                         except Exception:
                             continue
-                        ts = row.get("ts") or row.get("time") or 0
+                        ts = row.get("at") or row.get("ts") or row.get("time") or 0
                         try:
                             ts = float(ts)
                         except Exception:
@@ -14002,6 +14149,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self._panel_ok():
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
+            if not _same_origin_request_ok(self.headers):
+                return self._error(403, "cross-origin state-changing GET blocked", "permission_error")
             _q = parse_qs(urlparse(self.path).query)
             return self._handle_credits_probe({
                 "uid": (_q.get("uid") or [""])[0],
@@ -14229,23 +14378,40 @@ class Handler(BaseHTTPRequestHandler):
         """
         chunks = []
         total = 0
+        empty_lines = 0
         while True:
             line = self.rfile.readline(65536)
             if not line:
-                break
+                self.close_connection = True
+                raise BadJSON()
             size_field = line.split(b";", 1)[0].strip()
             if not size_field:
+                empty_lines += 1
+                if empty_lines > 8:
+                    self.close_connection = True
+                    raise BadJSON()
                 continue
-            try:
-                size = int(size_field, 16)
-            except ValueError:
+            empty_lines = 0
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size_field):
+                self.close_connection = True
                 raise BadJSON()
+            size = int(size_field, 16)
             if size == 0:
-                # Consume optional trailers up to the terminating blank line.
+                # Consume optional trailers up to the terminating blank line (bounded).
+                trailer_bytes = 0
+                trailer_lines = 0
                 while True:
                     trailer = self.rfile.readline(65536)
-                    if not trailer or trailer in (b"\r\n", b"\n"):
+                    if not trailer:
+                        self.close_connection = True
+                        raise BadJSON()
+                    if trailer in (b"\r\n", b"\n"):
                         break
+                    trailer_lines += 1
+                    trailer_bytes += len(trailer)
+                    if trailer_lines > 64 or trailer_bytes > 65536:
+                        self.close_connection = True
+                        raise BadJSON()
                 break
             total += size
             if total > max_bytes:
@@ -14257,10 +14423,14 @@ class Handler(BaseHTTPRequestHandler):
             while remaining > 0:
                 data = self.rfile.read(min(remaining, 65536))
                 if not data:
+                    self.close_connection = True
                     raise BadJSON()
                 chunks.append(data)
                 remaining -= len(data)
-            self.rfile.read(2)  # CRLF after the chunk data
+            crlf = self.rfile.read(2)  # CRLF after the chunk data
+            if crlf != b"\r\n":
+                self.close_connection = True
+                raise BadJSON()
         return b"".join(chunks)
 
     def _read_payload(self, max_bytes=MAX_PAYLOAD_BYTES, allow_list=False):
@@ -14279,17 +14449,31 @@ class Handler(BaseHTTPRequestHandler):
             if allow_list and isinstance(data, list):
                 return data
             return {}
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except Exception:
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None or not str(raw_cl).strip():
             length = 0
+        else:
+            cl_str = str(raw_cl).strip()
+            if not re.fullmatch(r"[0-9]+", cl_str):
+                self.close_connection = True
+                raise BadJSON()
+            length = int(cl_str)
         if length > max_bytes:
+            self.close_connection = True
             raise BodyTooLarge(length)
         if length < 0:
+            self.close_connection = True
             raise BadJSON()
         try:
-            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            raw_bytes = self.rfile.read(length) if length else b""
+            self._body_consumed = True
+            if length and len(raw_bytes) < length:
+                self.close_connection = True
+                raise BadJSON()
+            raw = raw_bytes.decode("utf-8") if length else "{}"
             data = json.loads(raw or "{}")
+        except BadJSON:
+            raise
         except Exception:
             raise BadJSON()
         if isinstance(data, dict):
@@ -14305,10 +14489,11 @@ class Handler(BaseHTTPRequestHandler):
         except BodyTooLarge as exc:
             self._error(413, "payload too large (%d bytes > %d limit)"
                         % (exc.length, MAX_PAYLOAD_BYTES),
-                        "invalid_request_error")
+                        "invalid_request_error", close_connection=True)
             return None
         except BadJSON:
-            self._error(400, "invalid JSON body", "invalid_request_error")
+            self._error(400, "invalid JSON body", "invalid_request_error",
+                        close_connection=bool(getattr(self, "close_connection", False)))
             return None
 
     def _handle_settings_save(self):
@@ -15174,6 +15359,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"imported": [account.public()],
                                     "accounts": account_views()})
         if path == "/accounts/import/desktop":
+            if not self._client_is_direct_loopback():
+                return self._error(
+                    403,
+                    "desktop credential import is loopback-only",
+                    "permission_error")
             # 两步确认：{} 只读扫描（双区：桌面 App auth.v1.dat + CLI user）；
             # {"path":...} 按确认导入该凭证；{"all":true} 导入全部有效项。
             target_path = payload.get("path")
@@ -15578,11 +15768,13 @@ class Handler(BaseHTTPRequestHandler):
                     #       iter_inner_sse(...), allowed_names=...))
                     # allowed_names 必须来自**转换后的 chat_req**；用 Anthropic
                     # 原始 payload 会取不到工具名 -> 回读守卫失效 -> #9/#11 泄漏回归。
+                    _an_abort = getattr(upstream, "abort", None)
                     inner = iter(sse_with_heartbeat(
                         recover_leaked_tool_calls(
                             iter_inner_sse(upstream, holder=holder),
                             allowed_names=_tool_names_from_payload(chat_req)),
-                        self._sse_write))
+                        self._sse_write,
+                        **({"on_cancel": _an_abort} if callable(_an_abort) else {})))
                     first_line = _peek_or_none(inner)
                     if first_line is None:
                         # issue #178：上游一条数据行都没有。必须在事件生成器启动前判断：
@@ -15866,8 +16058,12 @@ class Handler(BaseHTTPRequestHandler):
                     if POOL.get(account.uid) is not account or not account.enabled:
                         return fail(403, "pending web tool account is no longer available")
                     try:
-                        route = qoder_routing.resolve(ACCOUNTS_DIR, list(POOL.accounts), model,
-                            key=usage_ctx["_key_entry"] or {}, explicit_realm=realm)
+                        _route_names = _model_names_for_gate(
+                            model, realm=realm, include_raw_on_resolve=False)
+                        route = qoder_routing.resolve(
+                            ACCOUNTS_DIR, list(POOL.accounts), model,
+                            key=usage_ctx["_key_entry"] or {}, explicit_realm=realm,
+                            model_names=_route_names)
                         allowed = route["allowed_uids"]
                         live_realm = _inference_realm(model, route["realm"], allowed)
                     except (ValueError, UpstreamStatus):
@@ -16262,12 +16458,14 @@ class Handler(BaseHTTPRequestHandler):
                             # issue #87：Responses 与 chat 走**同一条**回读链
                             # （此前只有 chat/Anthropic 有，Codex 侧泄漏型工具
                             # 调用只能等流末才被解析出来）。
+                            _resp_abort = getattr(cur, "abort", None)
                             inner = iter(_count_src(
                                 sse_with_heartbeat(
                                     recover_leaked_tool_calls(
                                         iter_inner_sse(cur, holder=holder),
                                         allowed_names=_tool_names_from_payload(chat_req)),
-                                    self._sse_write)))
+                                    self._sse_write,
+                                    **({"on_cancel": _resp_abort} if callable(_resp_abort) else {}))))
                             first_line = _peek_or_none(inner)
                             if first_line is None:
                                 # issue #178：上游一条数据行都没有。必须在事件生成器启动前判断：
@@ -16498,6 +16696,7 @@ class Handler(BaseHTTPRequestHandler):
         self.realm_used = ""
         self.realm_reason = ""
         self.key_entry = None
+        self._body_consumed = False
         _CLIENT_CTX.key_entry = None
         # issue #56：记录客户端 IP（团队账号「是否被共用」统计用）
         try:
@@ -16532,11 +16731,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._panel_ok():
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
-            try:
-                body = self._read_payload()
-            except Exception as exc:
-                return self._error(400, "invalid json: %s" % exc,
-                                   "invalid_request_error")
+            body = self._payload_or_error()
+            if body is None:
+                return
             uid = str((body or {}).get("uid") or "").strip()
             note = str((body or {}).get("note") or "").strip()[:120]
             if not uid:
@@ -16565,11 +16762,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._panel_ok():
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
-            try:
-                body = self._read_payload()
-            except Exception as exc:
-                return self._error(400, "invalid json: %s" % exc,
-                                   "invalid_request_error")
+            body = self._payload_or_error()
+            if body is None:
+                return
             uid = str((body or {}).get("uid") or "").strip()
             proxy_raw = (body or {}).get("proxyUrl")
             if proxy_raw is None:
@@ -16618,8 +16813,11 @@ class Handler(BaseHTTPRequestHandler):
                                    "运行在容器里：镜像重建会覆盖本地改动，请在宿主机"
                                    "执行 docker compose pull && docker compose up -d",
                                    "invalid_request_error")
-            if not _update_allow_remote() and not _is_loopback(
-                    (self.client_address or ["?"])[0]):
+            if not _update_allow_remote() and self._has_proxy_forward_headers():
+                return self._error(403, "update rejects forwarded requests "
+                                        "(set QD_UPDATE_ALLOW_REMOTE=1 to allow)",
+                                   "invalid_request_error")
+            if not _update_allow_remote() and not self._client_is_loopback():
                 return self._error(403, "update is loopback-only "
                                         "(set QD_UPDATE_ALLOW_REMOTE=1 to allow)",
                                    "invalid_request_error")
@@ -16639,11 +16837,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._panel_ok():
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
-            try:
-                body = self._read_payload()
-            except Exception as exc:
-                return self._error(400, "invalid json: %s" % exc,
-                                   "invalid_request_error")
+            body = self._payload_or_error()
+            if body is None:
+                return
             mode = str((body or {}).get("mode") or "").strip().lower()
             if mode not in ("strict", "lenient", ""):
                 return self._error(400, "mode must be strict or lenient",
@@ -16661,11 +16857,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._panel_ok():
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
-            try:
-                body = self._read_payload()
-            except Exception as exc:
-                return self._error(400, "invalid json: %s" % exc,
-                                   "invalid_request_error")
+            body = self._payload_or_error()
+            if body is None:
+                return
             mode = str((body or {}).get("mode") or "").strip().lower()
             if mode not in ("empty", "off", ""):
                 return self._error(400, "mode must be empty, off, or empty string",
@@ -16683,11 +16877,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._panel_ok():
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
-            try:
-                body = self._read_payload()
-            except Exception as exc:
-                return self._error(400, "invalid json: %s" % exc,
-                                   "invalid_request_error")
+            body = self._payload_or_error()
+            if body is None:
+                return
             model = str((body or {}).get("model") or "").strip()
             label = (body or {}).get("label")
             if not model:
@@ -16707,11 +16899,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._panel_ok():
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
-            try:
-                body = self._read_payload()
-            except Exception as exc:
-                return self._error(400, "invalid json: %s" % exc,
-                                   "invalid_request_error")
+            body = self._payload_or_error()
+            if body is None:
+                return
             try:
                 qoder_settings.set_web_tools_config(ACCOUNTS_DIR, body)
             except (ValueError, TypeError) as exc:
@@ -16725,6 +16915,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self._panel_ok():
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
+            if not _same_origin_request_ok(self.headers):
+                return self._error(403, "cross-origin state-changing GET blocked", "permission_error")
             payload = self._payload_or_error()
             if payload is None:
                 return
@@ -16745,7 +16937,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._panel_ok():
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
-            if not self._client_is_loopback():
+            if not self._client_is_direct_loopback():
                 return self._error(
                     403,
                     "agent config writes are loopback-only: run the "
@@ -16763,8 +16955,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/agents/apply":
                     models = None
                     if payload.get("fetch_models"):
-                        models = qoder_agents.fetch_models_from_gateway(
-                            base_url, api_key)
+                        models = gateway_models_for_agents_for_key(api_key)
                     result = qoder_agents.integrate(
                         ACCOUNTS_DIR, client_id, base_url, api_key,
                         model=model, models=models)
@@ -16953,7 +17144,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 还能用正常的 HTTP 错误状态码 + JSON 说明返回。一旦先发了 200 响应头，
                 # 失败就只能写成流里的错误块，而 ZCode 这类 AI SDK 客户端不会展示它，
                 # 只会报「模型没有返回任何内容」，真实原因对用户不可见。
-                committed = False
+                committed = bool(getattr(self, "_chunked", False))
                 emitted = False
                 first_ms = None
 
@@ -16981,11 +17172,13 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     while True:
                         try:
+                            _chat_abort = getattr(cur, "abort", None)
                             for line in sse_with_heartbeat(
                                     recover_leaked_tool_calls(
                                         iter_inner_sse(cur, holder=holder, chat_display=True),
                                         allowed_names=_tool_names_from_payload(payload), audit=usage_ctx),
-                                    _heartbeat):
+                                    _heartbeat,
+                                    **({"on_cancel": _chat_abort} if callable(_chat_abort) else {})):
                                 if first_ms is None:
                                     first_ms = int((time.time() - t_start) * 1000)
                                 _commit()
