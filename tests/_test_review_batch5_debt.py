@@ -76,8 +76,8 @@ with tempfile.TemporaryDirectory(prefix="b5-timeout-") as _tlog:
           _trc == 124 and "TIMEOUT" in _tcontent, (_trc, _tcontent.strip()))
 
 _bat_test_src = open(os.path.join(ROOT, "tests", "_test_issue85_bat_spaces.py"), encoding="utf-8").read()
-check("_test_issue85_bat_spaces.py uses cmd /d /c and cleans up temp dir",
-      '["cmd", "/d", "/c", "start-qoder-proxy.bat"' in _bat_test_src
+check("_test_issue85_bat_spaces.py uses cmd /d /c with explicit .\\ path and cleans up temp dir",
+      '["cmd", "/d", "/c", ".\\\\start-qoder-proxy.bat"' in _bat_test_src
       and "shutil.rmtree(_tmp" in _bat_test_src)
 
 

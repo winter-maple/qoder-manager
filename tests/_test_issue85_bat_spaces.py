@@ -52,7 +52,7 @@ else:
         _env = dict(os.environ, QD_NO_PAUSE="1")
         for _k in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "no_proxy"):
             _env.pop(_k, None)
-        _run = subprocess.run(["cmd", "/d", "/c", "start-qoder-proxy.bat", "18766"], cwd=_dst,
+        _run = subprocess.run(["cmd", "/d", "/c", ".\\start-qoder-proxy.bat", "18766"], cwd=_dst,
                               env=_env, capture_output=True, text=True, timeout=90,
                               errors="replace")
         for _ in range(20):

@@ -196,30 +196,27 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   }
 
   async function saveGatewaySettings() {
-    let concPayload: number | undefined;
-    if (!teamMaxConcurrencyEnv) {
-      const concRaw = teamMaxConcurrency.trim();
-      concPayload = 0;
-      if (concRaw !== '') {
-        if (!/^\d+$/.test(concRaw)) {
-          notify.warn(t('settings.teamConcurrencyInvalidInt'));
-          return;
-        }
-        const parsed = Number(concRaw);
-        if (parsed < 1 || parsed > 16) {
-          notify.warn(t('settings.teamConcurrencyInvalidRange'));
-          return;
-        }
-        concPayload = parsed;
+    const concRaw = teamMaxConcurrency.trim();
+    let concPayload = 0;
+    if (concRaw !== '') {
+      if (!/^\d+$/.test(concRaw)) {
+        notify.warn(t('settings.teamConcurrencyInvalidInt'));
+        return;
       }
+      const parsed = Number(concRaw);
+      if (parsed < 1 || parsed > 16) {
+        notify.warn(t('settings.teamConcurrencyInvalidRange'));
+        return;
+      }
+      concPayload = parsed;
     }
     setSaving(true);
     try {
       const payload: Record<string, unknown> = {
         realm,
         omit_default_system_prompt: omitSysPrompt,
+        team_max_concurrency: concPayload,
       };
-      if (concPayload !== undefined) payload.team_max_concurrency = concPayload;
       if (!identityGuardEnv) payload.identity_guard = identityGuard;
       if (!webToolsEnv) payload.web_tools = webTools;
       if (!toolEchoModeEnv) {
@@ -404,16 +401,12 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                         ? t('settings.teamConcurrencyEffectiveEnv', {n: effectiveTeamConcurrency, env: teamMaxConcurrencyEnv})
                         : t('settings.teamConcurrencyEffective', {n: effectiveTeamConcurrency})}
                     </span>
-                    {teamMaxConcurrencyEnv && (
-                      <span className="ml-1.5 text-[10px] text-amber-500">{t('settings.envLockedShort')}</span>
-                    )}
                   </Label>
                   <Input
                     type="number"
                     min={1}
                     max={16}
                     step={1}
-                    disabled={Boolean(teamMaxConcurrencyEnv)}
                     value={teamMaxConcurrency}
                     onChange={(e) => setTeamMaxConcurrency(e.target.value)}
                     placeholder={t('settings.teamConcurrencyPlaceholder', {n: effectiveTeamConcurrency})}

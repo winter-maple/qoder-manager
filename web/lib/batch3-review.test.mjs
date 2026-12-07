@@ -117,7 +117,14 @@ const readWeb = (rel) => fs.readFileSync(path.join(WEB, rel), 'utf8');
 
   const settings = readWeb('app/(main)/settings/layout.tsx');
   assert.ok(settings.includes('async function saveBannedModels()'), 'Settings separates banned_models save');
-  assert.ok(settings.includes('disabled={Boolean(teamMaxConcurrencyEnv)}'), 'Settings locks team_max_concurrency when env-controlled');
+  assert.ok(
+    !settings.includes('disabled={Boolean(teamMaxConcurrencyEnv)}'),
+    'Settings allows panel hot-override of team_max_concurrency even when QD_TEAM_MAX_CONCURRENCY env is set',
+  );
+  assert.ok(
+    settings.includes('team_max_concurrency: concPayload'),
+    'Settings sends team_max_concurrency so panel can override or clear back to env/default',
+  );
 
   const nf = readWeb('app/not-found.tsx');
   assert.ok(nf.includes('mr-[0.28em]'), 'not-found preserves word spacing for non-CJK locales');
