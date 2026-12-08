@@ -5,7 +5,19 @@
 ## 版本号规则
 
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
-- 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.106`；下方保留历史内核演进记录以供追溯。
+- 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.107`；下方保留历史内核演进记录以供追溯。
+
+## v1.0.16 — 品牌统一更名为 qoder2api 并对齐 qodercli 1.1.107（2026-12-08）
+
+### 改进
+
+- **对齐 `qodercli 1.1.107` 协议与防误冷却优化**：
+  - 将 `qoder_sign.py` 默认 `DEFAULT_COSY_VERSION`、`qoder_accounts.py` 双区 OpenAPI `User-Agent`（`Qoder/1.1.107`、`QoderWork/1.1.107`）、`_install_umid.py` 与 `Dockerfile` 的 `QODERCLI_VERSION` 统一同步至 `1.1.107`，并补充 `QD_COSY_CLI_PROFILE=1.1.107|cli1107` 档位别名。
+  - 新增上下文/输入长度超限确定性错误识别（`_CONTEXT_LIMIT_MARKERS` / `_is_context_limit_fault()`，覆盖 `1.1.107` 新增的 `input exceeds the context window`、`input exceeds the model's context limit` 及常见 `context_length_exceeded` / `prompt is too long` 4xx 报错）：超长上下文不再被误判为瞬时故障重试或冷却健康账号池，`friendly_upstream_error()` 统一返回 `context_length_exceeded` 类型以便下游客户端及时触发历史压缩。
+  - `max_output_limit()` 与 `model_entry()` 对齐 `1.1.107` 边界：仅对 `server_scene == "byok_enterprise"` 采信目录自带的 `max_output_tokens`，系统模型仅在运行时从上游 `400 Range of max_tokens` 实测学到硬上限后才执行 clamp，避免被目录默认值提前截断输出上限。
+  - 新增 56 项回归检查（`tests/_test_qodercli_1107_alignment.py`），并同步更新文档说明。
+- **全仓品牌与发布产物统一更名为 `qoder2api`**：
+  - 将桌面端（`qoder2api.exe`）、单文件一键安装包（`qoder2apiSetup.exe`）、自更新包与便携 ZIP、WebUI 标题与多语言文案、仓库/镜像地址（`winter-maple/qoder2api` / `ghcr.io/winter-maple/qoder2api`）、`qoder_updater.py` 及 CI 工作流统一迁移至 `qoder2api`。
 
 ## v1.0.15 — 修复设置页单账号并发上限被环境变量误锁问题（2026-12-07）
 
