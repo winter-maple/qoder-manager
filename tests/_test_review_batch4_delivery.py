@@ -165,9 +165,9 @@ _requested_urls = []
 def _fake_npm_urlopen(req, timeout=60.0):
     _requested_urls.append(req.full_url)
     doc = {
-        "version": "1.1.106",
+        "version": UMID.PINNED_QODERCLI_VERSION,
         "dist": {
-            "tarball": "https://registry.npmjs.org/@qoder-ai/qodercli/-/qodercli-1.1.106.tgz",
+            "tarball": "https://registry.npmjs.org/@qoder-ai/qodercli/-/qodercli-%s.tgz" % UMID.PINNED_QODERCLI_VERSION,
             "integrity": "sha512-AAAA",
         },
     }
@@ -273,7 +273,7 @@ check("scripts/docker-entrypoint.sh is pure LF, drops root via exec su-exec appu
 
 _docker = open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8").read()
 check("Dockerfile pins QODERCLI_VERSION, installs su-exec, keeps /app code root-owned, sets ENTRYPOINT",
-      "ARG QODERCLI_VERSION=1.1.106" in _docker
+      ("ARG QODERCLI_VERSION=%s" % UMID.PINNED_QODERCLI_VERSION) in _docker
       and '--version "$QODERCLI_VERSION"' in _docker
       and "su-exec" in _docker
       and "chown -R appuser:appuser /app\n" not in _docker.replace("\r\n", "\n")

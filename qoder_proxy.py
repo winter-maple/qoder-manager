@@ -4125,9 +4125,9 @@ def model_entry(mid, meta, realm=None):
         item["context_windows"] = windows
         item["context_window_labels"] = labels
         item["context_window_default"] = default_label
-    # 最大输出：官方（catalog/动态接口）均无此字段——不输出、不展示（用户
-    # 已确认不再测量该值）。
-    max_out = meta.get("maxOutputTokens") or meta.get("max_output_tokens")
+    # 最大输出：对齐 qodercli 1.1.107，仅对企业 BYOK 模型采信目录里的 max_output_tokens；
+    # 系统模型优先走运行时实测学到的 max_output_limit（官方系统模型目录未下发时不造假）。
+    max_out = _catalog_max_output_tokens(meta)
     if not max_out:
         try:
             max_out = max_output_limit(mid, realm)
@@ -9044,6 +9044,37 @@ _CONTENT_POLICY_MARKERS = (
 _REQUEST_FAULT_MARKERS = ("invalid_parameter_error", "invalid_request_error",
                           '"Range of ') + _CONTENT_POLICY_MARKERS
 
+# 上下文/输入长度超限类确定性错误（对齐 qodercli 1.1.107 prompt_too_long 识别表）：
+# 同一超长输入重试或换号结果不变，必须立即透传给客户端以便下游触发压缩/截断，
+# 避免无意义重试或把健康账号池误冷却。刻意排除宽泛的 "exceeds the limit" / "token limit"
+# 以免与额度/频控文案混淆。
+_CONTEXT_LIMIT_MARKERS = (
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "model_context_window_exceeded",
+    "input exceeds the context window",
+    "input exceeds the model's context limit",
+    "maximum context length",
+    "prompt is too long",
+    "prompt exceeds max length",
+    "input is too long",
+    "too many tokens",
+    "range of input length should be",
+    "request payload size exceeds",
+    "content too large",
+)
+
+
+def _is_context_limit_fault(code, detail):
+    """判断上游 4xx 错误是否为确定性的上下文/输入长度超限（对齐 qodercli 1.1.107）。"""
+    code_i = _to_int_status(code)
+    if code_i in (401, 403, 429) or code_i < 400 or code_i >= 500:
+        return False
+    low = str(detail or "").lower()
+    if not low:
+        return False
+    return any(m in low for m in _CONTEXT_LIMIT_MARKERS)
+
 
 def _is_upstream_model_rejection(code, detail):
     """Recognize the explicit provider model-resolution error, not arbitrary text."""
@@ -9067,8 +9098,9 @@ _MODEL_REJECTION_DETAIL = '{"code":"provider_error","message":"Cannot find model
 
 
 def _is_request_fault(code, detail):
-    """请求自身的确定性错误（413 出站超限/参数非法/内容审核）：换号不改变结果。"""
+    """请求自身的确定性错误（413 出站超限/参数非法/上下文超限/内容审核）：换号不改变结果。"""
     return (code == 413 or _is_upstream_model_rejection(code, detail)
+            or _is_context_limit_fault(code, detail)
             or any(m in (detail or "") for m in _REQUEST_FAULT_MARKERS))
 
 
@@ -9101,6 +9133,7 @@ def _is_transient_upstream(code, detail):
     if code in (401, 403, 429):
         return False        # 凭证/频控各自有专门处理路径，不属瞬时重试类
     if (_is_upstream_model_rejection(code, detail)
+            or _is_context_limit_fault(code, detail)
             or any(m in detail for m in _CLIENT_FAULT_MARKERS)):
         return False
     if code in TRANSIENT_HTTP_CODES or code >= 500:
@@ -9617,6 +9650,12 @@ def friendly_upstream_error(code, detail):
                 "工具定义或粘贴的代码/文本）后重试。上游详情：%s"
                 % detail[:300],
                 "content_policy_rejected")
+    # 1b) 上游上下文/输入长度超限（对齐 qodercli 1.1.107 prompt_too_long：确定性拒绝）
+    if _is_context_limit_fault(code_i, detail):
+        return ("输入超过模型上下文窗口限制 (HTTP %s)：请缩短输入、压缩历史或切换更大上下文窗口后重试。"
+                "这不是账号或 Key 故障；网关未自动重试或冷却账号。上游详情：%s"
+                % (code_i, _safe[:300] or "(无详情)"),
+                "context_length_exceeded")
     if _is_first_token_timeout(detail):
         return ("上游首字/推理超时 (HTTP %s)：本次未拿到可用响应；不代表 Key 或额度失效。"
                 "网关不再针对该超时重复请求同一账号。上游详情：%s" % (code_i, _safe[:200]),
@@ -9705,8 +9744,10 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
         return
     status_int = _to_int_status(getattr(exc, "status", 502))
     detail = getattr(exc, "detail", "") or ""
-    # 请求形态或图片转换失败均不是账号健康信号。
-    if _is_upstream_model_rejection(status_int, detail) or _is_image_conversion_timeout(detail):
+    # 请求形态（模型拒识 / 上下文超限）或图片转换失败均不是账号健康信号。
+    if (_is_upstream_model_rejection(status_int, detail)
+            or _is_context_limit_fault(status_int, detail)
+            or _is_image_conversion_timeout(detail)):
         return
     # issue #71：排队**不是账号问题**——必须在解绑会话/冷却之前短路，
     # 否则单号池会被打成「no usable account」，面板看起来就是凭证失效。
@@ -9921,8 +9962,30 @@ def _resolve_upstream_key_safe(model, realm=None):
         return ""
 
 
+_BYOK_ENTERPRISE_SCENE = "byok_enterprise"
+
+
+def _catalog_max_output_tokens(meta):
+    """仅对企业 BYOK 模型采信目录里的 max_output_tokens（对齐 qodercli 1.1.107）。
+
+    官方 1.1.107 将 catalog.max_output_tokens 的硬上限作用域收窄至
+    server_scene == "byok_enterprise"，系统模型不再被目录默认值提前压低 max_tokens；
+    真实硬上限仍由 learn_max_output_limit() 从上游 400 响应动态学习。
+    """
+    if not isinstance(meta, dict):
+        return None
+    scene = str(meta.get("server_scene") or meta.get("serverScene") or "").strip().lower()
+    if scene != _BYOK_ENTERPRISE_SCENE:
+        return None
+    for k in ("maxOutputTokens", "max_output_tokens", "max_output"):
+        v = meta.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+    return None
+
+
 def max_output_limit(model, realm=None):
-    """已学到的输出上限（含 catalog 自带的 maxOutputTokens），没有则 None。"""
+    """已学到的输出上限（含企业 BYOK 目录自带的 max_output_tokens），没有则 None。"""
     realm = realm or CURRENT_REALM
     _load_max_out_limits()
     now = time.time()
@@ -9936,11 +9999,7 @@ def max_output_limit(model, realm=None):
         meta = catalog_meta_for(model, realm) if model else {}
     except Exception:
         meta = {}
-    for k in ("maxOutputTokens", "max_output_tokens", "max_output"):
-        v = (meta or {}).get(k)
-        if isinstance(v, int) and v > 0:
-            return v
-    return None
+    return _catalog_max_output_tokens(meta)
 
 
 def _context_token_count(label, meta):

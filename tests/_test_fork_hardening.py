@@ -72,7 +72,7 @@ try:
     os.makedirs(_cli_old)
     io.open(os.path.join(_cli_a, "version.txt"), "w", encoding="utf-8").write("1.1.108\n")
     io.open(os.path.join(_cli_b, "package.json"), "w", encoding="utf-8").write(
-        json.dumps({"name": "@qoder-ai/qodercli", "version": "1.1.106"}))
+        json.dumps({"name": "@qoder-ai/qodercli", "version": "1.1.107"}))
     io.open(os.path.join(_cli_old, "version.txt"), "w", encoding="utf-8").write("1.0.10\n")
 
     check("取多个本地安装中的最高合法版本",
@@ -714,7 +714,7 @@ try:
     _npm_win_pkg = os.path.join(_npm_win, "node_modules", "@qoder-ai", "qodercli")
     os.makedirs(_npm_win_pkg)
     io.open(os.path.join(_npm_win_pkg, "package.json"), "w", encoding="utf-8").write(
-        json.dumps({"name": "@qoder-ai/qodercli", "version": "1.1.106"}))
+        json.dumps({"name": "@qoder-ai/qodercli", "version": "1.1.107"}))
     # 同级无关 package.json 不得污染版本探测
     io.open(os.path.join(_npm_win, "package.json"), "w", encoding="utf-8").write(
         json.dumps({"name": "unrelated-workspace", "version": "9.9.9"}))
@@ -725,13 +725,13 @@ try:
     _npm_posix_pkg = os.path.join(_npm_posix, "lib", "node_modules", "@qoder-ai", "qodercli")
     os.makedirs(_npm_posix_pkg)
     io.open(os.path.join(_npm_posix_pkg, "package.json"), "w", encoding="utf-8").write(
-        json.dumps({"name": "@qoder-ai/qodercli", "version": "1.1.107"}))
+        json.dumps({"name": "@qoder-ai/qodercli", "version": "1.1.108"}))
 
     check("search_roots 识别 Windows 自定义 npm 全局前缀下的 @qoder-ai/qodercli 且忽略无关 package.json",
-          S.detect_local_cli_version([_npm_win]) == "1.1.106",
+          S.detect_local_cli_version([_npm_win]) == "1.1.107",
           S.detect_local_cli_version([_npm_win]))
     check("search_roots 识别 POSIX lib/node_modules/@qoder-ai/qodercli",
-          S.detect_local_cli_version([_npm_posix]) == "1.1.107",
+          S.detect_local_cli_version([_npm_posix]) == "1.1.108",
           S.detect_local_cli_version([_npm_posix]))
     with _mock.patch.dict(os.environ, {"APPDATA": os.path.join(TMP, "empty_appdata"),
                                        "NPM_CONFIG_PREFIX": "", "npm_config_prefix": ""}):
@@ -739,7 +739,7 @@ try:
             with _mock.patch("shutil.which", side_effect=lambda n: _shim_win if n == "qodercli" else None):
                 _det_which = S.detect_local_cli_version()
     check("shutil.which 命中自定义 npm shim 时自动向下查找 node_modules/@qoder-ai/qodercli",
-          _det_which == "1.1.106", _det_which)
+          _det_which == "1.1.107", _det_which)
 
     # 禁用思考严格守卫（对齐 qodercli 1.1.106 oEd）
     _meta_no_dis = {"thinking_config": {"enabled": {"efforts": {

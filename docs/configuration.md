@@ -471,8 +471,8 @@ lenient 是**折中**：它把「整轮丢失」换成「这一轮没有工具�
 
 | 变量 / 命令 | 默认值 | 说明 |
 |---|---|---|
-| `QD_COSY_VERSION=auto` | `1.1.75` | 设为 `auto` 时按纯文件只读方式探测本机 Qoder CLI 版本（`~/.qoder/bin/qodercli/version.txt` 等），取最高合法版本自动对齐 `cosy-version`；显式版本号优先 |
-| `QD_COSY_CLI_PROFILE` | `legacy` | 设为 `modern`（或 `1.1.104`）时对齐官方独立版 `qodercli 1.1.104` 协议头：推理去掉硬编码 `cosy-clientip: 169.254.198.161` 与 `accept-encoding`、补 `connection: keep-alive`；非推理 `cosy-clientip` 对齐 `machineId`、`GET /model/list` 发标准空 body；`User-Agent` 对齐 `Bun/1.3.9`（显式 `QD_COSY_UA` 仍优先） |
+| `QD_COSY_VERSION=auto` | `auto`（兜底 `1.1.107`） | 默认按纯文件只读方式探测本机 Qoder CLI 版本（`~/.qoder/bin/qodercli/version.txt`、`@qoder-ai/qodercli/package.json` 等），取不低于 `1.1.107` 的最高合法版本自动对齐 `cosy-version`；显式版本号优先，`QD_COSY_VERSION_AUTO=0` 可固定基线 |
+| `QD_COSY_CLI_PROFILE` | `modern` | 默认对齐官方独立版 `qodercli 1.1.107` 协议头：推理去掉硬编码 `cosy-clientip: 169.254.198.161` 与 `accept-encoding`、补 `connection: keep-alive`；非推理 `cosy-clientip` 对齐 `machineId`、`GET /model/list` 发标准空 body；`User-Agent` 对齐 `Bun/1.3.9`（显式 `QD_COSY_UA` 仍优先；设为 `legacy` 可回退旧基线） |
 | `QD_COSY_REGION_HEADER` | `1`（开启） | 对国际版 `*.qoder.sh` 端点自动携带官方 `X-Qoder-Region`（`api1=1`，`api2/api3/api/center=2`；可用 `QD_QODER_REGION` 显式覆盖），CN 端点不发送 |
 | `QD_COSY_NATIVE_UMID` | `off` | 单自用号对齐官方 CLI 的原生设备身份复用：`auto` 在同区仅 1 个启用账号时自动复用本机 `~/.qoder/umid-cache.json` + `installation_id`（或 `runtime-info.exe`）下发真实 `Cosy-MachineToken` / `MachineType` / `MachineCode` 与本机主机名；同区超过 1 个账号时自动回退每号隔离派生（`force` 可强制） |
 | `QD_PASSTHROUGH_PARAMS` | `0` | 设为 `1` 时将 `temperature` / `top_p` / `top_k` / `stop` 透传进上游 `parameters`（`tool_choice` 已默认透传进 `parameters.tool_choice`） |

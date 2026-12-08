@@ -8,7 +8,7 @@
 # ---------------------------------------------------------------------------
 FROM --platform=$BUILDPLATFORM python:3.11-alpine AS umid-builder
 ARG TARGETARCH
-ARG QODERCLI_VERSION=1.1.106
+ARG QODERCLI_VERSION=1.1.107
 WORKDIR /build
 COPY _install_umid.py ./
 RUN apk add --no-cache ca-certificates && \

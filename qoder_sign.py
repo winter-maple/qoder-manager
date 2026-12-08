@@ -573,7 +573,7 @@ def rsa_pkcs1v15_encrypt(plain: bytes, n: int = None, e: int = None) -> bytes:
 # ---------------------------------------------------------------------------
 # COSY 会话与签名
 # ---------------------------------------------------------------------------
-DEFAULT_COSY_VERSION = "1.1.106"
+DEFAULT_COSY_VERSION = "1.1.107"
 _SEMVER_RE = None
 
 
@@ -725,11 +725,11 @@ def refresh_cosy_version(env_val=None, auto_env=None, search_roots=None):
     return COSY_VERSION, COSY_VERSION_SOURCE
 
 
-# COSY 协议版本：默认自动对齐本机已装 CLI（兜底官方 qodercli 1.1.106，cosy-version 头与 payload 共用）；
+# COSY 协议版本：默认自动对齐本机已装 CLI（兜底官方 qodercli 1.1.107，cosy-version 头与 payload 共用）；
 # 支持 QD_COSY_VERSION 显式覆盖，或设 QD_COSY_VERSION_AUTO=0 固定使用默认版本。
 COSY_VERSION, COSY_VERSION_SOURCE = resolve_cosy_version()
 # 官方 CLI 的推理/模型请求不设 User-Agent：签名 WASM 的头表里没有它，npm Node 版经
-# undici fetch 补 "undici"，独立打包版（qodercli 1.1.104+/1.1.106，Bun 1.3.9）由 Bun
+# undici fetch 补 "undici"，独立打包版（qodercli 1.1.104+/1.1.107，Bun 1.3.9）由 Bun
 # fetch 补 "Bun/1.3.9"。默认 modern 档位对齐 "Bun/1.3.9"，QD_COSY_CLI_PROFILE=legacy
 # 退回 "undici"，显式 QD_COSY_UA 始终最高优先。
 DEFAULT_MODERN_USER_AGENT = "Bun/1.3.9"
@@ -740,7 +740,7 @@ COSY_USER_AGENT = (os.environ.get("QD_COSY_UA") or "undici").strip() or "undici"
 COSY_CLIENT_TYPE = (os.environ.get("QD_COSY_CLIENTTYPE") or "5").strip() or "5"
 _ENV_ON = frozenset(("1", "on", "true", "yes", "enable", "enabled"))
 _ENV_OFF = frozenset(("0", "off", "false", "no", "disable", "disabled"))
-_MODERN_PROFILE_VALS = frozenset(("modern", "1.1.104", "1.1.106", "cli1104", "cli1106", "bun", "v2", "1", "on", "true"))
+_MODERN_PROFILE_VALS = frozenset(("modern", "1.1.104", "1.1.106", "1.1.107", "cli1104", "cli1106", "cli1107", "bun", "v2", "1", "on", "true"))
 _LEGACY_PROFILE_VALS = frozenset(("legacy", "1.1.75", "v1", "0", "off", "false", "no", "disable", "disabled"))
 _INTL_REGION_HOSTS = {
     "api1.qoder.sh": "1",
@@ -757,7 +757,7 @@ _NATIVE_UMID_MULTI_WARNED = set()
 
 
 def cosy_cli_profile():
-    """解析 COSY 协议头档位：默认 'modern'（对齐 qodercli 1.1.106），QD_COSY_CLI_PROFILE=legacy 回退旧基线。"""
+    """解析 COSY 协议头档位：默认 'modern'（对齐 qodercli 1.1.107），QD_COSY_CLI_PROFILE=legacy 回退旧基线。"""
     raw = str(os.environ.get("QD_COSY_CLI_PROFILE") or "").strip().lower()
     if raw in _LEGACY_PROFILE_VALS:
         return "legacy"
