@@ -11,6 +11,8 @@ import {useT} from '@/lib/i18n/provider';
 import {cn} from '@/lib/utils';
 import type {Changelog, ChangelogItem} from '@/lib/types';
 
+import {ChangelogInlineText} from './ChangelogInlineText';
+
 const REPO_URL = 'https://github.com/winter-maple/qoder2api/releases';
 
 /** 分类配色，让「安全」「修复」这类一眼可辨 */
@@ -44,35 +46,6 @@ function sectionLabel(title: string, t: (key: string) => string): string {
   return key ? t(key) : title;
 }
 
-/**
- * 轻量行内渲染：只处理 `**加粗**` 与 `` `代码` ``，不引入 markdown 依赖。
- * 更新日志格式固定，用不着完整解析器——少一个依赖，离线包也更小。
- */
-function InlineText({text}: {text: string}) {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter(Boolean);
-  return (
-    <>
-      {parts.map((part, i) => {
-        if (part.startsWith('**') && part.endsWith('**')) {
-          return (
-            <strong key={i} className="font-medium text-foreground">
-              {part.slice(2, -2)}
-            </strong>
-          );
-        }
-        if (part.startsWith('`') && part.endsWith('`')) {
-          return (
-            <code key={i} className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
-              {part.slice(1, -1)}
-            </code>
-          );
-        }
-        return <span key={i}>{part}</span>;
-      })}
-    </>
-  );
-}
-
 function ItemList({items}: {items: ChangelogItem[]}) {
   const hasSub = items.some((it) => it.level > 0);
   return (
@@ -92,7 +65,7 @@ function ItemList({items}: {items: ChangelogItem[]}) {
             )}
           />
           <span className="min-w-0 flex-1 break-words">
-            <InlineText text={it.text} />
+            <ChangelogInlineText text={it.text} />
           </span>
         </li>
       ))}

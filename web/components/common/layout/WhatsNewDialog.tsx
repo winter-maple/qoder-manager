@@ -15,6 +15,7 @@ import {
 import {systemApi} from '@/lib/api';
 import {useI18n} from '@/lib/i18n/provider';
 import {RichText} from '@/lib/i18n/rich-text';
+import {ChangelogInlineText} from '@/components/common/settings/ChangelogInlineText';
 import type {Changelog, ChangelogItem} from '@/lib/types';
 
 /**
@@ -76,28 +77,6 @@ function writeSeen(version: string): void {
   }
 }
 
-/** 行内 `**加粗**` / `` `代码` ``，与更新日志页同一套轻量渲染 */
-function InlineText({text}: {text: string}) {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter(Boolean);
-  return (
-    <>
-      {parts.map((part, i) => {
-        if (part.startsWith('**') && part.endsWith('**')) {
-          return <strong key={i} className="font-medium text-foreground">{part.slice(2, -2)}</strong>;
-        }
-        if (part.startsWith('`') && part.endsWith('`')) {
-          return (
-            <code key={i} className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
-              {part.slice(1, -1)}
-            </code>
-          );
-        }
-        return <span key={i}>{part}</span>;
-      })}
-    </>
-  );
-}
-
 function ItemList({items}: {items: ChangelogItem[]}) {
   return (
     <ul className="space-y-2">
@@ -109,7 +88,7 @@ function ItemList({items}: {items: ChangelogItem[]}) {
             + (it.level > 0 ? ' mt-1.5 ml-3 border-l border-border pl-3' : '')
           }
         >
-          <InlineText text={it.text} />
+          <ChangelogInlineText text={it.text} />
         </li>
       ))}
     </ul>
