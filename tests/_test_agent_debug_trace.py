@@ -221,6 +221,18 @@ class AgentDebugTraceTests(unittest.TestCase):
         only_think = WB._build_logs_page(P, {"trace": ["thinking"]})
         self.assertEqual(only_think["total"], 1)
         self.assertGreater(only_think["items"][0]["trace"]["output_reasoning_chars"], 0)
+        # Summary counts must remain stable across trace facets so clicking a 0-count facet never hides the strip
+        self.assertEqual(only_think["agent_summary"]["total_requests"], 2)
+        self.assertEqual(only_think["agent_summary"]["switched_requests"], 1)
+        self.assertEqual(only_think["agent_summary"]["tool_requests"], 1)
+
+        # Even when trace filter matches 0 rows (e.g. model=nonexistent vs trace=switched on non-switched model),
+        # summary preserves base query totals so the insight strip stays visible and toggleable.
+        empty_sw = WB._build_logs_page(P, {"account": ["acct1111"], "trace": ["switched"]})
+        self.assertEqual(empty_sw["total"], 0)
+        self.assertEqual(empty_sw["agent_summary"]["total_requests"], 1)
+        self.assertEqual(empty_sw["agent_summary"]["switched_requests"], 0)
+        self.assertEqual(empty_sw["agent_summary"]["tool_requests"], 1)
 
 
 if __name__ == "__main__":

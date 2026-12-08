@@ -26,7 +26,7 @@ export function AgentInsightStrip({
   onSelectFilter: (next: TraceFilter) => void;
 }) {
   const t = useT();
-  if (!summary || summary.total_requests <= 0) return null;
+  if (!summary || (summary.total_requests <= 0 && traceFilter === 'all')) return null;
 
   const toggle = (target: Exclude<TraceFilter, 'all'>) => {
     onSelectFilter(traceFilter === target ? 'all' : target);

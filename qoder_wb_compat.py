@@ -670,7 +670,10 @@ def _load_usage_rows(px):
                     acc_switches = _safe_int(raw.get("account_switches"), max(0, len(attempts) - 1))
                     raw_tnames = raw.get("tool_names")
                     tool_names = [str(n) for n in raw_tnames if n] if isinstance(raw_tnames, list) else []
-                    tool_call_cnt = _safe_int(raw.get("tool_call_count"), len(tool_names) if raw.get("output_has_tool_call") else 0)
+                    tool_call_cnt = _safe_int(
+                        raw.get("tool_call_count"),
+                        (len(tool_names) or 1) if raw.get("output_has_tool_call") else 0,
+                    )
                     out_reason_chars = _safe_int(raw.get("output_reasoning_chars"), 0)
                     out_content_chars = _safe_int(raw.get("output_content_chars"), 0)
                     rows.append({
@@ -2291,7 +2294,7 @@ def _build_logs_page(px, query):
         except ValueError:
             pass
 
-    filtered = []
+    base_filtered = []
     # Iterate newest-first
     for r in reversed(rows):
         if cutoff_ts is not None and r["ts"] < cutoff_ts:
@@ -2321,19 +2324,14 @@ def _build_logs_page(px, query):
             else:
                 if not uid.startswith(acc_filter):
                     continue
-        if trace_filter == "tools" and not r.get("output_has_tool_call"):
-            continue
-        if trace_filter == "switched" and not (r.get("account_switches") or 0):
-            continue
-        if trace_filter == "thinking" and not (r.get("output_reasoning_chars") or 0):
-            continue
-        filtered.append(r)
+        base_filtered.append(r)
 
-    # Agent 调试统计汇总（覆盖当前筛选集合，揭示 Prompt Cache 命中率与换号失效成本）
+    # Agent 调试统计汇总基于 trace 子筛选之前的基础查询结果，避免点选 0 条分面（如换号=0）后
+    # 洞察条整体消失而无法二次点击取消，并保持各分面计数稳定便于直接切换。
     hit_all = miss_all = hit_sw = miss_sw = hit_st = miss_st = 0
     sw_cnt = tool_cnt = think_cnt = 0
     ttft_sum = ttft_n = 0
-    for r in filtered:
+    for r in base_filtered:
         sw = int(r.get("account_switches") or 0) > 0
         if sw:
             sw_cnt += 1
@@ -2361,7 +2359,7 @@ def _build_logs_page(px, query):
         return round(h_v * 100.0 / tot, 1) if tot > 0 else None
 
     agent_summary = {
-        "total_requests": len(filtered),
+        "total_requests": len(base_filtered),
         "cache_hit_rate": _rate_pct(hit_all, miss_all),
         "sticky_cache_hit_rate": _rate_pct(hit_st, miss_st),
         "switched_cache_hit_rate": _rate_pct(hit_sw, miss_sw),
@@ -2370,6 +2368,15 @@ def _build_logs_page(px, query):
         "thinking_requests": think_cnt,
         "avg_ttft_ms": int(round(ttft_sum / ttft_n)) if ttft_n > 0 else None,
     }
+
+    if trace_filter == "tools":
+        filtered = [r for r in base_filtered if r.get("output_has_tool_call")]
+    elif trace_filter == "switched":
+        filtered = [r for r in base_filtered if (r.get("account_switches") or 0) > 0]
+    elif trace_filter == "thinking":
+        filtered = [r for r in base_filtered if (r.get("output_reasoning_chars") or 0) > 0]
+    else:
+        filtered = base_filtered
 
     total = len(filtered)
     start = (page - 1) * size
