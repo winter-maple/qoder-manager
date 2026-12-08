@@ -667,6 +667,30 @@ class Scheduler(object):
             self.log("跳过 %d 个失效凭证账号（本轮不签到、不刷额度）：%s"
                      % (len(stale_uids),
                         "、".join(sorted(str(u)[:8] for u in stale_uids))))
+            _acc_dir = getattr(self.pool, "dir", "") or ""
+            if _acc_dir:
+                try:
+                    import qoder_webhooks as _qw
+                    _by_uid = {a.uid: a for a in pool_accounts}
+                    for _suid in sorted(stale_uids):
+                        _sa = _by_uid.get(_suid)
+                        _lbl = (("%s (%s)" % (_sa.nickname, _suid[:8]))
+                                if (_sa and _sa.nickname) else _suid[:8])
+                        _qw.emit(
+                            _acc_dir,
+                            "token_expiring",
+                            "账号 Token 过期或保活失败",
+                            "账号 %s 凭证保活失败或已过期，本轮已跳过签到与额度刷新，请检查或重新登录。" % _lbl,
+                            subject="tok:%s" % _suid,
+                            severity="warning",
+                            details={
+                                "account": _lbl,
+                                "realm": getattr(_sa, "realm", "") if _sa else "",
+                                "trigger": trigger_reason,
+                            },
+                        )
+                except Exception:
+                    pass
 
         # 2. 每日签到：整点签到窗口内执行；其余巡检只补签未签账号
         #    （能力运行时探测：接口不存在的区域由 run_checkin 给出原因并跳过）
@@ -704,6 +728,31 @@ class Scheduler(object):
                 qoder_tasks.invalidate_panel_cache()
             except Exception:
                 pass
+            _acc_dir = getattr(self.pool, "dir", "") or ""
+            if _acc_dir:
+                try:
+                    import qoder_webhooks as _qw
+                    _failed_cnt = int(res.get("failed_count") or res.get("failed") or 0)
+                    _qw.emit(
+                        _acc_dir,
+                        "checkin_summary",
+                        "定时签到汇总",
+                        "本次自动签到处理 %d 个账号，新增积分 +%d%s。" % (
+                            checkin_count,
+                            int(earned),
+                            ("，失败 %d 个" % _failed_cnt) if _failed_cnt else "",
+                        ),
+                        subject="checkin:scheduler",
+                        severity="warning" if _failed_cnt else "success",
+                        details={
+                            "source": "scheduler",
+                            "accounts": checkin_count,
+                            "earned_credits": int(earned),
+                            "failed": _failed_cnt,
+                        },
+                    )
+                except Exception:
+                    pass
         elif checkin_due:
             if targets:
                 self.log("本轮 10:00 签到周期内全部 %d 个账号均已签到，无需重复执行"

@@ -768,6 +768,49 @@ export interface RequestLog {
   /** 本次生成的输出速率（tokens/sec，Qoder 网关实测） */
   tokens_per_sec?: number | null;
   account: string | null;
+  /** Agent 调试追踪视图元数据（重试/换号轨迹、工具调用与思考摘要） */
+  trace?: AgentTrace;
+}
+
+export interface AgentTraceAttempt {
+  uid: string;
+  nickname: string;
+  realm: string;
+  host: string;
+  outcome: string;
+  status?: number;
+  ms: number;
+  retries?: number;
+  round?: number;
+  reason?: string;
+}
+
+export interface AgentTrace {
+  protocol?: string | null;
+  route_strategy?: string | null;
+  route_rule?: string | null;
+  session_affinity?: string | null;
+  realm_reason?: string | null;
+  attempts: AgentTraceAttempt[];
+  account_switches: number;
+  tool_call_count: number;
+  tool_names: string[];
+  output_has_tool_call: boolean;
+  output_content_chars: number;
+  output_reasoning_chars: number;
+  output_finish_reason?: string | null;
+  gen_ms?: number | null;
+}
+
+export interface AgentLogSummary {
+  total_requests: number;
+  cache_hit_rate: number | null;
+  sticky_cache_hit_rate: number | null;
+  switched_cache_hit_rate: number | null;
+  switched_requests: number;
+  tool_requests: number;
+  thinking_requests: number;
+  avg_ttft_ms: number | null;
 }
 
 export interface UsagePoint {
@@ -1305,10 +1348,13 @@ export interface UpdateLogLine {
   text: string;
 }
 
+export type InstallMode = 'windows_installer' | 'windows_portable' | 'source' | 'docker';
+
 export interface UpdateStatus {
   available: boolean;
   /** 是否运行在容器里（决定能力边界，见 can_update_upstream） */
   in_container?: boolean;
+  install_mode?: InstallMode;
   /**
    * 是否支持「更新上游」。容器部署为 false —— 重建上游容器需要 docker CLI，
    * 而挂载 docker.sock 会把宿主 root 权限交给容器内进程，是本项目刻意不做的事。
@@ -1322,6 +1368,8 @@ export interface UpdateStatus {
   logs: UpdateLogLine[];
   /** 当前部署版本 */
   version: string;
+  from_version?: string;
+  to_version?: string;
   updater_found: boolean;
   upstream_dir: string;
   /** 随包上游的稳定标识（空 = 旧部署没有 .upstream-id） */
@@ -1330,6 +1378,9 @@ export interface UpdateStatus {
   finished_at?: number | null;
   duration?: number;
   pid?: number;
+  restarting?: boolean;
+  rolled_back?: boolean;
+  error?: string;
   /** 日志原文（便于复制反馈） */
   log_tail?: string;
   /**
@@ -1370,6 +1421,10 @@ export interface ManagerVersion extends VersionSide {
    * 只会拿到 404，界面要**先说清楚**。`null` = 未知（旧缓存）。
    */
   assets_ready: boolean | null;
+  installer_ready?: boolean;
+  install_mode?: InstallMode;
+  can_apply?: boolean;
+  blocked_reasons?: string[];
   /** Release 正文（纯文本，截断）；更新前展示，避免装完才知道配套要求 */
   release_notes?: string;
   /** Release 发布时间（ISO 字符串） */
@@ -2301,4 +2356,151 @@ export interface TapDiff {
    * 而不是请求体全文 —— 截断会把两轮切在同一位置，比前缀必然「完全一致」。
    */
   from_digest?: boolean;
+}
+
+/* ── Webhook 告警通知 ─────────────────────────────────────── */
+export type WebhookChannelType =
+  | 'generic'
+  | 'feishu'
+  | 'dingtalk'
+  | 'wecom'
+  | 'telegram'
+  | 'discord'
+  | 'bark';
+
+export type WebhookEventType =
+  | 'needs_relogin'
+  | 'account_risk'
+  | 'credits_low'
+  | 'credits_expiring'
+  | 'token_expiring'
+  | 'checkin_summary';
+
+export interface WebhookTarget {
+  id: string;
+  name: string;
+  type: WebhookChannelType;
+  enabled: boolean;
+  url_masked: string;
+  url_configured: boolean;
+  secret_set: boolean;
+  chat_id: string;
+  use_proxy: boolean;
+  events: WebhookEventType[];
+}
+
+export interface WebhookTargetPayload {
+  id?: string;
+  name: string;
+  type: WebhookChannelType;
+  enabled: boolean;
+  url: string;
+  secret?: string;
+  clear_secret?: boolean;
+  chat_id?: string;
+  use_proxy?: boolean;
+  events?: WebhookEventType[];
+}
+
+export interface WebhookDelivery {
+  at: number;
+  iso: string;
+  target_id: string;
+  target_name: string;
+  target_type: WebhookChannelType | string;
+  event: string;
+  title: string;
+  ok: boolean;
+  status: number;
+  ms: number;
+  error: string;
+}
+
+export interface WebhookConfigResponse {
+  enabled: boolean;
+  cooldown_minutes: number;
+  low_credit_threshold: number;
+  expiring_warn_days: number;
+  events: Record<WebhookEventType, boolean>;
+  targets: WebhookTarget[];
+  allow_private_env: boolean;
+  deliveries: WebhookDelivery[];
+}
+
+/* ── 路由调度与临期积分优先 ──────────────────────────────── */
+export type RoutingStrategy =
+  | 'round-robin'
+  | 'weighted-round-robin'
+  | 'fill-first'
+  | 'expiring-first';
+
+export interface RoutingPolicy {
+  strategy: RoutingStrategy;
+  session_affinity: boolean;
+  request_retry: number;
+  max_retry_accounts: number;
+  expiring_window_days: number;
+}
+
+export interface RoutingExpiringPackage {
+  name: string;
+  kind: string;
+  remain: number;
+  days_left: number;
+  exclusive: boolean;
+}
+
+export interface RoutingExpiringAccount {
+  uid: string;
+  nickname: string;
+  realm: string;
+  soonest_days: number;
+  expiring_remain: number;
+  exclusive_remain: number;
+  matched_exclusive: boolean;
+  packages: RoutingExpiringPackage[];
+}
+
+export interface RoutingSettingsResponse {
+  policy: RoutingPolicy;
+  rules: Record<string, unknown>[];
+  tiers: Record<string, unknown>[];
+  configured: boolean;
+  board_enabled: boolean;
+  revision: string;
+  strategies: RoutingStrategy[];
+  limits_expiring_window_days: number;
+  expiring_accounts: RoutingExpiringAccount[];
+}
+
+export interface RoutingPreviewMember {
+  uid: string;
+  nickname: string;
+  group: string;
+  realm: string;
+  ready: boolean;
+  allowed: boolean;
+  weight: number;
+  share?: number;
+  soonest_expiring_days?: number | null;
+  expiring_remain?: number;
+  matched_exclusive?: boolean;
+  expiring_weight?: number;
+}
+
+export interface RoutingPreviewResponse {
+  ok: boolean;
+  realm: string;
+  strategy: RoutingStrategy | string;
+  policy: RoutingPolicy;
+  active_tier: string | null;
+  blocked_reason: string;
+  tiers: {
+    id: string;
+    name: string;
+    state: string;
+    members: RoutingPreviewMember[];
+  }[];
+  eligible_accounts: RoutingPreviewMember[];
+  note: string;
 }

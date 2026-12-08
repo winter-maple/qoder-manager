@@ -18,6 +18,7 @@
 export const SETTINGS_TABS = [
   'upstream',
   'models',
+  'alerts',
   'system',
   'changelog',
   'about',
@@ -49,6 +50,7 @@ export function settingsTabHref(tab: SettingsTab): string {
 export const SETTINGS_TAB_LABEL_KEYS: Record<SettingsTab, string> = {
   upstream: 'settings.tabUpstream',
   models: 'settings.tabModels',
+  alerts: 'settings.tabAlerts',
   system: 'settings.tabSystem',
   changelog: 'settings.tabChangelog',
   about: 'settings.tabAbout',

@@ -16,6 +16,7 @@ import base64
 import collections
 import copy
 import datetime
+import fnmatch
 import hashlib
 import ipaddress
 import json
@@ -179,6 +180,14 @@ def _bucket_from(src, kind, name):
             break
     if src.get("noExpiry") is not None:
         out["no_expiry"] = bool(src.get("noExpiry"))
+    for key in ("models", "applicableModels", "applicable_models",
+                "exclusiveModels", "exclusive_models", "modelScopes"):
+        mval = src.get(key)
+        if isinstance(mval, (list, tuple)):
+            cleaned_models = [str(m).strip() for m in mval if isinstance(m, str) and m.strip()]
+            if cleaned_models:
+                out["models"] = cleaned_models
+                break
     return out
 
 
@@ -3089,39 +3098,102 @@ class Account(object):
                 continue
         return {mkey for mkey, total in agg.items() if total >= int(limit)}
 
-    def soonest_expiring_days(self, now=None):
-        """「还有余额、最早到期」的积分包剩余天数；无法判断返回 None。
+    @staticmethod
+    def _is_sota_model(model):
+        """判断模型是否属于 SOTA / 高阶模型（供专属积分包优先匹配使用）。"""
+        m = str(model or "").strip().lower()
+        if not m or m == "auto":
+            return True
+        if any(tok in m for tok in ("lite", "fast", "flash", "mini", "nano", "haiku")):
+            return False
+        return any(tok in m for tok in (
+            "claude", "cmodel", "opus", "sonnet",
+            "gpt-5", "gpt5", "gmodel", "o3", "o4",
+            "gemini", "kmodel", "ultimate", "performance", "efficient",
+            "deepseek-v4", "glm-5", "kimi-k2.5", "minimax-m2.5",
+        ))
 
-        数据源：self.credits["packages"]（fetch_credits 写入）。每包支持：
-          · `days_left`（数值，直接给，优先）；
-          · `expires_at` / `expireAt`（epoch，现算 (exp-now)/86400）。
-        跳过：no_expiry / package_code == "enterprise"（企业额度是重置不是作废）/
-        is_expired；只接受 days_left >= 0 且 remain > 0 的包。
-        未知数据永不构成偏好（R7：expiring_window_days 默认 0 = 关闭）。
+    def _package_matches_model(self, pkg, model):
+        """判断单个积分包是否适用于目标模型，返回 (applicable, exclusive_bonus)。"""
+        if not isinstance(pkg, dict):
+            return False, False
+        raw_models = (
+            pkg.get("models")
+            or pkg.get("exclusive_models")
+            or pkg.get("applicable_models")
+        )
+        m_low = str(model or "").strip().lower()
+        if isinstance(raw_models, (list, tuple)) and raw_models:
+            if not m_low or m_low == "auto":
+                return True, True
+            cands = {m_low}
+            try:
+                ck = _canonical_usage_model_key(m_low, realm=self.realm)
+                if ck:
+                    cands.add(str(ck).strip().lower())
+            except Exception:
+                pass
+            for pat in raw_models:
+                p = str(pat or "").strip().lower()
+                if not p:
+                    continue
+                if any(fnmatch.fnmatchcase(c, p) for c in cands):
+                    return True, True
+            return False, False
 
-        S1 实测（2026-10）：上游 /quota/usage 的 userQuota / addOnQuota 内部
-        **没有**任何到期字段——真正的到期只有响应**顶层** expiresAt（已原样存
-        在 credits["expires_at"]；其归属未经证实，故不映射到包级：误贴会把
-        「按月重置」的额度算成临期、反向消耗）。因此在真实数据上本函数恒返回
-        None = 偏好不触发（安全侧）；fetch_credits 已对未来的包级到期字段做
-        透传，上游一补就自动生效（回归守卫见 tests/_test_credit_expiry.py）。
+        kind = str(pkg.get("kind") or "").strip().lower()
+        name_low = str(pkg.get("name") or "").strip().lower()
+        is_exclusive = (kind == "sota" or "sota" in name_low or "专属" in name_low or "dedicated" in name_low)
+        if is_exclusive:
+            if not m_low or self._is_sota_model(m_low):
+                return True, True
+            return False, False
+        return True, False
+
+    def expiring_credit_summary(self, now=None, model=None):
+        """汇总账号名下所有「还有余额、有限有效期」的积分包（兼容 packages 与 composition）。
+
+        严格守卫：
+          · 跳过 no_expiry / package_code == "enterprise" / is_expired / available=False / unlimited；
+          · 跳过 remain <= 0、exp >= _EXPIRY_NEVER_EPOCH 或已过期 (days < 0)；
+          · 绝不把响应顶层 expiresAt 映射到包级（保留 S1 E3 守卫）；
+          · 当传入 model 时，过滤不匹配的专属包，并为命中的专属/SOTA 临期包标记 matched_exclusive。
         """
         cred = self.credits
+        empty = {
+            "soonest_days": None,
+            "soonest_exclusive_days": None,
+            "expiring_remain": 0,
+            "exclusive_remain": 0,
+            "matched_exclusive": False,
+            "packages": [],
+        }
         if not isinstance(cred, dict):
-            return None
-        packages = cred.get("packages")
-        if not isinstance(packages, list):
-            return None
+            return empty
+        sources = []
+        if isinstance(cred.get("packages"), list):
+            sources.extend(cred.get("packages"))
+        if isinstance(cred.get("composition"), list):
+            sources.extend(cred.get("composition"))
+        if not sources:
+            return empty
+
         now = now if now is not None else time.time()
+        seen = set()
+        items = []
         best = None
-        for pkg in packages:
+        best_excl = None
+        expiring_remain = 0
+        exclusive_remain = 0
+
+        for pkg in sources:
             if not isinstance(pkg, dict):
                 continue
-            if pkg.get("no_expiry"):
+            if pkg.get("no_expiry") or pkg.get("is_expired") or pkg.get("unlimited"):
+                continue
+            if pkg.get("available") is False:
                 continue
             if str(pkg.get("package_code") or "").lower() == "enterprise":
-                continue
-            if pkg.get("is_expired"):
                 continue
             try:
                 remain = float(pkg.get("remain") or 0)
@@ -3129,19 +3201,22 @@ class Account(object):
                 remain = 0.0
             if remain <= 0:
                 continue
+
             days = pkg.get("days_left")
+            exp_norm = None
             if days is None:
                 exp = pkg.get("expires_at")
                 if exp is None:
                     exp = pkg.get("expireAt")
                 if exp is None:
-                    continue                    # 该包无法判断 -> 不参与
+                    continue
                 try:
                     exp_f = float(exp)
                 except (TypeError, ValueError):
                     continue
                 if exp_f >= _EXPIRY_NEVER_EPOCH:
-                    continue        # 永不过期占位（CN 号 253402214400）-> 不参与
+                    continue
+                exp_norm = int(round(exp_f))
                 days = (exp_f - now) / 86400.0
             try:
                 days = float(days)
@@ -3149,16 +3224,58 @@ class Account(object):
                 continue
             if days < 0:
                 continue
+
+            if model is not None:
+                applicable, excl_bonus = self._package_matches_model(pkg, model)
+                if not applicable:
+                    continue
+            else:
+                _, excl_bonus = self._package_matches_model(pkg, None)
+
+            dedup_key = (
+                str(pkg.get("name") or "").strip(),
+                int(remain),
+                exp_norm if exp_norm is not None else round(days, 2),
+            )
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+
+            items.append({
+                "name": str(pkg.get("name") or "额度"),
+                "kind": str(pkg.get("kind") or "pack"),
+                "remain": int(remain),
+                "days_left": round(days, 2),
+                "exclusive": bool(excl_bonus),
+            })
+            expiring_remain += int(remain)
             if best is None or days < best:
                 best = days
-        return best
+            if excl_bonus:
+                exclusive_remain += int(remain)
+                if best_excl is None or days < best_excl:
+                    best_excl = days
 
-    def in_expiring_window(self, now=None):
+        items.sort(key=lambda x: (x["days_left"], not x["exclusive"], -x["remain"]))
+        return {
+            "soonest_days": best,
+            "soonest_exclusive_days": best_excl,
+            "expiring_remain": expiring_remain,
+            "exclusive_remain": exclusive_remain,
+            "matched_exclusive": best_excl is not None,
+            "packages": items,
+        }
+
+    def soonest_expiring_days(self, now=None, model=None):
+        """「还有余额、最早到期」的积分包剩余天数；无法判断返回 None。"""
+        return self.expiring_credit_summary(now=now, model=model)["soonest_days"]
+
+    def in_expiring_window(self, now=None, model=None, window_days=None):
         """是否落在「即将过期」窗口内（window <= 0 直接 False 短路）。"""
-        window = self.expiring_window_days
+        window = window_days if (window_days is not None and window_days > 0) else self.expiring_window_days
         if not window or window <= 0:
             return False
-        soonest = self.soonest_expiring_days(now=now)
+        soonest = self.soonest_expiring_days(now=now, model=model)
         return soonest is not None and soonest <= float(window)
 
     def quota_blocked(self, model=None):
@@ -3502,6 +3619,7 @@ class Account(object):
                     self.last_error = "session dead (TOKEN_EXPIRE): re-login required"
                     dead = True
             if dead:
+                target_dir = ""
                 with _SAVE_LOCK:
                     if not getattr(self, "_superseded", False):
                         target_dir = os.path.dirname(self.path) if self.path else ""
@@ -3510,6 +3628,21 @@ class Account(object):
                                 self.save(target_dir)
                             except Exception:
                                 pass
+                if target_dir:
+                    try:
+                        import qoder_webhooks as _qw
+                        _label = ("%s (%s)" % (self.nickname, self.uid[:8])) if self.nickname else self.uid[:8]
+                        _qw.emit(
+                            target_dir,
+                            "needs_relogin",
+                            "账号会话失效需重新登录",
+                            "账号 %s 刷新凭证返回 TOKEN_EXPIRE，已自动停用并等待重新登录。" % _label,
+                            subject="relogin:%s" % self.uid,
+                            severity="error",
+                            details={"account": _label, "realm": self.realm, "http": exc.code},
+                        )
+                    except Exception:
+                        pass
             return False
         except Exception as exc:
             with self._state_lock:
@@ -4460,7 +4593,22 @@ class Account(object):
         self.credits_degraded = None
         self.revive_balance_cooldown()
         if self.path and os.path.exists(os.path.dirname(self.path)):
-            self.save(os.path.dirname(self.path))
+            _acc_dir = os.path.dirname(self.path)
+            self.save(_acc_dir)
+            try:
+                import qoder_webhooks as _qw
+                _qw.evaluate_account_credits(
+                    _acc_dir,
+                    uid=self.uid,
+                    nickname=self.nickname or "",
+                    realm=self.realm or "",
+                    effective_remain=self.credits.get("remain_effective"),
+                    soonest_days=self.soonest_expiring_days(),
+                    is_unknown=False,
+                    is_unlimited=shared_unlimited(self.credits),
+                )
+            except Exception:
+                pass
         return {"ok": True, "credits": self.credits}
 
     def _fetch_credits_via_source(self, accounts_dir, src):
@@ -4729,7 +4877,22 @@ class Account(object):
         # task-61：余额刷新是 402 停放的**唯一**解封路径（remain > 0 才解）。
         self.revive_balance_cooldown()
         if self.path and os.path.exists(os.path.dirname(self.path)):
-            self.save(os.path.dirname(self.path))
+            _acc_dir = os.path.dirname(self.path)
+            self.save(_acc_dir)
+            try:
+                import qoder_webhooks as _qw
+                _qw.evaluate_account_credits(
+                    _acc_dir,
+                    uid=self.uid,
+                    nickname=self.nickname or "",
+                    realm=self.realm or "",
+                    effective_remain=self.credits.get("remain_effective"),
+                    soonest_days=self.soonest_expiring_days(),
+                    is_unknown=False,
+                    is_unlimited=shared_unlimited(self.credits),
+                )
+            except Exception:
+                pass
         return {"ok": True, "credits": self.credits}
 
     def fetch_plan(self):
@@ -5532,24 +5695,26 @@ class AccountPool(object):
             self.affinity.bind(session_key, account.uid)
         return account
 
-    def _expiry_weight(self, account):
-        """临期权重 = max(1, int(round(window - soonest_days)) + 1)（wb:2420 同式）。
+    def _expiry_weight(self, account, model=None, window_days=None):
+        """临期权重 = max(1, int(round(window - soonest_days)) + 1)（专属/SOTA 命中时 ×2）。
 
         离过期越近权重越大（线性）；地板 1 防止窗口边缘的号被饿死。
         window <= 0 或无法判断（soonest is None）-> 1，等同普通轮转。
         """
-        window = account.expiring_window_days or 0
+        window = window_days if (window_days is not None and window_days > 0) else (account.expiring_window_days or 0)
         if window <= 0:
             return 1
-        soonest = account.soonest_expiring_days()
+        summary = account.expiring_credit_summary(model=model)
+        soonest = summary.get("soonest_days")
         if soonest is None:
             return 1
         try:
-            return max(1, int(round(float(window) - float(soonest))) + 1)
+            base = max(1, int(round(float(window) - float(soonest))) + 1)
+            return base * 2 if summary.get("matched_exclusive") else base
         except (TypeError, ValueError):
             return 1
 
-    def _weighted_pick(self, candidates):
+    def _weighted_pick(self, candidates, model=None, window_days=None):
         """nginx smooth weighted round-robin（wb:2422 同算法）。
 
         每轮各账号累加权重、最大者胜、胜者回吐本轮总权重 —— 等权时退化为严格轮转。
@@ -5557,7 +5722,7 @@ class AccountPool(object):
         """
         if not candidates:
             return None
-        weights = [self._expiry_weight(a) for a in candidates]
+        weights = [self._expiry_weight(a, model=model, window_days=window_days) for a in candidates]
         total = sum(weights) or 1
         with self._lock:
             state = self._expiry_weights
@@ -5583,11 +5748,11 @@ class AccountPool(object):
                         if (not realm or a.realm == realm)
                         and (allowed_uids is None or a.uid in allowed_uids)]
         cands = [a for a in snapshot
-                 if a.uid not in exclude and a.in_expiring_window()
+                 if a.uid not in exclude and a.in_expiring_window(model=model)
                  and a.ready(model=model)]
         if not cands:
             return None
-        return self._weighted_pick(cands)
+        return self._weighted_pick(cands, model=model)
 
     def _rotate_pick(self, realm=None, exclude=None, model=None, allowed_uids=None):
         """纯 round-robin + 两轮降权扫描（task-74 三族之三）。

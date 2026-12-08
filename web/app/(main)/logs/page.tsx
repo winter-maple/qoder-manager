@@ -14,6 +14,11 @@ import {EmptyState} from '@/components/common/layout/EmptyState';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
+import {
+  AgentInsightStrip,
+  AgentTraceDrawerSection,
+  type TraceFilter,
+} from '@/components/common/logs/AgentTracePanel';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
 import {Button} from '@/components/ui/button';
@@ -207,6 +212,7 @@ export default function LogsPage() {
   const [days, setDays] = useState(DEFAULT_DAYS);
   /** 账号筛选：`all` / `none`（未采集）/ 某个账号的 uid8 */
   const [account, setAccount] = useState('all');
+  const [traceFilter, setTraceFilter] = useState<TraceFilter>('all');
   /** 文本筛选的**输入值**：绑在输入框上，逐字符更新（打字本身不能卡） */
   const [model, setModel] = useState('');
   const [ip, setIp] = useState('');
@@ -289,10 +295,11 @@ export default function LogsPage() {
           realm,
           // `all` 不传 = 不过滤；`none` 是后端认的「未采集」字面量
           account: account === 'all' ? undefined : account,
+          trace: traceFilter === 'all' ? undefined : traceFilter,
         }),
     },
     [realm],
-    [page, days, keyId, status, modelQ, ipQ, account],
+    [page, days, keyId, status, modelQ, ipQ, account, traceFilter],
   );
 
   /**
@@ -338,6 +345,7 @@ export default function LogsPage() {
 
   const logs: RequestLog[] = values.logs?.items ?? EMPTY_LOGS;
   const total = values.logs?.total ?? 0;
+  const agentSummary = values.logs?.agent_summary;
   const keys: ApiKey[] = keyValues.keys ?? EMPTY_KEYS;
   const accounts: Account[] = accountValues.accounts?.accounts ?? EMPTY_ACCOUNTS;
 
@@ -417,7 +425,7 @@ export default function LogsPage() {
   /** 有没有筛选项不是默认值（决定「重置」按钮能不能点） */
   const isFiltered =
     keyId !== 'all' || status !== 'all' || days !== DEFAULT_DAYS || model !== '' || ip !== ''
-    || account !== 'all';
+    || account !== 'all' || traceFilter !== 'all';
 
   /**
    * 一键重置全部筛选。
@@ -428,6 +436,7 @@ export default function LogsPage() {
    */
   function resetFilters() {
     setKeyId('all');
+    setTraceFilter('all');
     setStatus('all');
     setDays(DEFAULT_DAYS);
     setModel('');
@@ -595,6 +604,15 @@ export default function LogsPage() {
         </div>
       </section>
 
+      <AgentInsightStrip
+        summary={agentSummary}
+        traceFilter={traceFilter}
+        onSelectFilter={(next) => {
+          setTraceFilter(next);
+          setPage(1);
+        }}
+      />
+
       <section className="overflow-hidden rounded-[20px] bg-muted">
         <Table>
           <TableHeader>
@@ -642,10 +660,27 @@ export default function LogsPage() {
                   {l.channel || '—'}
                 </TableCell>
                 <TableCell className="text-xs">
-                  {l.model || '—'}
-                  {l.mapped_model && l.mapped_model !== l.model && (
-                    <span className="ml-1 text-[11px] text-muted-foreground">→{l.mapped_model}</span>
-                  )}
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span>{l.model || '—'}</span>
+                    {l.mapped_model && l.mapped_model !== l.model && (
+                      <span className="text-[11px] text-muted-foreground">→{l.mapped_model}</span>
+                    )}
+                    {(l.trace?.account_switches ?? 0) > 0 && (
+                      <Badge variant="secondary" className="rounded-full bg-amber-500/15 px-1.5 py-0 font-mono text-[10px] text-amber-500">
+                        ⇄{l.trace?.account_switches}
+                      </Badge>
+                    )}
+                    {(l.trace?.tool_call_count ?? 0) > 0 && (
+                      <Badge variant="secondary" className="rounded-full bg-sky-500/15 px-1.5 py-0 font-mono text-[10px] text-sky-400">
+                        T×{l.trace?.tool_call_count}
+                      </Badge>
+                    )}
+                    {(l.trace?.output_reasoning_chars ?? 0) > 0 && (
+                      <Badge variant="secondary" className="rounded-full bg-violet-500/15 px-1.5 py-0 text-[10px] text-violet-400">
+                        {t('logs.agentThinkingShort')}
+                      </Badge>
+                    )}
+                  </div>
                 </TableCell>
                 {/*
                   思考强度：客户端显式传的 reasoning_effort（low/medium/high/max…）。
@@ -809,6 +844,7 @@ export default function LogsPage() {
           </DrawerHeader>
           {detail && (
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-8 text-xs">
+              <AgentTraceDrawerSection log={detail} />
               {([
                 ['ip', t('logs.rowIp'), detail.ip],
                 ['key', t('logs.rowKey'), detail.key_name || '—'],

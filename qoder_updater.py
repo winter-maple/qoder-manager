@@ -185,13 +185,171 @@ class _SafeGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
+def _proxy_handler_for_updater():
+    """Honor configured gateway outbound proxy if present (best-effort, zero hard coupling)."""
+    try:
+        import qoder_accounts as _qa
+        proxies = _qa.effective_global_proxy_map()
+        if isinstance(proxies, dict) and proxies:
+            return urllib.request.ProxyHandler(proxies)
+    except Exception:
+        pass
+    return None
+
+
 def _open_release_url(url, headers, timeout):
     safe_url = _validate_release_url(url)
     req = urllib.request.Request(safe_url, headers=headers)
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
-    opener = urllib.request.build_opener(_SafeGitHubRedirectHandler())
+    handlers = [_SafeGitHubRedirectHandler()]
+    ph = _proxy_handler_for_updater()
+    if ph is not None:
+        handlers.insert(0, ph)
+    opener = urllib.request.build_opener(*handlers)
     return opener.open(req, timeout=timeout)
+
+
+def _resolve_release_installer_sha256(rel, expected_sha256="", timeout=15):
+    """Resolve expected Windows installer SHA-256 from arg, env, SHA256SUMS, or .sha256 asset."""
+    direct = str(expected_sha256 or os.environ.get("QD_UPDATE_SHA256") or "").strip()
+    if direct:
+        return direct
+    if rel.get("installer_sha256"):
+        return str(rel["installer_sha256"]).strip()
+    installer_name = str(rel.get("installer_name") or "qoder2apiSetup.exe").strip()
+    sums_url = str(rel.get("checksums_url") or "").strip()
+    if sums_url:
+        try:
+            with _open_release_url(sums_url, {"User-Agent": "qoder-proxy-updater"}, timeout=timeout) as resp:
+                text = resp.read(256 * 1024).decode("utf-8", "replace")
+            entries = _parse_sha256sums(text)
+            entries_lower = {k.lower(): v for k, v in entries.items()}
+            for cand in (installer_name, "qoder2apiSetup.exe", "QoderManagerSetup.exe"):
+                if not cand:
+                    continue
+                if cand in entries:
+                    return entries[cand]
+                if cand.lower() in entries_lower:
+                    return entries_lower[cand.lower()]
+        except Exception:
+            pass
+    sha_url = str(rel.get("installer_sha256_url") or "").strip()
+    if sha_url:
+        try:
+            with _open_release_url(sha_url, {"User-Agent": "qoder-proxy-updater"}, timeout=timeout) as resp:
+                text = resp.read(16 * 1024).decode("utf-8", "replace")
+            entries = _parse_sha256sums(text)
+            if entries:
+                for cand in (installer_name, "qoder2apiSetup.exe", "QoderManagerSetup.exe"):
+                    for k, v in entries.items():
+                        if k.lower() == cand.lower():
+                            return v
+                return next(iter(entries.values()))
+            m = re.search(r"\b([0-9a-fA-F]{64})\b", text)
+            if m:
+                return m.group(1).lower()
+        except Exception:
+            pass
+    return ""
+
+
+def detect_install_mode(app_root):
+    """Detect deployment mode: docker | windows_installer | windows_portable | source."""
+    if _in_container() and not os.environ.get("QD_UPDATE_ALLOW_CONTAINER"):
+        return "docker"
+    if os.name == "nt" and app_root:
+        has_desktop_exe = os.path.isfile(os.path.join(app_root, "qoder2api.exe"))
+        if has_desktop_exe:
+            has_manifest = os.path.isfile(os.path.join(app_root, "install-manifest.txt"))
+            has_bundled_py = os.path.isfile(os.path.join(app_root, "python", "python.exe"))
+            if has_manifest or has_bundled_py:
+                return "windows_installer"
+            return "windows_portable"
+    return "source"
+
+
+def build_desktop_launch_args():
+    """Rebuild safe launch args for restarted desktop qoder2api.exe from provenance env."""
+    parts = []
+    if str(os.environ.get("QD_DESKTOP_TRAY") or "").strip().lower() in ("1", "true", "yes", "on"):
+        parts.append("--tray")
+    port_raw = str(os.environ.get("QD_DESKTOP_PORT") or "").strip()
+    if port_raw.isdigit():
+        p = int(port_raw)
+        if 1024 <= p <= 65535 and p != 8790:
+            parts.extend(["--port", str(p)])
+    return " ".join(parts)
+
+
+def _sanitize_launch_args(raw):
+    tokens = str(raw or "").split()
+    safe = []
+    i = 0
+    while i < len(tokens):
+        t = tokens[i].strip().lower()
+        if t in ("--tray", "--silent", "--devtools", "--debug"):
+            safe.append(t)
+        elif t == "--port" and i + 1 < len(tokens):
+            p_raw = tokens[i + 1].strip()
+            if p_raw.isdigit() and 1024 <= int(p_raw) <= 65535:
+                safe.extend(["--port", p_raw])
+            i += 1
+        i += 1
+    return " ".join(safe)
+
+
+def _cleanup_stale_setup_temps(max_age_secs=86400):
+    try:
+        base = tempfile.gettempdir()
+        now = time.time()
+        for name in os.listdir(base):
+            if not name.startswith("qd-setup-update-"):
+                continue
+            full = os.path.join(base, name)
+            try:
+                if os.path.isdir(full) and (now - os.path.getmtime(full)) > max_age_secs:
+                    shutil.rmtree(full, ignore_errors=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def read_persisted_status(status_file):
+    if not status_file or not os.path.isfile(status_file):
+        return None
+    try:
+        with io.open(status_file, encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def write_persisted_status(status_file, payload):
+    if not status_file:
+        return
+    try:
+        parent = os.path.dirname(os.path.abspath(status_file))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = status_file + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, status_file)
+    except Exception:
+        pass
+
+
+def clear_persisted_status(status_file):
+    if not status_file:
+        return
+    try:
+        if os.path.isfile(status_file):
+            os.unlink(status_file)
+    except OSError:
+        pass
 
 
 def _resolve_release_tarball_sha256(rel, expected_sha256="", timeout=15):
@@ -243,9 +401,14 @@ def _parse_release_payload(data):
     checksums_url = ""
     update_tarball_url = ""
     update_tarball_name = ""
+    installer_url = ""
+    installer_name = ""
+    installer_sha256_url = ""
     preferred_name = ("qoder2api-%s-update.tar.gz" % tag).lower()
     legacy_preferred_name = ("qoder-manager-%s-update.tar.gz" % tag).lower()
     best_priority = 0
+    best_installer_prio = 0
+    best_installer_sha_prio = 0
     for asset in data.get("assets") or []:
         if not isinstance(asset, dict):
             continue
@@ -268,6 +431,20 @@ def _parse_release_payload(data):
             update_tarball_url = aurl
             update_tarball_name = raw_name
             best_priority = 1
+        if aname == "qoder2apisetup.exe":
+            installer_url = aurl
+            installer_name = raw_name
+            best_installer_prio = 2
+        elif best_installer_prio < 1 and aname == "qodermanagersetup.exe":
+            installer_url = aurl
+            installer_name = raw_name
+            best_installer_prio = 1
+        if aname == "qoder2apisetup.exe.sha256":
+            installer_sha256_url = aurl
+            best_installer_sha_prio = 2
+        elif best_installer_sha_prio < 1 and aname == "qodermanagersetup.exe.sha256":
+            installer_sha256_url = aurl
+            best_installer_sha_prio = 1
     return {
         "tag": tag,
         "version": tag.lstrip("vV"),
@@ -275,6 +452,10 @@ def _parse_release_payload(data):
         "tarball": update_tarball_url or (TARBALL_URL % tag),
         "tarball_name": update_tarball_name or ("%s.tar.gz" % tag),
         "checksums_url": checksums_url,
+        "installer_url": installer_url,
+        "installer_name": installer_name,
+        "installer_sha256_url": installer_sha256_url,
+        "release_notes": str(data.get("body") or "")[:4000],
     }
 
 
@@ -750,6 +931,152 @@ def schedule_restart(argv, delay=1.2):
 
     threading.Thread(target=_run, daemon=True).start()
     return True
+
+
+def _installer_spawn_kwargs(cwd):
+    kw = {
+        "cwd": cwd,
+        "close_fds": True,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kw["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        )
+    return kw
+
+
+def apply_windows_installer_update(
+    root,
+    tag=None,
+    progress=None,
+    expected_sha256="",
+    allow_unverified=None,
+    status_file="",
+    launch_args=None,
+    register_uninstall=True,
+    wait_pid=None,
+):
+    """Windows 桌面端一键热更新：下载 qoder2apiSetup.exe -> SHA-256 强校验 -> 脱离启动静默事务升级。"""
+    say = progress or (lambda *a, **k: None)
+    if _in_container() and not os.environ.get("QD_UPDATE_ALLOW_CONTAINER"):
+        return {"ok": False, "error":
+                "运行在容器里：镜像重建会覆盖本地改动，请在宿主机执行 "
+                "docker compose pull && docker compose up -d"}
+    if allow_unverified is None:
+        allow_unverified = str(os.environ.get("QD_UPDATE_ALLOW_UNVERIFIED") or "").strip().lower() \
+            in ("1", "on", "true", "yes")
+    with _LOCK:
+        if _STATE["running"]:
+            return {"ok": False, "error": "another update is already running"}
+        _STATE["running"] = True
+
+    _cleanup_stale_setup_temps()
+    tmp = tempfile.mkdtemp(prefix="qd-setup-update-")
+    keep_tmp = False
+    try:
+        say("checking release metadata")
+        rel = latest_release()
+        if tag:
+            safe_tag = validate_tag(tag)
+            if safe_tag.lstrip("vV") != rel["version"]:
+                rel = release_for_tag(safe_tag)
+        else:
+            validate_tag(rel.get("tag"))
+
+        cur = _read_version(os.path.join(root, "qoder_proxy.py"))
+        if _version_tuple(cur) >= _version_tuple(rel["version"]):
+            return {"ok": True, "mode": "windows_installer", "from": cur, "to": rel["version"],
+                    "files": [], "backup": "", "noop": True, "message": "already up to date"}
+
+        installer_url = str(rel.get("installer_url") or "").strip()
+        if not installer_url:
+            return {"ok": False, "mode": "windows_installer",
+                    "error": "release does not provide Windows installer asset (qoder2apiSetup.exe)"}
+        _validate_release_url(installer_url)
+
+        want_sha = _resolve_release_installer_sha256(rel, expected_sha256=expected_sha256)
+        if not want_sha and not allow_unverified:
+            return {"ok": False, "mode": "windows_installer",
+                    "error": "Windows installer lacks SHA-256 checksum verification (fail-closed); "
+                             "publish SHA256SUMS.txt or qoder2apiSetup.exe.sha256"}
+
+        installer_name = os.path.basename(str(rel.get("installer_name") or "qoder2apiSetup.exe"))
+        if not installer_name.lower().endswith(".exe"):
+            installer_name = "qoder2apiSetup.exe"
+        exe_path = os.path.join(tmp, installer_name)
+
+        say("downloading %s" % installer_name)
+        _download(installer_url, exe_path, timeout=180)
+
+        if want_sha:
+            say("verifying sha256")
+            sha_err = verify_tarball_sha256(exe_path, want_sha)
+            if sha_err:
+                return {"ok": False, "mode": "windows_installer", "error": sha_err}
+
+        safe_args = _sanitize_launch_args(build_desktop_launch_args() if launch_args is None else launch_args)
+        cmd = [
+            exe_path,
+            "--silent",
+            "--dir", os.path.abspath(root),
+            "--no-shortcuts",
+            "--wait-pid", str(int(wait_pid) if wait_pid else os.getpid()),
+        ]
+        if not register_uninstall:
+            cmd.append("--no-register")
+        if safe_args:
+            cmd.extend(["--launch-args", safe_args])
+        if status_file:
+            cmd.extend(["--status-file", os.path.abspath(status_file)])
+
+        say("launching installer")
+        if status_file:
+            write_persisted_status(status_file, {
+                "ok": None,
+                "running": True,
+                "step": "launching_installer",
+                "mode": "windows_installer",
+                "from": cur,
+                "to": rel["version"],
+                "version": rel["version"],
+                "started_at": int(time.time()),
+                "restarting": True,
+                "error": "",
+                "logs": ["正在启动事务化静默安装包，桌面端与网关将自动重启…"],
+            })
+
+        proc = subprocess.Popen(cmd, **_installer_spawn_kwargs(tmp))
+        keep_tmp = True
+        _STATE["last"] = {
+            "at": time.time(),
+            "from": cur,
+            "to": rel["version"],
+            "mode": "windows_installer",
+            "installer": installer_name,
+            "pid": getattr(proc, "pid", None),
+        }
+        return {
+            "ok": True,
+            "mode": "windows_installer",
+            "from": cur,
+            "to": rel["version"],
+            "installer": installer_name,
+            "restarting": True,
+            "pid": getattr(proc, "pid", None),
+        }
+    except Exception as exc:
+        _log("windows installer update failed: %s" % exc, level="ERROR")
+        return {"ok": False, "mode": "windows_installer", "error": str(exc)[:300]}
+    finally:
+        with _LOCK:
+            _STATE["running"] = False
+        if not keep_tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def state():

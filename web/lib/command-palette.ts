@@ -103,6 +103,8 @@ export const NAV_COMMANDS: readonly NavSeed[] = [
    keywords: 'gateway qoder thinking webtools 网关 配置 开关'},
   {href: '/settings/models', labelKey: 'settings.tabModels', groupKey: 'nav.settings',
    keywords: 'model price ban 模型 价目 封禁'},
+  {href: '/settings/alerts', labelKey: 'settings.tabAlerts', groupKey: 'nav.settings',
+   keywords: 'alerts webhook notify telegram feishu dingtalk wecom discord bark 告警 通知 推送'},
   {href: '/settings/system', labelKey: 'settings.tabSystem', groupKey: 'nav.settings',
    keywords: 'system update password shutdown 系统 更新 密码 关闭'},
   {href: '/settings/changelog', labelKey: 'settings.tabChangelog', groupKey: 'nav.settings',

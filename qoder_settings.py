@@ -1465,3 +1465,30 @@ def set_outbound_proxy(accounts_dir, mode, url=None):
         data[OUTBOUND_PROXY_KEY] = {"mode": m, "url": final_url}
         save(accounts_dir, data)
     return {"mode": m, "url": final_url}
+
+
+# ---------------------------------------------------------------------------
+# 多通道 Webhook 告警配置（qoder_webhooks）
+# ---------------------------------------------------------------------------
+WEBHOOKS_KEY = "webhooks"
+
+
+def webhooks_config(accounts_dir):
+    """读取持久化的 Webhook 告警配置（含原始 URL/secret，仅供服务端内部投递使用）。"""
+    import qoder_webhooks
+    raw = load(accounts_dir).get(WEBHOOKS_KEY)
+    return qoder_webhooks.normalize_webhooks_config(raw, validate_urls=False)
+
+
+def set_webhooks_config(accounts_dir, raw_cfg):
+    """校验并原子落盘 Webhook 告警配置；沿用未修改通道的脱敏 URL 与同源签名密文。"""
+    import qoder_webhooks
+    with _file_lock(accounts_dir):
+        data = _load_for_update(accounts_dir)
+        prev = data.get(WEBHOOKS_KEY) if isinstance(data.get(WEBHOOKS_KEY), dict) else {}
+        normalized = qoder_webhooks.normalize_webhooks_config(
+            raw_cfg, prev=prev, validate_urls=True, resolve_dns=False,
+        )
+        data[WEBHOOKS_KEY] = normalized
+        save(accounts_dir, data)
+    return normalized

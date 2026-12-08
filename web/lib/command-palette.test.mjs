@@ -42,7 +42,7 @@ const STUB = {
   'nav.agents': '智能体', 'nav.models': '模型', 'nav.playground': '测试台',
   'nav.stats': '统计', 'nav.logs': '日志', 'nav.settings': '设置',
   'nav.groupOverview': '总览', 'nav.groupOps': '运营', 'nav.groupGovernance': '治理',
-  'settings.tabUpstream': '上游配置', 'settings.tabModels': '模型映射',
+  'settings.tabUpstream': '上游配置', 'settings.tabModels': '模型映射', 'settings.tabAlerts': '告警通知',
   'settings.tabSystem': '系统', 'settings.tabChangelog': '更新日志', 'settings.tabAbout': '关于',
 };
 const t = (key) => STUB[key] ?? key;

@@ -562,6 +562,12 @@ namespace qoder2apiDesktop
                     SetEnvDefault(envMap, "QD_PROXY_DEFAULT_REALM", "intl");
                     // Stdout/stderr are already redirected directly to gateway.log / gateway.err.log below.
                     envMap["QD_LOG_REDIRECTED"] = "1";
+                    // Desktop provenance so the gateway & self-updater know this process is supervised by qoder2api.exe.
+                    envMap["QD_DESKTOP_APP"] = "1";
+                    envMap["QD_DESKTOP_PID"] = Process.GetCurrentProcess().Id.ToString();
+                    envMap["QD_DESKTOP_EXE"] = Application.ExecutablePath ?? "";
+                    envMap["QD_DESKTOP_PORT"] = Port.ToString();
+                    envMap["QD_DESKTOP_TRAY"] = Program.StartInTray ? "1" : "0";
 
                     string[] proxyKeys = new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy" };
                     if (NetworkMode == "direct")
@@ -1766,6 +1772,8 @@ namespace qoder2apiDesktop
             }
         }
 
+        internal static bool StartInTray;
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -1798,6 +1806,7 @@ namespace qoder2apiDesktop
                     i++;
                 }
             }
+            StartInTray = startInTray;
 
             if (selfTest)
             {

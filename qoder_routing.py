@@ -14,10 +14,12 @@ from pathlib import Path
 
 _LOCK = threading.RLock()
 _CACHE = {}
-STRATEGIES = ("round-robin", "weighted-round-robin", "fill-first")
+STRATEGIES = ("round-robin", "weighted-round-robin", "fill-first", "expiring-first")
 _SELECTOR_STATE = {}
 DEFAULT_POLICY = {"strategy": "round-robin", "session_affinity": True,
-                  "request_retry": 0, "max_retry_accounts": 0}
+                  "request_retry": 0, "max_retry_accounts": 0,
+                  "expiring_window_days": 0}
+DEFAULT_EXPIRING_STRATEGY_WINDOW_DAYS = 30
 
 
 def _strings(value, field):
@@ -86,7 +88,7 @@ def normalize_policy(value):
     if not isinstance(affinity, bool):
         raise ValueError("session_affinity must be boolean")
     result = {"strategy": strategy, "session_affinity": affinity}
-    for name, maximum in (("request_retry", 3), ("max_retry_accounts", 256)):
+    for name, maximum in (("request_retry", 3), ("max_retry_accounts", 256), ("expiring_window_days", 365)):
         v = value.get(name, 0)
         if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= maximum:
             raise ValueError(name + " is outside supported range")
@@ -361,6 +363,43 @@ def candidates(pool, decision, realm, model, exclude=None):
     return [], None
 
 
+def _expiring_meta(account, model, window_days=0):
+    """读取账号在目标模型上的临期积分摘要与紧迫权重（无数据 -> 权重 0）。"""
+    eff_window = int(window_days or 0)
+    if eff_window <= 0:
+        eff_window = int(getattr(account, "expiring_window_days", 0) or 0)
+    if eff_window <= 0:
+        eff_window = DEFAULT_EXPIRING_STRATEGY_WINDOW_DAYS
+    fn = getattr(account, "expiring_credit_summary", None)
+    if callable(fn):
+        try:
+            summary = fn(model=model) or {}
+        except TypeError:
+            summary = fn() or {}
+    else:
+        soon_fn = getattr(account, "soonest_expiring_days", None)
+        soon = soon_fn() if callable(soon_fn) else None
+        summary = {"soonest_days": soon, "expiring_remain": 0, "matched_exclusive": False}
+    soonest = summary.get("soonest_days")
+    if soonest is None or float(soonest) > float(eff_window) or float(soonest) < 0:
+        return {
+            "in_window": False,
+            "soonest_days": soonest,
+            "expiring_remain": int(summary.get("expiring_remain") or 0),
+            "matched_exclusive": bool(summary.get("matched_exclusive")),
+            "weight": 0,
+        }
+    base = max(1, int(round(float(eff_window) - float(soonest))) + 1)
+    weight = base * 2 if summary.get("matched_exclusive") else base
+    return {
+        "in_window": True,
+        "soonest_days": round(float(soonest), 2),
+        "expiring_remain": int(summary.get("expiring_remain") or 0),
+        "matched_exclusive": bool(summary.get("matched_exclusive")),
+        "weight": weight,
+    }
+
+
 def pick(pool, decision, realm, model, session_key=None, exclude=None):
     excluded, allowed = set(exclude or []), decision.get("allowed_uids")
     policy = decision.get("policy") or DEFAULT_POLICY
@@ -384,6 +423,32 @@ def pick(pool, decision, realm, model, session_key=None, exclude=None):
         return None
     if strategy == "fill-first":
         chosen = rows[0]
+    elif strategy == "expiring-first":
+        win_days = int(policy.get("expiring_window_days") or 0)
+        metas = {a.uid: _expiring_meta(a, model, window_days=win_days) for a in rows}
+        exp_rows = [a for a in rows if metas[a.uid]["in_window"] and metas[a.uid]["weight"] > 0]
+        if exp_rows:
+            weights = {a.uid: metas[a.uid]["weight"] for a in exp_rows}
+            state_key = (decision.get("scope_id", ""), realm, model, (tier or {}).get("id", "all"),
+                         "expiring-first", tuple((a.uid, weights[a.uid]) for a in exp_rows))
+            with _LOCK:
+                if len(_SELECTOR_STATE) >= 512 and state_key not in _SELECTOR_STATE:
+                    _SELECTOR_STATE.pop(next(iter(_SELECTOR_STATE)))
+                state = _SELECTOR_STATE.setdefault(state_key, {})
+                total = sum(weights.values()) or 1
+                for a in exp_rows:
+                    state[a.uid] = state.get(a.uid, 0) + weights[a.uid]
+                chosen = max(exp_rows, key=lambda a: (state[a.uid], metas[a.uid]["matched_exclusive"], -(metas[a.uid]["soonest_days"] or 0)))
+                state[chosen.uid] -= total
+        else:
+            state_key = (decision.get("scope_id", ""), realm, model, (tier or {}).get("id", "all"),
+                         "expiring-first-fallback", tuple(a.uid for a in rows))
+            with _LOCK:
+                if len(_SELECTOR_STATE) >= 512 and state_key not in _SELECTOR_STATE:
+                    _SELECTOR_STATE.pop(next(iter(_SELECTOR_STATE)))
+                cursor = _SELECTOR_STATE.get(state_key, 0)
+                chosen = rows[cursor % len(rows)]
+                _SELECTOR_STATE[state_key] = cursor + 1
     else:
         state_key = (decision.get("scope_id", ""), realm, model, (tier or {}).get("id", "all"), strategy,
                      tuple((a.uid, (tier or {}).get("weights", {}).get(a.uid, 1)) for a in rows))
@@ -414,6 +479,8 @@ def preview(directory, accounts, model, key=None, realm=None, config=None, fallb
         within = {a.uid for a in accounts if a.realm == fallback_realm}
         decision["allowed_uids"] = within if decision["allowed_uids"] is None else decision["allowed_uids"] & within
     scope, tiers = decision["allowed_uids"], decision["tiers"]
+    policy = decision.get("policy") or DEFAULT_POLICY
+    win_days = int(policy.get("expiring_window_days") or 0)
     all_rows, tier_rows, active = [], [], None
     layers = tiers or [{"id": "default", "name": "默认层", "accounts": [a.uid for a in accounts], "weights": {}}]
     account_map = {a.uid:a for a in accounts}
@@ -426,17 +493,40 @@ def preview(directory, accounts, model, key=None, realm=None, config=None, fallb
             allowed = (scope is None or uid in scope) and (not decision["realm"] or a.realm == decision["realm"])
             weight = tier.get("weights", {}).get(uid, 1)
             ready = allowed and _ready(a, model, allow_refresh=False) and (decision["strategy"] != "weighted-round-robin" or weight > 0)
-            members.append({"uid": uid, "nickname": a.nickname, "group": getattr(a, "group", ""),
-                            "realm": a.realm, "ready": bool(ready), "allowed": bool(allowed), "weight": weight})
+            em = _expiring_meta(a, model, window_days=win_days)
+            members.append({
+                "uid": uid,
+                "nickname": a.nickname,
+                "group": getattr(a, "group", ""),
+                "realm": a.realm,
+                "ready": bool(ready),
+                "allowed": bool(allowed),
+                "weight": weight,
+                "soonest_expiring_days": em["soonest_days"],
+                "expiring_remain": em["expiring_remain"],
+                "matched_exclusive": em["matched_exclusive"],
+                "expiring_weight": em["weight"] if em["in_window"] else 0,
+            })
         serving = any(m["ready"] for m in members)
         state = "active" if serving and active is None else "standby" if serving else "skipped"
         if state == "active":
             active = tier["id"]
         ready_members = [m for m in members if m["ready"]]
-        total_weight = sum(m["weight"] if decision["strategy"] == "weighted-round-robin" else 1 for m in ready_members)
-        for i, m in enumerate(ready_members):
-            m["share"] = (100.0 if i == 0 else 0.0) if decision["strategy"] == "fill-first" else (
-                (m["weight"] if decision["strategy"] == "weighted-round-robin" else 1)*100/total_weight if total_weight else 0)
+        if decision["strategy"] == "expiring-first":
+            exp_ready = [m for m in ready_members if m["expiring_weight"] > 0]
+            if exp_ready:
+                total_exp = sum(m["expiring_weight"] for m in exp_ready) or 1
+                for m in ready_members:
+                    m["share"] = round(m["expiring_weight"] * 100.0 / total_exp, 1) if m["expiring_weight"] > 0 else 0.0
+            else:
+                cnt = len(ready_members) or 1
+                for m in ready_members:
+                    m["share"] = round(100.0 / cnt, 1)
+        else:
+            total_weight = sum(m["weight"] if decision["strategy"] == "weighted-round-robin" else 1 for m in ready_members)
+            for i, m in enumerate(ready_members):
+                m["share"] = (100.0 if i == 0 else 0.0) if decision["strategy"] == "fill-first" else (
+                    (m["weight"] if decision["strategy"] == "weighted-round-robin" else 1)*100/total_weight if total_weight else 0)
         tier_rows.append({"id": tier["id"], "name": tier["name"], "state": state, "members": members})
         all_rows.extend(m for m in members if m["allowed"])
     return {"ok": True, "matched": decision["matched"], "realm": decision["realm"],

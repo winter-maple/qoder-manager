@@ -135,6 +135,9 @@ namespace qoder2apiSetup
         public bool CreateStartMenuShortcut = true;
         public bool LaunchAfterInstall = true;
         public bool RegisterUninstall = true;
+        public int WaitPid = 0;
+        public string LaunchArgs = "";
+        public string StatusFile = "";
 
         public static string DefaultInstallDir()
         {
@@ -884,6 +887,126 @@ if (-not $Silent) {
             }
         }
 
+        private static void CopyFileWithRetry(string src, string dst)
+        {
+            Exception lastEx = null;
+            int[] waits = new[] { 200, 350, 550, 800, 1000 };
+            for (int attempt = 0; attempt <= waits.Length; attempt++)
+            {
+                try
+                {
+                    File.Copy(src, dst, true);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    lastEx = ex;
+                    if (attempt < waits.Length) Thread.Sleep(waits[attempt]);
+                }
+            }
+            if (lastEx != null) throw lastEx;
+        }
+
+        private static void WaitForParentExit(int waitPid, Action<string> onLog)
+        {
+            if (waitPid <= 0) return;
+            int myPid = Process.GetCurrentProcess().Id;
+            if (waitPid == myPid) return;
+            try
+            {
+                using (Process p = Process.GetProcessById(waitPid))
+                {
+                    if (!p.HasExited)
+                    {
+                        onLog("等待旧版进程优雅退出（PID " + waitPid + "）…");
+                        p.WaitForExit(3500);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static string SanitizeLaunchArgs(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string[] tokens = raw.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> safe = new List<string>();
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string t = tokens[i].Trim();
+                string low = t.ToLowerInvariant();
+                if (low == "--tray" || low == "--silent" || low == "--devtools" || low == "--debug")
+                {
+                    safe.Add(low);
+                }
+                else if (low == "--port" && i + 1 < tokens.Length)
+                {
+                    int p;
+                    if (int.TryParse(tokens[i + 1], out p) && p >= 1024 && p <= 65535)
+                    {
+                        safe.Add("--port");
+                        safe.Add(p.ToString());
+                    }
+                    i++;
+                }
+            }
+            return string.Join(" ", safe.ToArray());
+        }
+
+        private static string EscapeJson(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            StringBuilder sb = new StringBuilder(s.Length + 8);
+            foreach (char ch in s)
+            {
+                if (ch == '\\') sb.Append("\\\\");
+                else if (ch == '"') sb.Append("\\\"");
+                else if (ch == '\r') sb.Append("\\r");
+                else if (ch == '\n') sb.Append("\\n");
+                else if (ch == '\t') sb.Append("\\t");
+                else if (ch < 32) sb.AppendFormat("\\u{0:x4}", (int)ch);
+                else sb.Append(ch);
+            }
+            return sb.ToString();
+        }
+
+        public static void WriteSilentStatus(string statusFile, bool ok, string installDir, string error, bool rolledBack, List<string> logs)
+        {
+            if (string.IsNullOrWhiteSpace(statusFile)) return;
+            try
+            {
+                string full = Path.GetFullPath(statusFile.Trim());
+                string parent = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                StringBuilder sb = new StringBuilder();
+                sb.Append("{");
+                sb.Append("\"ok\":").Append(ok ? "true" : "false").Append(",");
+                sb.Append("\"running\":false,");
+                sb.Append("\"step\":\"").Append(ok ? "done" : "failed").Append("\",");
+                sb.Append("\"version\":\"").Append(EscapeJson(AppVersion)).Append("\",");
+                sb.Append("\"target_dir\":\"").Append(EscapeJson(installDir ?? "")).Append("\",");
+                sb.Append("\"finished_at\":").Append((long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds).Append(",");
+                sb.Append("\"rolled_back\":").Append(rolledBack ? "true" : "false").Append(",");
+                sb.Append("\"error\":\"").Append(EscapeJson(error ?? "")).Append("\",");
+                sb.Append("\"logs\":[");
+                if (logs != null)
+                {
+                    int start = Math.Max(0, logs.Count - 40);
+                    for (int i = start; i < logs.Count; i++)
+                    {
+                        if (i > start) sb.Append(",");
+                        sb.Append("\"").Append(EscapeJson(logs[i])).Append("\"");
+                    }
+                }
+                sb.Append("]}");
+                string tmp = full + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                if (File.Exists(full)) File.Delete(full);
+                File.Move(tmp, full);
+            }
+            catch { }
+        }
+
         private static bool IsRuntimeSubdirPath(string normRel)
         {
             return normRel.StartsWith("web/out/", StringComparison.OrdinalIgnoreCase)
@@ -927,6 +1050,7 @@ if (-not $Silent) {
             Dictionary<string, string> backedUpFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             List<string> newlyAddedFiles = new List<string>();
             bool targetCreatedFresh = !Directory.Exists(dir);
+            bool stoppedProcesses = false;
             bool committed = false;
 
             try
@@ -1014,6 +1138,8 @@ if (-not $Silent) {
 
                 // 4. Stop running processes strictly inside target dir, then atomically swap runtime dirs & files.
                 onProgress(66, "正在停止旧版进程并切换程序文件…");
+                WaitForParentExit(opts.WaitPid, onLog);
+                stoppedProcesses = true;
                 StopTargetProcesses(dir, onLog);
                 Directory.CreateDirectory(dir);
                 Directory.CreateDirectory(Path.Combine(dir, "accounts"));
@@ -1074,7 +1200,7 @@ if (-not $Silent) {
                     {
                         newlyAddedFiles.Add(rel);
                     }
-                    File.Copy(srcFile, dstFile, true);
+                    CopyFileWithRetry(srcFile, dstFile);
                 }
 
                 if (!HasExistingPanelPassword(dir) && !string.IsNullOrEmpty(opts.PanelPassword))
@@ -1115,6 +1241,8 @@ if (-not $Silent) {
                     onLog("正在启动 qoder2api…");
                     ProcessStartInfo launch = new ProcessStartInfo(exePath);
                     launch.WorkingDirectory = dir;
+                    string safeArgs = SanitizeLaunchArgs(opts.LaunchArgs);
+                    if (!string.IsNullOrEmpty(safeArgs)) launch.Arguments = safeArgs;
                     launch.UseShellExecute = true;
                     Process.Start(launch);
                 }
@@ -1140,7 +1268,7 @@ if (-not $Silent) {
                             try
                             {
                                 string dst = Path.Combine(dir, kv.Key);
-                                if (File.Exists(kv.Value)) File.Copy(kv.Value, dst, true);
+                                if (File.Exists(kv.Value)) CopyFileWithRetry(kv.Value, dst);
                             }
                             catch { }
                         }
@@ -1161,6 +1289,24 @@ if (-not $Silent) {
                             try { SafeDeleteDir(dir); } catch { }
                         }
                         onLog("已回滚原有安装文件。");
+                    }
+                    catch { }
+                }
+                if (stoppedProcesses && opts.LaunchAfterInstall)
+                {
+                    try
+                    {
+                        string prevExe = Path.Combine(dir, "qoder2api.exe");
+                        if (File.Exists(prevExe))
+                        {
+                            onLog("正在重新拉起回滚后的 qoder2api…");
+                            ProcessStartInfo relaunch = new ProcessStartInfo(prevExe);
+                            relaunch.WorkingDirectory = dir;
+                            string safeArgs = SanitizeLaunchArgs(opts.LaunchArgs);
+                            if (!string.IsNullOrEmpty(safeArgs)) relaunch.Arguments = safeArgs;
+                            relaunch.UseShellExecute = true;
+                            Process.Start(relaunch);
+                        }
                     }
                     catch { }
                 }
@@ -2535,6 +2681,9 @@ if (-not $Silent) {
             bool noLaunch = false;
             bool noRegister = false;
             string dirArg = "";
+            int waitPidArg = 0;
+            string launchArgsArg = "";
+            string statusFileArg = "";
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -2553,6 +2702,15 @@ if (-not $Silent) {
                     noRegister = true;
                 else if ((a.Equals("--dir", StringComparison.OrdinalIgnoreCase) || a.Equals("/D", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
                     dirArg = args[++i];
+                else if (a.Equals("--wait-pid", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    int wp;
+                    if (int.TryParse(args[++i], out wp) && wp > 0) waitPidArg = wp;
+                }
+                else if (a.Equals("--launch-args", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    launchArgsArg = args[++i];
+                else if (a.Equals("--status-file", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    statusFileArg = args[++i];
             }
 
             if (selfTest)
@@ -2574,16 +2732,21 @@ if (-not $Silent) {
             if (silent)
             {
                 StreamWriter stdoutWriter = null;
+                List<string> silentLogs = new List<string>();
+                string targetDirForStatus = string.IsNullOrWhiteSpace(dirArg) ? InstallOptions.DefaultInstallDir() : dirArg;
                 try { stdoutWriter = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true }; } catch { }
                 try
                 {
                     InstallOptions opts = new InstallOptions
                     {
-                        InstallDir = string.IsNullOrWhiteSpace(dirArg) ? InstallOptions.DefaultInstallDir() : dirArg,
+                        InstallDir = targetDirForStatus,
                         CreateDesktopShortcut = !noShortcuts,
                         CreateStartMenuShortcut = !noShortcuts,
                         LaunchAfterInstall = !noLaunch,
-                        RegisterUninstall = !noRegister
+                        RegisterUninstall = !noRegister,
+                        WaitPid = waitPidArg,
+                        LaunchArgs = launchArgsArg,
+                        StatusFile = statusFileArg
                     };
                     if (passwordStdin)
                     {
@@ -2594,13 +2757,25 @@ if (-not $Silent) {
                     }
                     InstallerCore.RunInstall(
                         opts,
-                        delegate (int pct, string msg) { try { if (stdoutWriter != null) stdoutWriter.WriteLine("[" + pct + "%] " + msg); } catch { } },
-                        delegate (string line) { try { if (stdoutWriter != null) stdoutWriter.WriteLine(line); } catch { } }
+                        delegate (int pct, string msg)
+                        {
+                            string line = "[" + pct + "%] " + msg;
+                            silentLogs.Add(line);
+                            try { if (stdoutWriter != null) stdoutWriter.WriteLine(line); } catch { }
+                        },
+                        delegate (string line)
+                        {
+                            silentLogs.Add(line);
+                            try { if (stdoutWriter != null) stdoutWriter.WriteLine(line); } catch { }
+                        }
                     );
+                    InstallerCore.WriteSilentStatus(statusFileArg, true, targetDirForStatus, "", false, silentLogs);
                     return 0;
                 }
                 catch (Exception ex)
                 {
+                    silentLogs.Add("Install failed: " + ex.Message);
+                    InstallerCore.WriteSilentStatus(statusFileArg, false, targetDirForStatus, ex.Message, true, silentLogs);
                     try
                     {
                         using (StreamWriter ew = new StreamWriter(Console.OpenStandardError(), new UTF8Encoding(false)))

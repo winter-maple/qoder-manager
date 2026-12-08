@@ -3,13 +3,13 @@
 import {useEffect, useState} from 'react';
 import {
   Activity,
+  Bell,
   FileText,
   Globe,
   Info,
   KeyRound,
   Loader2,
   Power,
-  RefreshCw,
   Save,
   Server,
   Settings as SettingsIcon,
@@ -38,7 +38,10 @@ import {SectionTabs, type SectionTabItem} from '@/components/common/layout/Secti
 import {LoadError} from '@/components/common/states/LoadError';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {PricingPanel} from '@/components/common/settings/PricingPanel';
+import {RoutingStrategyCard} from '@/components/common/settings/RoutingStrategyCard';
 import {ChangelogPanel} from '@/components/common/settings/ChangelogPanel';
+import {SystemUpdateCard} from '@/components/common/settings/SystemUpdateCard';
+import {WebhookAlertsPanel} from '@/components/common/settings/WebhookAlertsPanel';
 import {Button} from '@/components/ui/button';
 import {Badge} from '@/components/ui/badge';
 import {Input} from '@/components/ui/input';
@@ -57,6 +60,7 @@ import {Tabs, TabsContent} from '@/components/ui/tabs';
 const TAB_ICONS: Record<SettingsTab, React.ReactNode> = {
   upstream: <Server className="h-3.5 w-3.5" />,
   models: <Shuffle className="h-3.5 w-3.5" />,
+  alerts: <Bell className="h-3.5 w-3.5" />,
   system: <SettingsIcon className="h-3.5 w-3.5" />,
   changelog: <FileText className="h-3.5 w-3.5" />,
   about: <Info className="h-3.5 w-3.5" />,
@@ -454,6 +458,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
             </section>
 
             {/* 出站代理配置 */}
+            <RoutingStrategyCard />
+
             <section className="space-y-4 rounded-[20px] bg-muted p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -659,6 +665,11 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
             <PricingPanel />
           </TabsContent>
 
+          {/* 告警通知（Webhook） */}
+          <TabsContent value="alerts">
+            <WebhookAlertsPanel />
+          </TabsContent>
+
           {/* 3. 系统、密码与版本检查 */}
           <TabsContent value="system" className="space-y-4">
             <section className="space-y-4 rounded-[20px] bg-muted p-5">
@@ -685,24 +696,13 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
             </section>
 
             <section className="space-y-3 rounded-[20px] bg-muted p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-medium">{t('settings.versionPathsTitle')}</h2>
-                  <p className="text-xs text-muted-foreground">
-                    {t('settings.currentVersionLabel')}{' '}
-                    <span className="font-mono font-medium text-foreground">v{String(cfg.version || '—')}</span>
-                    {updateInfo?.manager?.has_update && (
-                      <Badge variant="secondary" className="ml-2 rounded-full text-amber-500">
-                        {t('settings.newVersionBadge', {v: String(updateInfo.manager.latest || '')})}
-                      </Badge>
-                    )}
-                  </p>
-                </div>
-                <Button variant="outline" size="sm" className="rounded-full" disabled={checkingUpdate} onClick={() => void handleCheckUpdate()}>
-                  {checkingUpdate ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                  {t('settings.checkUpdateBtn')}
-                </Button>
-              </div>
+              <SystemUpdateCard
+                currentVersion={String(cfg.version || '')}
+                updateInfo={updateInfo}
+                checkingUpdate={checkingUpdate}
+                onCheckUpdate={handleCheckUpdate}
+                onVersionRefreshed={reload}
+              />
               <div className="grid gap-1.5 rounded-xl bg-background/60 p-3 font-mono text-[11px] text-muted-foreground">
                 <div>{t('settings.accountsDir')}{String(cfg.accounts_dir || '—')}</div>
                 <div>{t('settings.usageDir')}{String(cfg.usage_dir || '—')}</div>

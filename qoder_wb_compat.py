@@ -665,6 +665,14 @@ def _load_usage_rows(px):
                             row_realm_raw = px.exclusive_realm(raw_up or raw_req or raw_act)
                         except Exception:
                             row_realm_raw = ""
+                    raw_attempts = raw.get("attempts")
+                    attempts = raw_attempts if isinstance(raw_attempts, list) else []
+                    acc_switches = _safe_int(raw.get("account_switches"), max(0, len(attempts) - 1))
+                    raw_tnames = raw.get("tool_names")
+                    tool_names = [str(n) for n in raw_tnames if n] if isinstance(raw_tnames, list) else []
+                    tool_call_cnt = _safe_int(raw.get("tool_call_count"), len(tool_names) if raw.get("output_has_tool_call") else 0)
+                    out_reason_chars = _safe_int(raw.get("output_reasoning_chars"), 0)
+                    out_content_chars = _safe_int(raw.get("output_content_chars"), 0)
                     rows.append({
                         "id": idx,
                         "ts": ts,
@@ -694,6 +702,19 @@ def _load_usage_rows(px):
                         "ip": str(raw.get("client_ip") or raw.get("ip") or ""),
                         "ua": ua,
                         "channel": _classify_channel(ua),
+                        "protocol": str(raw.get("protocol") or ""),
+                        "route_strategy": str(raw.get("route_strategy") or ""),
+                        "route_rule": str(raw.get("route_rule") or ""),
+                        "session_affinity": str(raw.get("session_affinity") or ""),
+                        "realm_reason": str(raw.get("realm_reason") or ""),
+                        "attempts": attempts,
+                        "account_switches": max(0, acc_switches),
+                        "tool_call_count": max(0, tool_call_cnt),
+                        "tool_names": tool_names,
+                        "output_has_tool_call": bool(raw.get("output_has_tool_call") or tool_call_cnt > 0),
+                        "output_content_chars": max(0, out_content_chars),
+                        "output_reasoning_chars": max(0, out_reason_chars),
+                        "output_finish_reason": str(raw.get("output_finish_reason") or ""),
                     })
         except OSError:
             return []
@@ -1218,6 +1239,9 @@ def _map_account(px, acc, usage_stats=None, checkin_map=None):
     breaker_fails = int(getattr(acc, "fails", 0) or 0)
     consecutive_fails = int(getattr(acc, "degrade_count", 0) or getattr(acc, "soft_streak", 0) or 0)
 
+    exp_summary_fn = getattr(acc, "expiring_credit_summary", None)
+    exp_summary = exp_summary_fn() if callable(exp_summary_fn) else {}
+    soonest_exp = exp_summary.get("soonest_days")
     return {
         "file": acc.uid,
         "uid": acc.uid,
@@ -1231,6 +1255,8 @@ def _map_account(px, acc, usage_stats=None, checkin_map=None):
         "credits": remain_credits,
         "dedicated_credits": dedicated_credits,
         "credits_composition": _extract_composition(cred),
+        "soonest_expiring_days": round(float(soonest_exp), 2) if soonest_exp is not None else None,
+        "expiring_remain": int(exp_summary.get("expiring_remain") or 0),
         "healthy": ready,
         "disabled": bool(session_dead),
         "disabled_reason": last_err if (session_dead or (last_err and not ready)) else "",
@@ -2254,6 +2280,7 @@ def _build_logs_page(px, query):
     model_filter = (query.get("model") or [""])[0].strip().lower()
     ip_filter = (query.get("ip") or [""])[0].strip().lower()
     acc_filter = (query.get("account") or [""])[0].strip().lower()
+    trace_filter = (query.get("trace") or [""])[0].strip().lower()
 
     cutoff_ts = None
     if days_raw:
@@ -2294,7 +2321,55 @@ def _build_logs_page(px, query):
             else:
                 if not uid.startswith(acc_filter):
                     continue
+        if trace_filter == "tools" and not r.get("output_has_tool_call"):
+            continue
+        if trace_filter == "switched" and not (r.get("account_switches") or 0):
+            continue
+        if trace_filter == "thinking" and not (r.get("output_reasoning_chars") or 0):
+            continue
         filtered.append(r)
+
+    # Agent 调试统计汇总（覆盖当前筛选集合，揭示 Prompt Cache 命中率与换号失效成本）
+    hit_all = miss_all = hit_sw = miss_sw = hit_st = miss_st = 0
+    sw_cnt = tool_cnt = think_cnt = 0
+    ttft_sum = ttft_n = 0
+    for r in filtered:
+        sw = int(r.get("account_switches") or 0) > 0
+        if sw:
+            sw_cnt += 1
+        if r.get("output_has_tool_call"):
+            tool_cnt += 1
+        if (r.get("output_reasoning_chars") or 0) > 0:
+            think_cnt += 1
+        if r.get("first_token_ms") is not None and r["first_token_ms"] > 0:
+            ttft_sum += int(r["first_token_ms"])
+            ttft_n += 1
+        h = r.get("cache_hit_tokens")
+        m = r.get("cache_miss_tokens")
+        if h is not None and m is not None and (h + m) > 0:
+            hit_all += h
+            miss_all += m
+            if sw:
+                hit_sw += h
+                miss_sw += m
+            else:
+                hit_st += h
+                miss_st += m
+
+    def _rate_pct(h_v, m_v):
+        tot = h_v + m_v
+        return round(h_v * 100.0 / tot, 1) if tot > 0 else None
+
+    agent_summary = {
+        "total_requests": len(filtered),
+        "cache_hit_rate": _rate_pct(hit_all, miss_all),
+        "sticky_cache_hit_rate": _rate_pct(hit_st, miss_st),
+        "switched_cache_hit_rate": _rate_pct(hit_sw, miss_sw),
+        "switched_requests": sw_cnt,
+        "tool_requests": tool_cnt,
+        "thinking_requests": think_cnt,
+        "avg_ttft_ms": int(round(ttft_sum / ttft_n)) if ttft_n > 0 else None,
+    }
 
     total = len(filtered)
     start = (page - 1) * size
@@ -2331,8 +2406,24 @@ def _build_logs_page(px, query):
             "credit": r["credit"],
             "tokens_per_sec": r["tokens_per_sec"],
             "account": acc_label,
+            "trace": {
+                "protocol": r.get("protocol") or None,
+                "route_strategy": r.get("route_strategy") or None,
+                "route_rule": r.get("route_rule") or None,
+                "session_affinity": r.get("session_affinity") or None,
+                "realm_reason": r.get("realm_reason") or None,
+                "attempts": r.get("attempts") or [],
+                "account_switches": int(r.get("account_switches") or 0),
+                "tool_call_count": int(r.get("tool_call_count") or 0),
+                "tool_names": r.get("tool_names") or [],
+                "output_has_tool_call": bool(r.get("output_has_tool_call")),
+                "output_content_chars": int(r.get("output_content_chars") or 0),
+                "output_reasoning_chars": int(r.get("output_reasoning_chars") or 0),
+                "output_finish_reason": r.get("output_finish_reason") or None,
+                "gen_ms": r.get("gen_ms"),
+            },
         })
-    return {"total": total, "items": items}
+    return {"total": total, "items": items, "agent_summary": agent_summary}
 
 
 # ---------------------------------------------------------------------------
@@ -2644,6 +2735,332 @@ _ACKED_RISKS = {}  # uid -> cool_until acknowledged
 
 _UPDATE_CACHE_LOCK = threading.Lock()
 _UPDATE_CACHE = {"at": 0.0, "data": None}
+
+_UPDATE_JOB_LOCK = threading.Lock()
+_UPDATE_JOB = {
+    "running": False,
+    "ok": None,
+    "step": "",
+    "mode": "",
+    "from_version": "",
+    "to_version": "",
+    "logs": [],
+    "started_at": None,
+    "finished_at": None,
+    "duration": None,
+    "pid": None,
+    "error": "",
+    "restarting": False,
+    "rolled_back": False,
+    "touched": False,
+}
+
+
+def _update_status_file(px):
+    log_dir = getattr(px, "LOG_DIR", "") or os.path.join(getattr(px, "APP_ROOT", ""), "logs")
+    return os.path.join(log_dir, "update-status.json")
+
+
+def _update_detect_mode(px):
+    fn = getattr(px.qoder_updater, "detect_install_mode", None)
+    if callable(fn):
+        return fn(getattr(px, "APP_ROOT", ""))
+    return "docker" if px.qoder_updater._in_container() else "source"
+
+
+def _update_blocked_reasons(px, handler, info=None):
+    reasons = []
+    mode = _update_detect_mode(px)
+    if getattr(px, "UPDATE_DISABLED", False):
+        reasons.append("disabled")
+    if mode == "docker":
+        reasons.append("container")
+    allow_remote_fn = getattr(px, "_update_allow_remote", None)
+    allow_remote = bool(allow_remote_fn()) if callable(allow_remote_fn) else False
+    if not allow_remote and not _is_direct_loopback(handler):
+        reasons.append("remote")
+    if isinstance(info, dict):
+        if info.get("error"):
+            reasons.append("lookup_failed")
+        elif not info.get("has_update"):
+            reasons.append("up_to_date")
+        elif mode == "windows_installer" and not info.get("installer_ready", True):
+            reasons.append("installer_missing")
+    return (len(reasons) == 0, reasons, mode)
+
+
+def _format_update_logs(raw_logs):
+    out = []
+    for item in (raw_logs or [])[-80:]:
+        if isinstance(item, dict):
+            msg = str(item.get("text") or item.get("msg") or "").strip()
+            if not msg:
+                continue
+            out.append({
+                "ts": item.get("ts") or item.get("at") or int(time.time()),
+                "level": str(item.get("level") or "info"),
+                "text": msg[:400],
+            })
+        else:
+            msg = str(item or "").strip()
+            if msg:
+                out.append({"ts": int(time.time()), "level": "info", "text": msg[:400]})
+    return out
+
+
+def _build_update_status_payload(px):
+    mode = _update_detect_mode(px)
+    in_container = bool(mode == "docker" or px.env_report().get("container"))
+    status_file = _update_status_file(px)
+
+    with _UPDATE_JOB_LOCK:
+        job = dict(_UPDATE_JOB)
+        job["logs"] = list(_UPDATE_JOB["logs"])
+
+    persisted = None
+    if not job["touched"]:
+        read_fn = getattr(px.qoder_updater, "read_persisted_status", None)
+        if callable(read_fn):
+            persisted = read_fn(status_file)
+
+    if isinstance(persisted, dict):
+        running = bool(persisted.get("running"))
+        ok = persisted.get("ok")
+        step = str(persisted.get("step") or "")
+        err = str(persisted.get("error") or "")
+        to_ver = str(persisted.get("to") or persisted.get("version") or "").lstrip("vV")
+        from_ver = str(persisted.get("from") or "").lstrip("vV")
+        started_at = persisted.get("started_at")
+        finished_at = persisted.get("finished_at")
+        rolled_back = bool(persisted.get("rolled_back"))
+        restarting = bool(persisted.get("restarting"))
+        raw_logs = persisted.get("logs") or []
+
+        cur_t = px.qoder_updater._version_tuple(px.VERSION)
+        to_t = px.qoder_updater._version_tuple(to_ver) if to_ver else (0,)
+        if running and to_ver and cur_t >= to_t:
+            running = False
+            ok = True
+            step = "done"
+            restarting = False
+            finished_at = finished_at or int(time.time())
+        elif running and isinstance(started_at, (int, float)) and (time.time() - float(started_at)) > 300:
+            running = False
+            ok = False
+            step = "failed"
+            restarting = False
+            err = err or "installer status timed out"
+
+        logs = _format_update_logs(raw_logs)
+        duration = None
+        if isinstance(started_at, (int, float)) and isinstance(finished_at, (int, float)):
+            duration = max(0, int(finished_at - started_at))
+        return {
+            "available": not in_container and not getattr(px, "UPDATE_DISABLED", False),
+            "in_container": in_container,
+            "install_mode": str(persisted.get("mode") or mode),
+            "can_update_upstream": False,
+            "running": running,
+            "ok": ok,
+            "step": step,
+            "logs": logs,
+            "log_tail": "\n".join(x["text"] for x in logs[-20:]),
+            "version": px.VERSION,
+            "from_version": from_ver,
+            "to_version": to_ver,
+            "updater_found": True,
+            "upstream_dir": px.ACCOUNTS_DIR,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "duration": duration,
+            "pid": persisted.get("pid"),
+            "restarting": restarting,
+            "rolled_back": rolled_back,
+            "error": err,
+        }
+
+    logs = _format_update_logs(job["logs"])
+    return {
+        "available": not in_container and not getattr(px, "UPDATE_DISABLED", False),
+        "in_container": in_container,
+        "install_mode": job["mode"] or mode,
+        "can_update_upstream": False,
+        "running": bool(job["running"]),
+        "ok": job["ok"],
+        "step": str(job["step"] or ""),
+        "logs": logs,
+        "log_tail": "\n".join(x["text"] for x in logs[-20:]),
+        "version": px.VERSION,
+        "from_version": str(job["from_version"] or ""),
+        "to_version": str(job["to_version"] or ""),
+        "updater_found": True,
+        "upstream_dir": px.ACCOUNTS_DIR,
+        "started_at": job["started_at"],
+        "finished_at": job["finished_at"],
+        "duration": job["duration"],
+        "pid": job["pid"],
+        "restarting": bool(job["restarting"]),
+        "rolled_back": bool(job["rolled_back"]),
+        "error": str(job["error"] or ""),
+    }
+
+
+def _append_update_log(step, msg, level="info"):
+    with _UPDATE_JOB_LOCK:
+        if step:
+            _UPDATE_JOB["step"] = step
+        if msg:
+            _UPDATE_JOB["logs"].append({"ts": int(time.time()), "level": level, "text": str(msg)[:400]})
+            if len(_UPDATE_JOB["logs"]) > 100:
+                _UPDATE_JOB["logs"] = _UPDATE_JOB["logs"][-100:]
+
+
+def _run_system_update_job(px, install_mode, target_tag=None):
+    status_file = _update_status_file(px)
+
+    def _progress(msg):
+        low = str(msg or "").lower()
+        step = ""
+        if "download" in low:
+            step = "downloading"
+        elif "sha256" in low or "verify" in low:
+            step = "verifying"
+        elif "extract" in low or "backup" in low or "replac" in low:
+            step = "applying"
+        elif "launch" in low:
+            step = "launching_installer"
+        elif "roll" in low:
+            step = "rolling_back"
+        elif "check" in low:
+            step = "checking"
+        _append_update_log(step, msg)
+
+    started = time.time()
+    try:
+        if install_mode == "windows_installer":
+            res = px.qoder_updater.apply_windows_installer_update(
+                px.APP_ROOT,
+                tag=target_tag,
+                progress=_progress,
+                status_file=status_file,
+                register_uninstall=True,
+            )
+            ok = bool(res.get("ok"))
+            noop = bool(res.get("noop"))
+            restarting = bool(ok and not noop and res.get("restarting"))
+            with _UPDATE_JOB_LOCK:
+                _UPDATE_JOB["from_version"] = str(res.get("from") or px.VERSION)
+                _UPDATE_JOB["to_version"] = str(res.get("to") or "")
+                _UPDATE_JOB["pid"] = res.get("pid")
+                _UPDATE_JOB["restarting"] = restarting
+                if ok and noop:
+                    _UPDATE_JOB["running"] = False
+                    _UPDATE_JOB["ok"] = True
+                    _UPDATE_JOB["step"] = "done"
+                    _UPDATE_JOB["finished_at"] = int(time.time())
+                    _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
+                    _UPDATE_JOB["logs"].append({"ts": int(time.time()), "level": "info", "text": "Already up to date"})
+                elif ok:
+                    _UPDATE_JOB["running"] = True
+                    _UPDATE_JOB["ok"] = None
+                    _UPDATE_JOB["step"] = "launching_installer"
+                    _UPDATE_JOB["logs"].append({
+                        "ts": int(time.time()),
+                        "level": "info",
+                        "text": "Installer launched; desktop app and gateway are restarting",
+                    })
+                else:
+                    _UPDATE_JOB["running"] = False
+                    _UPDATE_JOB["ok"] = False
+                    _UPDATE_JOB["step"] = "failed"
+                    _UPDATE_JOB["error"] = str(res.get("error") or "update failed")[:300]
+                    _UPDATE_JOB["finished_at"] = int(time.time())
+                    _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
+                    _UPDATE_JOB["logs"].append({"ts": int(time.time()), "level": "error", "text": _UPDATE_JOB["error"]})
+            if not ok:
+                px.qoder_updater.write_persisted_status(status_file, {
+                    "ok": False, "running": False, "step": "failed", "mode": install_mode,
+                    "from": px.VERSION, "to": str(res.get("to") or ""),
+                    "started_at": int(started), "finished_at": int(time.time()),
+                    "error": str(res.get("error") or "update failed")[:300],
+                    "rolled_back": bool(res.get("rolled_back")),
+                    "logs": [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]],
+                })
+            return
+
+        # Source / portable tarball hot-update + gateway restart
+        with px._UPDATE_LOCK:
+            res = px.qoder_updater.apply_update(px.APP_ROOT, tag=target_tag, progress=_progress)
+        ok = bool(res.get("ok"))
+        noop = bool(res.get("noop"))
+        restarted = False
+        if ok and not noop:
+            _append_update_log("restarting", "Scheduling gateway restart")
+            px.qoder_updater.write_persisted_status(status_file, {
+                "ok": None, "running": True, "step": "restarting", "mode": install_mode,
+                "from": str(res.get("from") or px.VERSION),
+                "to": str(res.get("to") or ""),
+                "version": str(res.get("to") or ""),
+                "started_at": int(started), "restarting": True, "error": "",
+                "logs": [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]],
+            })
+            restarted = bool(px.qoder_updater.schedule_restart(px._LAUNCH_ARGV, delay=1.5))
+
+        with _UPDATE_JOB_LOCK:
+            _UPDATE_JOB["from_version"] = str(res.get("from") or px.VERSION)
+            _UPDATE_JOB["to_version"] = str(res.get("to") or "")
+            _UPDATE_JOB["restarting"] = restarted
+            _UPDATE_JOB["rolled_back"] = bool(res.get("rolled_back"))
+            if ok and noop:
+                _UPDATE_JOB["running"] = False
+                _UPDATE_JOB["ok"] = True
+                _UPDATE_JOB["step"] = "done"
+                _UPDATE_JOB["finished_at"] = int(time.time())
+                _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
+            elif ok:
+                _UPDATE_JOB["running"] = restarted
+                _UPDATE_JOB["ok"] = None if restarted else True
+                _UPDATE_JOB["step"] = "restarting" if restarted else "done"
+                if not restarted:
+                    _UPDATE_JOB["finished_at"] = int(time.time())
+                    _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
+            else:
+                _UPDATE_JOB["running"] = False
+                _UPDATE_JOB["ok"] = False
+                _UPDATE_JOB["step"] = "failed"
+                _UPDATE_JOB["error"] = str(res.get("error") or "update failed")[:300]
+                _UPDATE_JOB["finished_at"] = int(time.time())
+                _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
+                _UPDATE_JOB["logs"].append({"ts": int(time.time()), "level": "error", "text": _UPDATE_JOB["error"]})
+        if not ok:
+            px.qoder_updater.write_persisted_status(status_file, {
+                "ok": False, "running": False, "step": "failed", "mode": install_mode,
+                "from": px.VERSION, "to": str(res.get("to") or ""),
+                "started_at": int(started), "finished_at": int(time.time()),
+                "error": str(res.get("error") or "update failed")[:300],
+                "rolled_back": bool(res.get("rolled_back")),
+                "logs": [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]],
+            })
+    except Exception as exc:
+        err = str(exc)[:300]
+        with _UPDATE_JOB_LOCK:
+            _UPDATE_JOB["running"] = False
+            _UPDATE_JOB["ok"] = False
+            _UPDATE_JOB["step"] = "failed"
+            _UPDATE_JOB["error"] = err
+            _UPDATE_JOB["finished_at"] = int(time.time())
+            _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
+            _UPDATE_JOB["logs"].append({"ts": int(time.time()), "level": "error", "text": err})
+        try:
+            px.qoder_updater.write_persisted_status(status_file, {
+                "ok": False, "running": False, "step": "failed", "mode": install_mode,
+                "from": px.VERSION, "to": "",
+                "started_at": int(started), "finished_at": int(time.time()),
+                "error": err, "rolled_back": False,
+                "logs": [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]],
+            })
+        except Exception:
+            pass
 
 
 def _parse_multipart_files(handler):
@@ -3467,6 +3884,29 @@ def _handle_api_inner(px, handler, method, path, query):
                 "next_available_note": r_next_note,
             })
         qoder_tasks.invalidate_panel_cache()
+        if targets:
+            try:
+                import qoder_webhooks as _qw
+                _credit_added = sum(r["earned_credit"] for r in results)
+                _qw.emit(
+                    px.ACCOUNTS_DIR,
+                    "checkin_summary",
+                    "每日签到汇总",
+                    "手动一键签到完成：成功领取 %d 个，已签 %d 个，无奖励 %d 个，失败 %d 个，新增积分 +%d。" % (
+                        claimed_cnt, already_cnt, no_credit_cnt, failed_cnt, _credit_added,
+                    ),
+                    subject="checkin:manual",
+                    severity="warning" if failed_cnt else "success",
+                    details={
+                        "source": "manual",
+                        "claimed": claimed_cnt,
+                        "already": already_cnt,
+                        "failed": failed_cnt,
+                        "earned_credits": _credit_added,
+                    },
+                )
+            except Exception:
+                pass
         handler._json(200, {
             "total": claimed_cnt + no_credit_cnt + failed_cnt,
             "succeeded": claimed_cnt,
@@ -3892,6 +4332,29 @@ def _handle_api_inner(px, handler, method, path, query):
                 "next_available_at": r_next_at, "next_available_note": r_next_note,
             })
         qoder_tasks.invalidate_panel_cache()
+        if targets:
+            try:
+                import qoder_webhooks as _qw
+                _credit_added = sum(r["earned_credit"] for r in results)
+                _qw.emit(
+                    px.ACCOUNTS_DIR,
+                    "checkin_summary",
+                    "每日签到汇总",
+                    "手动一键签到完成：成功领取 %d 个，已签 %d 个，无奖励 %d 个，失败 %d 个，新增积分 +%d。" % (
+                        claimed_cnt, already_cnt, no_credit_cnt, failed_cnt, _credit_added,
+                    ),
+                    subject="checkin:manual",
+                    severity="warning" if failed_cnt else "success",
+                    details={
+                        "source": "manual",
+                        "claimed": claimed_cnt,
+                        "already": already_cnt,
+                        "failed": failed_cnt,
+                        "earned_credits": _credit_added,
+                    },
+                )
+            except Exception:
+                pass
         handler._json(200, {
             "ok": failed_cnt == 0,
             "total": claimed_cnt + no_credit_cnt + failed_cnt,
@@ -4840,6 +5303,182 @@ def _handle_api_inner(px, handler, method, path, query):
         })
         return True
 
+    if path == "/api/settings/webhooks":
+        import qoder_webhooks
+        if method == "GET":
+            cfg = px.qoder_settings.webhooks_config(px.ACCOUNTS_DIR)
+            handler._json(200, qoder_webhooks.public_view(cfg),
+                          extra_headers={"Cache-Control": "no-store"})
+            return True
+        if method in ("PUT", "POST"):
+            body = _read_json_body(handler)
+            if body is None:
+                return True
+            try:
+                saved = px.qoder_settings.set_webhooks_config(px.ACCOUNTS_DIR, body)
+            except ValueError as exc:
+                _detail_error(handler, 400, str(exc))
+                return True
+            except Exception as exc:
+                _detail_error(handler, 500, str(exc))
+                return True
+            handler._json(200, qoder_webhooks.public_view(saved),
+                          extra_headers={"Cache-Control": "no-store"})
+            return True
+
+    if path == "/api/settings/webhooks/test" and method == "POST":
+        import qoder_webhooks
+        body = _read_json_body(handler, allow_empty=True) or {}
+        stored = px.qoder_settings.webhooks_config(px.ACCOUNTS_DIR)
+        target = None
+        if isinstance(body.get("target"), dict):
+            try:
+                norm = qoder_webhooks.normalize_webhooks_config(
+                    {"targets": [body["target"]]},
+                    prev=stored,
+                    validate_urls=True,
+                    resolve_dns=False,
+                )
+                target = norm["targets"][0]
+            except ValueError as exc:
+                _detail_error(handler, 400, str(exc))
+                return True
+        else:
+            tid = str(body.get("target_id") or "").strip()
+            for t_item in (stored.get("targets") or []):
+                if t_item.get("id") == tid:
+                    target = t_item
+                    break
+            if target is None:
+                _detail_error(handler, 404, "未找到对应的 Webhook 通道")
+                return True
+        rec = qoder_webhooks.send_one(
+            target,
+            "test",
+            "Webhook 测试通知",
+            "这是一条来自 qoder2api 的告警连通性测试消息，说明该通道已配置成功。",
+            severity="info",
+            details={"version": getattr(px, "VERSION", ""), "realm": getattr(px, "CURRENT_REALM", "cn")},
+        )
+        handler._json(200, rec, extra_headers={"Cache-Control": "no-store"})
+        return True
+
+    if path == "/api/settings/routing":
+        def _build_routing_view():
+            cfg = px.qoder_routing.load_config(px.ACCOUNTS_DIR)
+            lim_win = int(px.qoder_settings.limit_value(px.ACCOUNTS_DIR, "expiring_window_days") or 0)
+            exp_accounts = []
+            for a in _pool_accounts(px):
+                fn = getattr(a, "expiring_credit_summary", None)
+                s = fn() if callable(fn) else {}
+                if s.get("soonest_days") is not None:
+                    exp_accounts.append({
+                        "uid": a.uid,
+                        "nickname": str(getattr(a, "nickname", "") or a.uid[:8]),
+                        "realm": to_ui_realm(getattr(a, "realm", "cn")),
+                        "soonest_days": round(float(s["soonest_days"]), 2),
+                        "expiring_remain": int(s.get("expiring_remain") or 0),
+                        "exclusive_remain": int(s.get("exclusive_remain") or 0),
+                        "matched_exclusive": bool(s.get("matched_exclusive")),
+                        "packages": s.get("packages") or [],
+                    })
+            exp_accounts.sort(key=lambda x: (x["soonest_days"], -x["exclusive_remain"], -x["expiring_remain"]))
+            return {
+                "policy": cfg["policy"],
+                "rules": cfg["rules"],
+                "tiers": cfg["tiers"],
+                "configured": bool(cfg.get("configured")),
+                "board_enabled": bool(cfg.get("board_enabled")),
+                "revision": cfg.get("revision") or "",
+                "strategies": list(px.qoder_routing.STRATEGIES),
+                "limits_expiring_window_days": lim_win,
+                "expiring_accounts": exp_accounts,
+            }
+
+        if method == "GET":
+            try:
+                handler._json(200, _build_routing_view(), extra_headers={"Cache-Control": "no-store"})
+            except ValueError as exc:
+                _detail_error(handler, 500, str(exc))
+            return True
+        if method in ("PUT", "POST"):
+            body = _read_json_body(handler)
+            if body is None:
+                return True
+            try:
+                old_cfg = px.qoder_routing.load_config(px.ACCOUNTS_DIR)
+                pol_in = body.get("policy")
+                if pol_in is None and any(k in body for k in (
+                    "strategy", "session_affinity", "request_retry",
+                    "max_retry_accounts", "expiring_window_days",
+                )):
+                    pol_in = dict(old_cfg.get("policy") or px.qoder_routing.DEFAULT_POLICY)
+                    for k in ("strategy", "session_affinity", "request_retry",
+                              "max_retry_accounts", "expiring_window_days"):
+                        if k in body:
+                            pol_in[k] = body[k]
+                saved = px.qoder_routing.save_config(
+                    px.ACCOUNTS_DIR,
+                    rules=body.get("rules"),
+                    tiers=body.get("tiers"),
+                    policy=pol_in,
+                    expected_revision=body.get("revision"),
+                )
+                # Keep global limits.expiring_window_days synchronized with policy
+                if pol_in is not None and "expiring_window_days" in (saved.get("policy") or {}):
+                    win_val = int(saved["policy"]["expiring_window_days"] or 0)
+                    px.qoder_settings.set_limit(px.ACCOUNTS_DIR, "expiring_window_days", "global", win_val)
+                    if px.POOL is not None and hasattr(px.POOL, "apply_quota_limits"):
+                        px.POOL.apply_quota_limits(limits={"expiring_window_days": win_val})
+            except ValueError as exc:
+                _detail_error(handler, 400, str(exc))
+                return True
+            except Exception as exc:
+                _detail_error(handler, 500, str(exc))
+                return True
+            handler._json(200, _build_routing_view(), extra_headers={"Cache-Control": "no-store"})
+            return True
+
+    if path == "/api/settings/routing/preview" and method == "POST":
+        body = _read_json_body(handler, allow_empty=True) or {}
+        model = str(body.get("model") or "auto").strip() or "auto"
+        realm_raw = str(body.get("realm") or "").strip()
+        req_realm = to_qoder_realm(realm_raw) if realm_raw else ""
+        draft_cfg = None
+        if isinstance(body.get("draft"), dict):
+            try:
+                cur = px.qoder_routing.load_config(px.ACCOUNTS_DIR)
+                d_in = body["draft"]
+                draft_cfg = {
+                    "rules": px.qoder_routing.normalize_rules(d_in.get("rules", cur["rules"])),
+                    "tiers": px.qoder_routing.normalize_tiers(d_in.get("tiers", cur["tiers"])),
+                    "policy": px.qoder_routing.normalize_policy(d_in.get("policy", cur["policy"])),
+                    "configured": True,
+                    "board_enabled": bool(d_in.get("tiers") or cur.get("board_enabled")),
+                }
+            except ValueError as exc:
+                _detail_error(handler, 400, str(exc))
+                return True
+        try:
+            fallback_r = (
+                px.detect_model_realm(model)
+                if callable(getattr(px, "detect_model_realm", None))
+                else None
+            ) or getattr(px, "CURRENT_REALM", "cn")
+            res = px.qoder_routing.preview(
+                px.ACCOUNTS_DIR,
+                _pool_accounts(px),
+                model,
+                realm=req_realm or None,
+                config=draft_cfg,
+                fallback_realm=fallback_r,
+            )
+        except ValueError as exc:
+            _detail_error(handler, 400, str(exc))
+            return True
+        handler._json(200, res, extra_headers={"Cache-Control": "no-store"})
+        return True
+
     if path == "/api/settings/model-map":
         if method == "GET":
             handler._json(200, {})
@@ -4863,12 +5502,81 @@ def _handle_api_inner(px, handler, method, path, query):
         return True
 
     if path == "/api/system/update-status" and method == "GET":
-        handler._json(200, {
-            "available": True, "in_container": bool(px.env_report().get("container")),
-            "can_update_upstream": False, "running": False, "ok": None, "step": "",
-            "logs": [], "version": px.VERSION, "updater_found": True,
-            "upstream_dir": px.ACCOUNTS_DIR,
-        })
+        handler._json(200, _build_update_status_payload(px),
+                      extra_headers={"Cache-Control": "no-store"})
+        return True
+
+    if path == "/api/system/update-status" and method == "DELETE":
+        with _UPDATE_JOB_LOCK:
+            if _UPDATE_JOB["running"]:
+                _detail_error(handler, 409, "update is currently running")
+                return True
+            _UPDATE_JOB.update({
+                "running": False, "ok": None, "step": "", "mode": "",
+                "from_version": "", "to_version": "", "logs": [],
+                "started_at": None, "finished_at": None, "duration": None,
+                "pid": None, "error": "", "restarting": False,
+                "rolled_back": False, "touched": False,
+            })
+        clear_fn = getattr(px.qoder_updater, "clear_persisted_status", None)
+        if callable(clear_fn):
+            clear_fn(_update_status_file(px))
+        handler._json(200, {"ok": True})
+        return True
+
+    if path == "/api/system/update" and method == "POST":
+        if getattr(px, "UPDATE_DISABLED", False):
+            _detail_error(handler, 403, "update is disabled (QD_UPDATE_DISABLE=1)")
+            return True
+        install_mode = _update_detect_mode(px)
+        if install_mode == "docker":
+            _detail_error(handler, 409,
+                          "运行在容器里：镜像重建会覆盖本地改动，请在宿主机执行 "
+                          "docker compose pull && docker compose up -d")
+            return True
+        allow_remote_fn = getattr(px, "_update_allow_remote", None)
+        allow_remote = bool(allow_remote_fn()) if callable(allow_remote_fn) else False
+        if not allow_remote and not _is_direct_loopback(handler):
+            _detail_error(handler, 403,
+                          "update is loopback-only and rejects forwarded requests "
+                          "(set QD_UPDATE_ALLOW_REMOTE=1 to allow)")
+            return True
+        body = _read_json_body(handler, allow_empty=True)
+        target_tag = str((body or {}).get("tag") or "").strip() or None
+        if target_tag:
+            try:
+                target_tag = px.qoder_updater.validate_tag(target_tag)
+            except Exception as exc:
+                _detail_error(handler, 400, str(exc))
+                return True
+        with _UPDATE_JOB_LOCK:
+            if _UPDATE_JOB["running"] or px.qoder_updater.state().get("running"):
+                _detail_error(handler, 409, "another update is already running")
+                return True
+            _UPDATE_JOB.update({
+                "running": True,
+                "ok": None,
+                "step": "checking",
+                "mode": install_mode,
+                "from_version": px.VERSION,
+                "to_version": (target_tag or "").lstrip("vV"),
+                "logs": [{"ts": int(time.time()), "level": "info", "text": "Starting update (" + install_mode + ")"}],
+                "started_at": int(time.time()),
+                "finished_at": None,
+                "duration": None,
+                "pid": None,
+                "error": "",
+                "restarting": False,
+                "rolled_back": False,
+                "touched": True,
+            })
+        threading.Thread(
+            target=_run_system_update_job,
+            args=(px, install_mode, target_tag),
+            daemon=True,
+            name="qoder-system-update",
+        ).start()
+        handler._json(200, {"ok": True, "message": "update started", "install_mode": install_mode})
         return True
 
     if path == "/api/system/check-update" and method == "GET":
@@ -4887,12 +5595,19 @@ def _handle_api_inner(px, handler, method, path, query):
                 latest_ver = str(rel.get("version") or px.VERSION).lstrip("vV")
                 cur_t = px.qoder_updater._version_tuple(px.VERSION)
                 lat_t = px.qoder_updater._version_tuple(latest_ver)
+                has_installer = bool(str(rel.get("installer_url") or "").strip())
+                has_checksum = bool(
+                    str(rel.get("checksums_url") or "").strip()
+                    or str(rel.get("installer_sha256_url") or "").strip()
+                )
                 info = {
                     "latest": latest_ver,
                     "has_update": lat_t > cur_t,
                     "url": str(rel.get("url") or "https://github.com/winter-maple/qoder2api/releases"),
                     "error": "",
-                    "notes": "",
+                    "notes": str(rel.get("release_notes") or "")[:2000],
+                    "installer_ready": has_installer and has_checksum,
+                    "assets_ready": bool(str(rel.get("tarball") or "").strip()) and has_checksum,
                 }
             except Exception as exc:
                 is_no_release = getattr(exc, "code", None) == 404
@@ -4902,12 +5617,16 @@ def _handle_api_inner(px, handler, method, path, query):
                     "url": "https://github.com/winter-maple/qoder2api/releases",
                     "error": "" if is_no_release else str(exc)[:200],
                     "notes": "",
+                    "installer_ready": False,
+                    "assets_ready": False,
                 }
             with _UPDATE_CACHE_LOCK:
                 _UPDATE_CACHE["at"] = now
                 _UPDATE_CACHE["data"] = dict(info)
         latest = str(info.get("latest") or px.VERSION)
         has_upd = bool(info.get("has_update"))
+        can_apply, blocked_reasons, install_mode = _update_blocked_reasons(px, handler, info)
+        assets_ready = bool(info.get("installer_ready") if install_mode == "windows_installer" else info.get("assets_ready", True))
         handler._json(200, {
             "checked_at": int(now),
             "cached": cached_hit,
@@ -4915,7 +5634,12 @@ def _handle_api_inner(px, handler, method, path, query):
                 "current": px.VERSION, "latest": latest, "has_update": has_upd,
                 "error": str(info.get("error") or ""),
                 "url": str(info.get("url") or "https://github.com/winter-maple/qoder2api/releases"),
-                "assets_ready": True, "release_notes": str(info.get("notes") or "")[:2000],
+                "assets_ready": assets_ready,
+                "installer_ready": bool(info.get("installer_ready")),
+                "install_mode": install_mode,
+                "can_apply": can_apply,
+                "blocked_reasons": blocked_reasons,
+                "release_notes": str(info.get("notes") or "")[:2000],
                 "repo": "winter-maple/qoder2api",
             },
             "upstream": {

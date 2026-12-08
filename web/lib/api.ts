@@ -6,6 +6,7 @@ import type {Realm} from './realm-context';
 import type {
   Account,
   AccountsResponse,
+  AgentLogSummary,
   RefreshPlan,
   DailyPlan,
   TaskSchedulerStatus,
@@ -95,6 +96,13 @@ import type {
   WatchdogSaveResult,
   WatchdogStatus,
   WatchdogVerdict,
+  RoutingPolicy,
+  RoutingPreviewResponse,
+  RoutingSettingsResponse,
+  WebhookConfigResponse,
+  WebhookDelivery,
+  WebhookEventType,
+  WebhookTargetPayload,
 } from './types';
 
 export const http = axios.create({
@@ -777,7 +785,8 @@ export const tokenApi = {
 
 /* ── 日志 ───────────────────────────────────────────── */
 export const logApi = {
-  list: (params: Record<string, unknown>) => get<Page<RequestLog>>('/api/logs', params),
+  list: (params: Record<string, unknown>) =>
+    get<Page<RequestLog> & {agent_summary?: AgentLogSummary}>('/api/logs', params),
   clear: () => post<{ok: boolean}>('/api/logs/clear'),
   /** 账号列的自诊断：日志从哪读、读到几行、为什么可能是空的（issue #232） */
   accountBackfill: () => get<AccountBackfillInfo>('/api/logs/account-backfill'),
@@ -1183,4 +1192,28 @@ export const qoderApi = {
   diagQueue: (body: {uid?: string; model?: string; realm?: Realm}) =>
     post<Record<string, unknown>>('/api/qoder/diag/queue', body),
   shutdown: () => post<{ok: boolean; stopping?: boolean; restart_hint?: string}>('/api/qoder/shutdown', {confirm: true}),
+};
+
+/* ── Webhook 告警通知 ─────────────────────────────────────── */
+export const webhookApi = {
+  config: () => get<WebhookConfigResponse>('/api/settings/webhooks'),
+  save: (body: {
+    enabled: boolean;
+    cooldown_minutes: number;
+    low_credit_threshold: number;
+    expiring_warn_days: number;
+    events: Record<WebhookEventType, boolean>;
+    targets: WebhookTargetPayload[];
+  }) => put<WebhookConfigResponse>('/api/settings/webhooks', body),
+  test: (body: {target_id?: string; target?: WebhookTargetPayload}) =>
+    post<WebhookDelivery>('/api/settings/webhooks/test', body),
+};
+
+/* ── 路由调度与临期积分优先 ──────────────────────────────── */
+export const routingApi = {
+  config: () => get<RoutingSettingsResponse>('/api/settings/routing'),
+  save: (body: Partial<RoutingPolicy> & {policy?: RoutingPolicy; revision?: string}) =>
+    put<RoutingSettingsResponse>('/api/settings/routing', body),
+  preview: (body: {model?: string; realm?: string; draft?: {policy?: RoutingPolicy}}) =>
+    post<RoutingPreviewResponse>('/api/settings/routing/preview', body),
 };

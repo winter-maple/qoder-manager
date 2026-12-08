@@ -79,6 +79,7 @@ import qoder_session_cache
 import qoder_sign
 import qoder_traffic_guard
 import qoder_updater
+import qoder_webhooks
 import qoder_webtools
 import qoder_web_response
 import qoder_wb_compat
@@ -1006,6 +1007,99 @@ def split_credit(prompt_tokens, cached_tokens, completion_tokens):
             "output": round(out * c / 1000.0, 4)}
 
 
+def _apply_agent_trace_fields(row, session_trace):
+    """白名单抽取 Agent 调试追踪元数据（绝不记录 prompt/参数/凭证，只记结构化轨迹）。"""
+    if not isinstance(session_trace, dict):
+        return
+    rs = str(session_trace.get("route_strategy") or "").strip()[:40]
+    if rs:
+        row["route_strategy"] = rs
+    proto = str(session_trace.get("protocol") or "").strip()[:32]
+    if proto:
+        row["protocol"] = proto
+    raw_attempts = session_trace.get("attempts")
+    if isinstance(raw_attempts, list) and raw_attempts:
+        cleaned = []
+        for item in raw_attempts[:16]:
+            if not isinstance(item, dict):
+                continue
+            entry = {
+                "uid": str(item.get("uid") or "")[:16],
+                "nickname": str(item.get("nickname") or "")[:32],
+                "realm": str(item.get("realm") or "")[:8],
+                "host": str(item.get("host") or "")[:64],
+                "outcome": str(item.get("outcome") or "")[:32],
+                "ms": int(item.get("ms") or 0),
+            }
+            if item.get("status"):
+                entry["status"] = int(item["status"])
+            if item.get("retries"):
+                entry["retries"] = int(item["retries"])
+            if item.get("round"):
+                entry["round"] = int(item["round"])
+            if item.get("reason"):
+                entry["reason"] = str(item["reason"])[:80]
+            cleaned.append(entry)
+        if cleaned:
+            row["attempts"] = cleaned
+            if len(cleaned) > 1:
+                row["account_switches"] = len(cleaned) - 1
+    tc_cnt = session_trace.get("tool_call_count")
+    if isinstance(tc_cnt, int) and tc_cnt > 0:
+        row["tool_call_count"] = tc_cnt
+    raw_tnames = session_trace.get("tool_names")
+    if isinstance(raw_tnames, list) and raw_tnames:
+        tnames = []
+        for nm in raw_tnames:
+            s = str(nm or "").strip()[:64]
+            if s and s not in tnames:
+                tnames.append(s)
+            if len(tnames) >= 20:
+                break
+        if tnames:
+            row["tool_names"] = tnames
+
+
+def _capture_chat_obj_trace(chat_obj, audit):
+    """非流式响应完成后补充输出/思考/工具调用摘要到 usage_ctx（零正文内容）。"""
+    if not isinstance(audit, dict) or not isinstance(chat_obj, dict):
+        return
+    choices = chat_obj.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return
+    ch = choices[0]
+    msg = ch.get("message") or {}
+    content = msg.get("content")
+    if isinstance(content, str):
+        audit["output_content_chars"] = len(content)
+    elif isinstance(content, list):
+        audit["output_content_chars"] = sum(
+            len(str(p.get("text") or "")) for p in content if isinstance(p, dict)
+        )
+    reasoning = msg.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        audit["output_reasoning_chars"] = len(reasoning)
+    tcs = msg.get("tool_calls") or []
+    tnames = []
+    tc_cnt = 0
+    if isinstance(tcs, list):
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            nm = str(fn.get("name") or "").strip()[:64]
+            if nm:
+                tc_cnt += 1
+                if nm not in tnames and len(tnames) < 20:
+                    tnames.append(nm)
+    if tc_cnt > 0:
+        audit["output_has_tool_call"] = True
+        audit["tool_call_count"] = tc_cnt
+        audit["tool_names"] = tnames
+    if ch.get("finish_reason"):
+        audit["output_finish_reason"] = str(ch["finish_reason"])
+
+
 def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
                  gen_ms=None, fp=None, account=None, effort=None,
                  effort_requested=None, key_id=None, realm_reason=None,
@@ -1048,6 +1142,7 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
                       "output_finish_reason", "output_code_without_tools"):
             if field in session_trace:
                 row[field] = session_trace[field]
+        _apply_agent_trace_fields(row, session_trace)
     if account:
         row["account"] = account
     # P1-3：推理档位审计（请求档位 vs 实际下发档位）与 API key 归属。
@@ -1257,7 +1352,7 @@ def _persist_usage(row, summary, fail_label):
 
 
 def record_error(model, status, message, elapsed_ms=None,
-                 stream=None, account=None, key_id=None):
+                 stream=None, account=None, key_id=None, session_trace=None):
     """Count a failed request and append it to the log so errors are visible.
 
     后三个参数与 record_usage 同构，全是**可选**：不传就一个键都不写，行格式
@@ -1302,6 +1397,7 @@ def record_error(model, status, message, elapsed_ms=None,
     _cua = getattr(_CLIENT_CTX, "ua", "")
     if _cua:
         row["ua"] = str(_cua)[:160]
+    _apply_agent_trace_fields(row, session_trace)
     with _lock:
         _usage["errors"] += 1
         if elapsed_ms is not None:
@@ -7630,24 +7726,37 @@ def _sse_guard_unstructured_tool_echo(frames, allowed_names=None):
 def _sse_guard_empty_tool_turn(frames, allowed_names=None, audit=None):
     """No visible answer and no executable call is not successful completion.
 
-    Only tool-enabled requests opt in. Ordinary code examples are valid visible
-    answers and are never interpreted or executed as tools.
+    Only tool-enabled requests opt in to strict empty-turn rejection. When audit
+    is provided, non-tool turns still observe structural output/reasoning/tool
+    metadata (never raising EmptyToolEcho) for the Agent Debug View.
     """
-    if not allowed_names:
+    enforce = bool(allowed_names)
+    if not enforce and not isinstance(audit, dict):
         yield from frames
         return
     visible, has_call, reasoning_chars, finish, seen = False, False, 0, None, False
     content_chars = 0
     content_prefix = ""
+    tool_names = []
+    tool_call_count = 0
+
     def validate():
         if isinstance(audit, dict):
             audit.update(output_content_chars=content_chars, output_reasoning_chars=reasoning_chars,
                          output_has_tool_call=bool(has_call), output_finish_reason=finish or "eof")
-            audit["output_code_without_tools"] = bool(not has_call and content_prefix.lstrip().startswith(chr(96)*3))
+            if tool_call_count > 0:
+                audit["tool_call_count"] = tool_call_count
+            if tool_names:
+                audit["tool_names"] = list(tool_names)
+            if enforce:
+                audit["output_code_without_tools"] = bool(not has_call and content_prefix.lstrip().startswith(chr(96)*3))
+        if not enforce:
+            return
         if seen and not visible and not has_call and finish not in ("length", "content_filter"):
             raise EmptyToolEcho(0, "reasoning_only" if reasoning_chars else "empty_tool_turn")
         if finish in ("tool_calls", "function_call") and not has_call:
             raise EmptyToolEcho(0, "missing_tool_call")
+
     for raw in frames:
         terminal = False
         try:
@@ -7671,8 +7780,20 @@ def _sse_guard_empty_tool_turn(frames, allowed_names=None, audit=None):
                     reasoning = delta.get("reasoning_content")
                     if isinstance(reasoning, str):
                         reasoning_chars += len(reasoning)
-                    has_call = has_call or any(bool((tc.get("function") or {}).get("name")) for tc in delta.get("tool_calls") or [] if isinstance(tc, dict))
-                    has_call = has_call or bool((delta.get("function_call") or {}).get("name"))
+                    for tc in delta.get("tool_calls") or []:
+                        if isinstance(tc, dict):
+                            nm = str((tc.get("function") or {}).get("name") or "").strip()[:64]
+                            if nm:
+                                has_call = True
+                                tool_call_count += 1
+                                if nm not in tool_names and len(tool_names) < 20:
+                                    tool_names.append(nm)
+                    fc_name = str((delta.get("function_call") or {}).get("name") or "").strip()[:64]
+                    if fc_name:
+                        has_call = True
+                        tool_call_count += 1
+                        if fc_name not in tool_names and len(tool_names) < 20:
+                            tool_names.append(fc_name)
                     if choice.get("finish_reason"):
                         finish = choice["finish_reason"]
                         terminal = True
@@ -8986,6 +9107,20 @@ def note_risk(kind, detail=""):
             }
     except Exception:
         pass
+    if kind in ("rejected", "rate", "version_gate", "quota", "queue"):
+        try:
+            _sev = "error" if kind in ("rejected", "version_gate") else "warning"
+            qoder_webhooks.emit(
+                ACCOUNTS_DIR,
+                "account_risk",
+                "触发上游风控/限流信号 (%s)" % kind,
+                str(detail or "检测到上游异常信号")[:300],
+                subject="risk:%s" % kind,
+                severity=_sev,
+                details={"kind": kind, "detail": str(detail or "")[:160]},
+            )
+        except Exception:
+            pass
 
 
 def risk_snapshot():
@@ -9804,6 +9939,19 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
             account.save(ACCOUNTS_DIR) if account.path else None
             log("account %s session dead via envelope (TOKEN_EXPIRE) - disabled"
                 % account.uid[:8], level="ERROR")
+            try:
+                _lbl = ("%s (%s)" % (account.nickname, account.uid[:8])) if account.nickname else account.uid[:8]
+                qoder_webhooks.emit(
+                    ACCOUNTS_DIR,
+                    "needs_relogin",
+                    "账号会话失效需重新登录",
+                    "账号 %s 推理信封返回 TOKEN_EXPIRE，已自动停用并等待重新登录。" % _lbl,
+                    subject="relogin:%s" % account.uid,
+                    severity="error",
+                    details={"account": _lbl, "realm": getattr(account, "realm", ""), "http": status_int},
+                )
+            except Exception:
+                pass
     else:
         account.note_error("envelope HTTP %s: %s" % (status_int, detail[:80]),
                            cooldown=15, single_account=(total <= 1))
@@ -10735,6 +10883,10 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         # #26：本次实际出口（自动路由后可能与请求开始时不同）—— 调用方据此
         # 在响应头/日志里对用户可见，也让 usage 行与真实出账区一致。
         usage_ctx["realm"] = realm
+        if route:
+            usage_ctx["route_strategy"] = str(route.get("strategy") or "round-robin")
+            if isinstance(route.get("matched"), dict):
+                usage_ctx["route_rule"] = str(route["matched"].get("name") or route["matched"].get("id") or "")[:80]
     # Size only: custom encoding preserves padded Base64 length. Do not allocate
     # the encoded multi-MB body here: account/session fields are still provisional.
     _plain = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
@@ -10833,6 +10985,29 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 POOL.affinity.unbind(session_key)
             continue
         tried.add(account.uid)
+        _attempt_t0 = time.monotonic()
+        def _trace_attempt(outcome, status=0, reason="", host_url="", retry_n=0):
+            if not isinstance(usage_ctx, dict):
+                return
+            arr = usage_ctx.setdefault("attempts", [])
+            if len(arr) >= 16:
+                return
+            try:
+                _h = urllib.parse.urlsplit(host_url).hostname or ""
+            except Exception:
+                _h = ""
+            arr.append({
+                "uid": str(account.uid)[:8],
+                "nickname": str(getattr(account, "nickname", "") or account.uid[:8])[:32],
+                "realm": str(getattr(account, "realm", "") or ""),
+                "host": _h[:64],
+                "outcome": str(outcome)[:32],
+                "status": int(status or 0),
+                "ms": int(round((time.monotonic() - _attempt_t0) * 1000)),
+                "retries": int(retry_n or 0),
+                "round": int(route_round or 0),
+                "reason": str(reason or "")[:80],
+            })
         # 身份相关的 aliyun_user_type 需要真实账号
         body_obj["aliyun_user_type"] = account.user_type or \
             qoder_sign.DEFAULT_USER_TYPE
@@ -11040,6 +11215,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     break
 
             if resp is not None:
+                _trace_attempt("ok", status=200, host_url=raw_url, retry_n=tries)
                 # 同一请求换号后成功了：先前失败的账号确实有问题，此刻才落三族账
                 # （喂熔断/降权）。随后统一复位本账号；note_success 是
                 # clear_error(model) 的超集，刻意不动 balance_until。
@@ -11093,6 +11269,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     level="WARN", tag="image")
                 raise exc
             if exc.code == 429:
+                _trace_attempt("rate_429", status=429, reason=detail[:80], host_url=raw_url, retry_n=tries)
                 note_risk("rate", detail)
                 _ADAPTIVE_THROTTLE.note_rate()
                 account.note_error("HTTP 429 (model throttled)", model=model,
@@ -11113,6 +11290,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 _is_queue_http = bool(_queue_wait_seconds(detail))
                 note_risk("queue" if _is_queue_http else "rejected", detail)
                 if _is_queue_http:
+                    _trace_attempt("queued_10605", status=exc.code, reason=detail[:80], host_url=raw_url, retry_n=tries)
                     # issue #69 现场：上游排队超过预算后仍返回 **HTTP 403 + 10605**。
                     # 这是模型级排队，**不是**账号问题——绝不能按「凭证被拒」处理：
                     # 冷却 60s 会把唯一账号打成「no usable account」，面板看起来
@@ -11129,6 +11307,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     continue
                 # issue #108：额度类 403 长冷却换号，不吃 single_account 的 3s clamp
                 if _note_quota_cooldown(account, exc.code, detail, "HTTP", model=model):
+                    _trace_attempt("quota_403", status=exc.code, reason=detail[:80], host_url=raw_url, retry_n=tries)
                     if session_key and POOL:
                         POOL.affinity.unbind(session_key)
                     last_error = exc
@@ -11140,6 +11319,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 if session_key and POOL and not _is_queue_http:
                     POOL.affinity.unbind(session_key)
                 dead = qoder_accounts.session_dead(detail)
+                _trace_attempt("relogin" if dead else "rejected", status=exc.code, reason=detail[:80], host_url=raw_url, retry_n=tries)
                 account.note_error("HTTP %s %s" % (exc.code, detail[:80]),
                                    cooldown=300 if dead else 60,
                                    single_account=(total <= 1))
@@ -11148,9 +11328,23 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     account.save(ACCOUNTS_DIR) if account.path else None
                     log("account %s session dead (TOKEN_EXPIRE) - disabled"
                         % account.uid[:8], level="ERROR")
+                    try:
+                        _lbl = ("%s (%s)" % (account.nickname, account.uid[:8])) if account.nickname else account.uid[:8]
+                        qoder_webhooks.emit(
+                            ACCOUNTS_DIR,
+                            "needs_relogin",
+                            "账号会话失效需重新登录",
+                            "账号 %s 推理接口返回 TOKEN_EXPIRE，已自动停用并等待重新登录。" % _lbl,
+                            subject="relogin:%s" % account.uid,
+                            severity="error",
+                            details={"account": _lbl, "realm": getattr(account, "realm", ""), "http": exc.code},
+                        )
+                    except Exception:
+                        pass
                 last_error = exc
                 continue
             if _is_transient_upstream(exc.code, detail):
+                _trace_attempt("transient", status=exc.code, reason=detail[:80], host_url=raw_url, retry_n=tries)
                 # 重试后仍是瞬时故障：上游侧问题，短冷却换号（不重罚账号）
                 if session_key and POOL:
                     POOL.affinity.unbind(session_key)
@@ -11174,6 +11368,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 # 内容审核）换号结果不变——轮换只会把全池冷 60s，其他用户跟着
                 # 吃 503 "no usable account"。直接把原错误抛给客户端。
                 if _is_request_fault(exc.code, detail):
+                    _trace_attempt("client_fault", status=exc.code, reason=detail[:80], host_url=raw_url, retry_n=tries)
                     log("request-fault HTTP %s on '%s' model '%s' - request "
                         "itself is at fault: no rotation, no cooldown"
                         % (exc.code, account.uid[:8], model),
@@ -11181,6 +11376,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                     raise exc
                 if session_key and POOL:
                     POOL.affinity.unbind(session_key)
+                _trace_attempt("http_4xx", status=exc.code, reason=detail[:80], host_url=raw_url, retry_n=tries)
                 account.note_error("HTTP %s: %s" % (exc.code, detail[:80]),
                                    cooldown=60, single_account=(total <= 1))
                 last_error = exc
@@ -11190,6 +11386,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
             if session_key and POOL:
                 POOL.affinity.unbind(session_key)
             if exc is not None:
+                _trace_attempt("transport", status=0, reason=str(exc)[:80], host_url=raw_url, retry_n=tries)
                 if _is_transient_transport(exc):
                     # 传输抖动重试耗尽：短冷却换号（不重罚账号）
                     account.note_error("transport transient: %s" % str(exc)[:100],
@@ -15876,6 +16073,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._sse_end()
                 wall = int((time.time() - t_start) * 1000)
+                usage_ctx["protocol"] = "anthropic"
                 record_usage(model, holder.get("usage"), stream=True,
                              elapsed_ms=wall, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms)
@@ -15896,7 +16094,8 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              stream=want_stream,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 msg, etype = friendly_upstream_error(_to_int_status(exc.status),
                                                      exc.detail)
                 return self._error(
@@ -15927,6 +16126,8 @@ class Handler(BaseHTTPRequestHandler):
                              key_id=self._key_id_for_usage())
                 return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
+            _capture_chat_obj_trace(chat_obj, usage_ctx)
+            usage_ctx["protocol"] = "anthropic"
             result = qoder_anthropic.chat_to_messages(
                 chat_obj, model=model, thinking_mode_override=thinking_mode)
             record_usage(model, chat_obj.get("usage"), stream=False,
@@ -16673,6 +16874,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._sse_end()
                 wall = int((time.time() - t_start) * 1000)
+                usage_ctx["protocol"] = "openai_responses"
                 record_usage(model, holder.get("usage"), stream=True,
                              elapsed_ms=wall, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms)
@@ -16693,7 +16895,8 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              stream=want_stream,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 msg, etype = friendly_upstream_error(_to_int_status(exc.status),
                                                      exc.detail)
                 return self._error(exc.status if str(exc.status).isdigit() else 502,
@@ -16724,6 +16927,8 @@ class Handler(BaseHTTPRequestHandler):
                              key_id=self._key_id_for_usage())
                 return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
+            _capture_chat_obj_trace(chat_obj, usage_ctx)
+            usage_ctx["protocol"] = "openai_responses"
             result = chat_to_response(chat_obj, model, custom_names,
                                        ns_map=tool_ns,
                                        allowed_names=_tool_names_from_payload(chat_req))
@@ -17391,6 +17596,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._sse_write(b"data: [DONE]\n\n")
                 self._sse_end()
                 wall = int((time.time() - t_start) * 1000)
+                usage_ctx["protocol"] = "openai_chat"
                 record_usage(model, holder.get("usage"), stream=True,
                              elapsed_ms=wall, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms)
@@ -17449,6 +17655,8 @@ class Handler(BaseHTTPRequestHandler):
                              key_id=self._key_id_for_usage())
                 return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
+            _capture_chat_obj_trace(result, usage_ctx)
+            usage_ctx["protocol"] = "openai_chat"
             first_at = result.get("first_chunk_at")
             first_ms = int((first_at - t_start) * 1000) if first_at else None
             record_usage(model, result.get("usage"), stream=False,
