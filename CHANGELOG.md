@@ -7,6 +7,28 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.107`；下方保留历史内核演进记录以供追溯。
 
+## v1.1.0 — 桌面端一键热更新、多通道 Webhook 告警、临期积分优先路由与 Agent 调试视图（2026-12-08）
+
+### 新功能
+
+- **Windows 桌面端一键热更新**：
+  - `qoder_updater.py` 与 `/api/system/update*` 新增安装形态自动识别（Windows 安装版 / 便携版 / 源码 / Docker），安装版自动下载官方 Release 的 `qoder2apiSetup.exe` 并执行 SHA-256 校验与事务化覆盖升级，完整保留账号、面板密码与日志数据。
+  - `qoder2api.cs` 与 `qoder2apiSetup.cs` 支持等待旧进程退出重试与升级失败自动回滚拉起；设置 → 系统新增 `SystemUpdateCard` 进度面板，升级重启后自动轮询重连并刷新版本。
+- **多通道 Webhook 主动告警**：
+  - 新增纯标准库告警引擎 `qoder_webhooks.py`，支持飞书 / 钉钉 / 企业微信 / Telegram / Discord / Bark / 通用 JSON 7 种通道及对应 HMAC-SHA256 签名。
+  - 覆盖 6 类关键事件（账号失效需重登、上游风控/限流、账号积分低于阈值、积分包临期、Token 保活失败、每日签到汇总），内置公网 HTTPS SSRF 守卫（DNS 钉死防重绑定、禁 3xx 跳转，仅 `QD_WEBHOOK_ALLOW_PRIVATE=1` 允许内网 HTTP）、URL 脱敏、同源密文保留、冷却去重与低积分滞回防抖。
+  - 新增「设置 → 告警通知」独立标签页（支持 ⌘K 检索）、在线测试发送与最近投递记录查看。
+- **临期积分优先路由（`expiring-first`）**：
+  - `qoder_accounts.py` 增强 `expiring_credit_summary()`，同时扫描 `packages` 与 `composition`（完整覆盖 `dedicatedResourcePackages` / SOTA 专属积分包），按目标模型过滤专属包并在命中时赋予 `2×` 紧迫权重。
+  - `qoder_routing.py` 新增 `expiring-first` 策略与 `expiring_window_days` 策略窗口（无临期号时自动回落轮询），同步新增 `/api/settings/routing`、`/api/settings/routing/preview` 与「设置 → 网关配置」调度卡片及实时权重预览。
+- **Agent 调试视图**：
+  - `qoder_proxy.py` 在推理热路径无正文泄露地记录结构化追踪数据（换号/重试时间线 `attempts`、路由策略、协议类型、工具调用名与次数、思考/正文字符数、结束原因），`/api/logs` 新增 `trace=tools|switched|thinking` 筛选与稳号/换号 Prompt Cache 命中率对比摘要。
+  - 日志页新增顶部 4 项可点击洞察条、表格行内微徽章，以及详情抽屉里的 TTFT/生成耗时拆解条、Prompt Cache 命中与换号失效提示、工具调用清单与逐次尝试时间线。
+
+### 修复与优化
+
+- **更新日志行内 Markdown 嵌套渲染**：抽取零依赖线性扫描器 `web/lib/inline-markdown.ts` 与共用组件 `ChangelogInlineText`，支持 `**加粗**` 内部嵌套 `` `行内代码` ``（不再显示原始反引号），并同步完善 5 套多语言包（`zh-CN` / `zh-TW` / `en` / `ja` / `ko`）。
+
 ## v1.0.16 — 品牌统一更名为 qoder2api 并对齐 qodercli 1.1.107（2026-12-08）
 
 ### 改进
