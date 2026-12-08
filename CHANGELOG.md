@@ -7,6 +7,17 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.107`；下方保留历史内核演进记录以供追溯。
 
+## v1.1.3 — 修复 Anthropic / Responses 流式链路漏记工具与思考追踪及历史思考计数偏低问题（2026-12-08）
+
+### 修复
+
+- **全协议流式/代理工具调用与思考追踪补齐**：
+  - `qoder_proxy.py` 在 Anthropic `/v1/messages` 流式（Claude Code）与 OpenAI `/v1/responses` 流式（Codex）两条入口补传 `audit=usage_ctx` 给 `recover_leaked_tool_calls(...)`，解决此前仅有 `/v1/chat/completions` 流式记录工具调用次数、工具名、思考字数与结束原因的问题。
+  - 本地 Web 工具代理链路（`_handle_hosted_web_tools`）补齐每轮独立的 `protocol` 与 `_capture_chat_obj_trace` 摘要采集；流式/非流式采集逻辑同步兼容 `reasoning` 字段回退，并在换号重试时清理旧尝试残留计数。
+- **历史日志思考过程回退与展示补齐**：
+  - `qoder_wb_compat.py` 的 `/api/logs` 将「含思考过程轮次」汇总与 `trace=thinking` 筛选扩展为 `output_reasoning_chars > 0 || reasoning_tokens > 0`，并透出 `trace.reasoning_tokens`，使历史未采集思考字数的日志也能准确计入。
+  - 前端日志表与 `AgentTracePanel.tsx`（含 5 语种 locale）同步支持 `reasoning_tokens` 兜底徽章与「思考 N tokens」展示，并在 `tests/_test_agent_debug_trace.py` 补齐三协议静态接线与历史 `reasoning_tokens` 回归测试。
+
 ## v1.1.2 — 修复用量统计页「当前并发」上限未同步面板单账号并发配置的问题（2026-12-08）
 
 ### 修复
