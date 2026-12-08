@@ -898,4 +898,57 @@ with tempfile.TemporaryDirectory(prefix="r2-conc-") as tmp:
             (handled, sent_responses[-1] if sent_responses else None, P._team_max_concurrency()),
         )
 
+        # Verify /api/stats/realtime scales capacity by team_max_concurrency (not hardcoded 1)
+        class _FakePool:
+            def __init__(self, accs):
+                self.accounts = accs
+                self._lock = threading.Lock()
+
+        a1 = A.Account({"uid": "rt_acc_1", "nickname": "A1", "realm": "intl", "accessToken": "tok1", "expiresAt": time.time() + 3600})
+        a1.enabled = True
+        a1.team_leases = {"l1": time.time()}
+        a2 = A.Account({"uid": "rt_acc_2", "nickname": "A2", "realm": "cn", "accessToken": "tok2", "expiresAt": time.time() + 3600})
+        a2.enabled = True
+        ST.set_team_max_concurrency(tmp, 8)
+        sent_rt = []
+
+        class _RtHandler(_FakeHandler):
+            def _json(self, code, obj, extra_headers=None):
+                sent_rt.append((code, obj))
+
+        with mock.patch.object(P, "POOL", _FakePool([a1, a2])), \
+             mock.patch.object(P, "_traffic_guard_mode", return_value="on"):
+            WB.handle_api(P, _RtHandler(), "GET", "/api/stats/realtime", {"days": ["1"]})
+        rt_body = sent_rt[-1][1] if sent_rt else {}
+        check(
+            "#16g GET /api/stats/realtime reports capacity = healthy * team_max_concurrency (2*8=16) and live busy_accounts",
+            bool(sent_rt)
+            and sent_rt[-1][0] == 200
+            and rt_body.get("capacity") == 16
+            and rt_body.get("per_account_limit") == 8
+            and rt_body.get("busy_accounts") == 1
+            and rt_body.get("full_accounts") == 0,
+            rt_body,
+        )
+
+        # Single healthy account with concurrency 8 -> capacity = 8; guard off -> capacity = None
+        sent_rt.clear()
+        with mock.patch.object(P, "POOL", _FakePool([a1])), \
+             mock.patch.object(P, "_traffic_guard_mode", return_value="on"):
+            WB.handle_api(P, _RtHandler(), "GET", "/api/stats/realtime", {"days": ["1"]})
+        check(
+            "#16h single account with team_max_concurrency=8 reports capacity=8",
+            bool(sent_rt) and sent_rt[-1][1].get("capacity") == 8,
+            sent_rt[-1][1] if sent_rt else None,
+        )
+        sent_rt.clear()
+        with mock.patch.object(P, "POOL", _FakePool([a1])), \
+             mock.patch.object(P, "_traffic_guard_mode", return_value="off"):
+            WB.handle_api(P, _RtHandler(), "GET", "/api/stats/realtime", {"days": ["1"]})
+        check(
+            "#16i traffic guard off reports capacity=None (unlimited)",
+            bool(sent_rt) and sent_rt[-1][1].get("capacity") is None,
+            sent_rt[-1][1] if sent_rt else None,
+        )
+
 finish()

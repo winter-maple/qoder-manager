@@ -327,6 +327,57 @@ _USAGE_CACHE = {"path": "", "mtime": 0.0, "size": -1, "realm": "", "rows": [], "
 _ACCOUNT_ORDER_LOCK = threading.Lock()
 
 
+def _account_inflight_count(acc):
+    lock = getattr(acc, "_team_lock", None)
+    try:
+        if lock is not None:
+            with lock:
+                n1 = len(getattr(acc, "team_leases", None) or ())
+                n2 = len(getattr(acc, "team_soft_leases", None) or ())
+                return n1 + n2
+        n1 = len(getattr(acc, "team_leases", None) or ())
+        n2 = len(getattr(acc, "team_soft_leases", None) or ())
+        return n1 + n2
+    except Exception:
+        return 0
+
+
+def _effective_per_account_limit(px):
+    """Return (traffic_guard_mode, effective_per_account_concurrency_limit)."""
+    tg_mode = "off"
+    try:
+        tg_mode = str(px._traffic_guard_mode())
+    except Exception:
+        pass
+    base_limit = 1
+    try:
+        fn = getattr(px, "_team_max_concurrency", None)
+        if callable(fn):
+            base_limit = max(1, int(fn() or 1))
+    except Exception:
+        base_limit = 1
+    eff_limit = base_limit
+    try:
+        tg_mod = getattr(px, "qoder_traffic_guard", None)
+        throttle = getattr(px, "_ADAPTIVE_THROTTLE", None)
+        if tg_mod is not None and throttle is not None and callable(getattr(throttle, "effective_limits", None)):
+            t_enabled = bool(tg_mod.adaptive_throttle_enabled(tg_mode))
+            eff_limit = max(1, int(throttle.effective_limits(base_limit, 0.0, enabled=t_enabled)[0]))
+    except Exception:
+        eff_limit = base_limit
+    return tg_mode, eff_limit
+
+
+def _is_account_guarded(px, acc, tg_mode):
+    guard_fn = getattr(px, "_team_guard_on", None)
+    if callable(guard_fn):
+        try:
+            return bool(guard_fn(acc))
+        except Exception:
+            pass
+    return tg_mode == "on"
+
+
 def _pool_accounts(px):
     pool = getattr(px, "POOL", None)
     if pool is None:
@@ -1263,7 +1314,7 @@ def _map_account(px, acc, usage_stats=None, checkin_map=None):
         "healthy": ready,
         "disabled": bool(session_dead),
         "disabled_reason": last_err if (session_dead or (last_err and not ready)) else "",
-        "in_flight": 0,
+        "in_flight": _account_inflight_count(acc),
         "cooling": cooling,
         "cool_remaining_sec": cool_rem,
         "note": str(getattr(acc, "note", "") or ""),
@@ -1299,7 +1350,8 @@ def _pool_counts_for(px, realm_filter=None):
     accs = _pool_accounts(px)
     want_ui = to_ui_realm(realm_filter) if realm_filter else None
     now = time.time()
-    total = healthy = cooling = disabled = 0
+    tg_mode, eff_limit = _effective_per_account_limit(px)
+    total = healthy = cooling = disabled = in_flight_full = 0
     for a in accs:
         ui_r = to_ui_realm(getattr(a, "realm", "cn"))
         if want_ui and ui_r != want_ui:
@@ -1318,6 +1370,8 @@ def _pool_counts_for(px, realm_filter=None):
             cooling += 1
         elif _account_ready_readonly(a, now=now):
             healthy += 1
+            if _is_account_guarded(px, a, tg_mode) and eff_limit > 0 and _account_inflight_count(a) >= eff_limit:
+                in_flight_full += 1
         else:
             cooling += 1
     return {
@@ -1325,7 +1379,7 @@ def _pool_counts_for(px, realm_filter=None):
         "healthy": healthy,
         "cooling": cooling,
         "disabled": disabled,
-        "in_flight_full": 0,
+        "in_flight_full": in_flight_full,
     }
 
 
@@ -3378,11 +3432,7 @@ def _handle_api_inner(px, handler, method, path, query):
         ustats = _account_usage_counts(rows)
         cmap = _account_checkin_today_map(px)
         accs = [_map_account(px, a, ustats, cmap) for a in _pool_accounts(px)]
-        tg_mode = "off"
-        try:
-            tg_mode = str(px._traffic_guard_mode())
-        except Exception:
-            pass
+        tg_mode, _eff_limit = _effective_per_account_limit(px)
         sticky = 0
         try:
             if px._PREFIX_SESSION_CACHE is not None and hasattr(px._PREFIX_SESSION_CACHE, "size"):
@@ -3398,7 +3448,7 @@ def _handle_api_inner(px, handler, method, path, query):
             "healthy": all_c["healthy"],
             "cooling": all_c["cooling"],
             "disabled": all_c["disabled"],
-            "in_flight_full": 0,
+            "in_flight_full": all_c["in_flight_full"],
             "realm_totals": {"cn": cn_c, "global": gl_c},
             "redis_mode": "guard:%s" % tg_mode,
             "sticky_sessions": sticky,
@@ -4854,20 +4904,51 @@ def _handle_api_inner(px, handler, method, path, query):
         gl_c = _pool_counts_for(px, "global")
         total_acc = cn_c["total"] + gl_c["total"]
         healthy_acc = cn_c["healthy"] + gl_c["healthy"]
-        tg_mode = "off"
+        tg_mode, eff_limit = _effective_per_account_limit(px)
+        pool_accs = _pool_accounts(px)
+        busy_acc = 0
+        full_acc = 0
+        guarded_healthy = 0
+        unguarded_healthy = 0
+        now_ts = time.time()
+        for a in pool_accs:
+            inf = _account_inflight_count(a)
+            if inf > 0:
+                busy_acc += 1
+            is_healthy = _account_ready_readonly(a, now=now_ts)
+            guarded = _is_account_guarded(px, a, tg_mode)
+            if guarded and eff_limit > 0 and inf >= eff_limit:
+                full_acc += 1
+            if is_healthy:
+                if guarded:
+                    guarded_healthy += 1
+                else:
+                    unguarded_healthy += 1
+        if tg_mode == "on":
+            cap = (healthy_acc * eff_limit) if healthy_acc > 0 else None
+        elif tg_mode == "off" or unguarded_healthy > 0:
+            cap = None
+        else:
+            cap = (guarded_healthy * eff_limit) if guarded_healthy > 0 else None
+        sticky = 0
         try:
-            tg_mode = str(px._traffic_guard_mode())
+            if px._PREFIX_SESSION_CACHE is not None and hasattr(px._PREFIX_SESSION_CACHE, "size"):
+                sticky = int(px._PREFIX_SESSION_CACHE.size())
+            elif px._PREFIX_SESSION_CACHE is not None and hasattr(px._PREFIX_SESSION_CACHE, "_entries"):
+                sticky = len(px._PREFIX_SESSION_CACHE._entries)
         except Exception:
             pass
-        cap = healthy_acc if tg_mode == "on" and healthy_acc > 0 else None
+        per_lim = eff_limit if tg_mode != "off" else 0
         handler._json(200, TRACKER.snapshot(days=days, rows=rows, pool_info={
-            "busy_accounts": 0,
+            "busy_accounts": busy_acc,
             "accounts_total": total_acc,
+            "per_account_limit": per_lim,
+            "per_account_limit_global": per_lim,
             "capacity": cap,
-            "full_accounts": 0,
+            "full_accounts": full_acc,
             "healthy": healthy_acc,
-            "sticky": 0,
-        }))
+            "sticky": sticky,
+        }), extra_headers={"Cache-Control": "no-store"})
         return True
 
     if path == "/api/stats/upstream" and method == "GET":
