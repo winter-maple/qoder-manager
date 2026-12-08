@@ -174,7 +174,9 @@ export function AgentTraceDrawerSection({log}: {log: RequestLog}) {
   const attempts = tr?.attempts ?? [];
   const toolNames = tr?.tool_names ?? [];
   const hasTools = Boolean(tr?.output_has_tool_call || (tr?.tool_call_count ?? 0) > 0);
-  const hasThinking = (tr?.output_reasoning_chars ?? 0) > 0;
+  const reasoningChars = tr?.output_reasoning_chars ?? 0;
+  const reasoningTokens = tr?.reasoning_tokens ?? 0;
+  const hasThinking = reasoningChars > 0 || reasoningTokens > 0;
   const switched = (tr?.account_switches ?? 0) > 0;
 
   return (
@@ -275,7 +277,9 @@ export function AgentTraceDrawerSection({log}: {log: RequestLog}) {
             <div className="flex items-center gap-2 font-mono text-[10px] text-muted-foreground">
               {hasThinking && (
                 <span className="text-violet-400">
-                  {t('logs.agentThinkingChars', {n: fmtNumber(tr?.output_reasoning_chars ?? 0)})}
+                  {reasoningChars > 0
+                    ? t('logs.agentThinkingChars', {n: fmtNumber(reasoningChars)})
+                    : t('logs.agentThinkingTokens', {n: fmtNumber(reasoningTokens)})}
                 </span>
               )}
               {(tr?.output_content_chars ?? 0) > 0 && (

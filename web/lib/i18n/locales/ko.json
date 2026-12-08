@@ -784,6 +784,7 @@
     "agentSwitchCacheHint": "이 턴에서 계정 전환이 발생하여 계정별 업스트림 프리픽스 캐시 적중률이 낮아졌습니다.",
     "agentOutputSummary": "Agent 출력 및 도구 호출",
     "agentThinkingChars": "사고 {n}자",
+    "agentThinkingTokens": "사고 {n} tokens",
     "agentContentChars": "본문 {n}자",
     "agentToolsCalled": "도구 호출 {n}회:",
     "agentTimelineTitle": "계정 선택 및 전환 타임라인",

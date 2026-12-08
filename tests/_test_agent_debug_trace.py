@@ -234,6 +234,75 @@ class AgentDebugTraceTests(unittest.TestCase):
         self.assertEqual(empty_sw["agent_summary"]["switched_requests"], 0)
         self.assertEqual(empty_sw["agent_summary"]["tool_requests"], 1)
 
+    def test_reasoning_tokens_fallback_for_historical_rows(self):
+        """Rows with reasoning_tokens > 0 (e.g. legacy logs before output_reasoning_chars)
+        must count toward thinking_requests and match trace=thinking."""
+        now = time.time()
+        rows = [
+            {
+                "at": now - 10,
+                "model": "DeepSeek-Flash",
+                "status": 200,
+                "stream": True,
+                "prompt_tokens": 1000,
+                "completion_tokens": 200,
+                "reasoning_tokens": 120,
+                "total_tokens": 1200,
+                "elapsed_ms": 1500,
+                "account": "acct1111",
+                "realm": "intl",
+            },
+            {
+                "at": now - 5,
+                "model": "DeepSeek-Flash",
+                "status": 200,
+                "stream": True,
+                "prompt_tokens": 500,
+                "completion_tokens": 50,
+                "reasoning_tokens": 0,
+                "total_tokens": 550,
+                "elapsed_ms": 800,
+                "account": "acct1111",
+                "realm": "intl",
+            },
+        ]
+        with open(self.usage_log, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        with WB._USAGE_CACHE_LOCK:
+            WB._USAGE_CACHE["size"] = -1
+
+        page_all = WB._build_logs_page(P, {})
+        self.assertEqual(page_all["agent_summary"]["total_requests"], 2)
+        self.assertEqual(page_all["agent_summary"]["thinking_requests"], 1)
+
+        only_think = WB._build_logs_page(P, {"trace": ["thinking"]})
+        self.assertEqual(only_think["total"], 1)
+        self.assertEqual(only_think["items"][0]["trace"]["reasoning_tokens"], 120)
+        self.assertEqual(only_think["items"][0]["trace"]["output_reasoning_chars"], 0)
+
+    def test_all_streaming_protocols_wire_audit_trace(self):
+        """Anthropic /v1/messages, OpenAI /v1/responses, and OpenAI /v1/chat/completions
+        streaming paths must all pass audit=usage_ctx to recover_leaked_tool_calls."""
+        with open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn(
+            "iter_inner_sse(upstream, holder=holder),\n"
+            "                            allowed_names=_tool_names_from_payload(chat_req), audit=usage_ctx)",
+            src,
+        )
+        self.assertIn(
+            "iter_inner_sse(cur, holder=holder),\n"
+            "                                        allowed_names=_tool_names_from_payload(chat_req), audit=usage_ctx)",
+            src,
+        )
+        self.assertIn(
+            "iter_inner_sse(cur, holder=holder, chat_display=True),\n"
+            "                                        allowed_names=_tool_names_from_payload(payload), audit=usage_ctx)",
+            src,
+        )
+        self.assertIn("_capture_chat_obj_trace(obj, round_trace)", src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

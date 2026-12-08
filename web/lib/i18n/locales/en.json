@@ -811,6 +811,7 @@
     "agentSwitchCacheHint": "Account failover occurred on this turn; upstream prompt cache is per-account, reducing cache hit rate.",
     "agentOutputSummary": "Agent Output & Tool Calls",
     "agentThinkingChars": "thinking {n} chars",
+    "agentThinkingTokens": "thinking {n} tokens",
     "agentContentChars": "content {n} chars",
     "agentToolsCalled": "{n} tool call(s):",
     "agentTimelineTitle": "Routing & Account Failover Timeline",

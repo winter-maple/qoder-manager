@@ -675,7 +675,7 @@ export default function LogsPage() {
                         T×{l.trace?.tool_call_count}
                       </Badge>
                     )}
-                    {(l.trace?.output_reasoning_chars ?? 0) > 0 && (
+                    {((l.trace?.output_reasoning_chars ?? 0) > 0 || (l.trace?.reasoning_tokens ?? 0) > 0) && (
                       <Badge variant="secondary" className="rounded-full bg-violet-500/15 px-1.5 py-0 text-[10px] text-violet-400">
                         {t('logs.agentThinkingShort')}
                       </Badge>

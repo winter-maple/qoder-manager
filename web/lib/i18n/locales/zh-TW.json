@@ -784,6 +784,7 @@
     "agentSwitchCacheHint": "本輪發生過換號重試，上游前綴快取隨帳號隔離，因此本輪快取命中偏低。",
     "agentOutputSummary": "Agent 輸出與工具呼叫",
     "agentThinkingChars": "思考 {n} 字",
+    "agentThinkingTokens": "思考 {n} tokens",
     "agentContentChars": "正文 {n} 字",
     "agentToolsCalled": "共觸發 {n} 次工具呼叫：",
     "agentTimelineTitle": "選號 / 換號與重試時間線",

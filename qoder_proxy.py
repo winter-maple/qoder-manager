@@ -1077,8 +1077,9 @@ def _capture_chat_obj_trace(chat_obj, audit):
             len(str(p.get("text") or "")) for p in content if isinstance(p, dict)
         )
     reasoning = msg.get("reasoning_content")
-    if isinstance(reasoning, str) and reasoning:
-        audit["output_reasoning_chars"] = len(reasoning)
+    if not isinstance(reasoning, str) or not reasoning:
+        reasoning = msg.get("reasoning")
+    audit["output_reasoning_chars"] = len(reasoning) if isinstance(reasoning, str) else 0
     tcs = msg.get("tool_calls") or []
     tnames = []
     tc_cnt = 0
@@ -1092,10 +1093,13 @@ def _capture_chat_obj_trace(chat_obj, audit):
                 tc_cnt += 1
                 if nm not in tnames and len(tnames) < 20:
                     tnames.append(nm)
+    audit["output_has_tool_call"] = bool(tc_cnt > 0)
     if tc_cnt > 0:
-        audit["output_has_tool_call"] = True
         audit["tool_call_count"] = tc_cnt
         audit["tool_names"] = tnames
+    else:
+        audit.pop("tool_call_count", None)
+        audit.pop("tool_names", None)
     if ch.get("finish_reason"):
         audit["output_finish_reason"] = str(ch["finish_reason"])
 
@@ -7746,8 +7750,12 @@ def _sse_guard_empty_tool_turn(frames, allowed_names=None, audit=None):
                          output_has_tool_call=bool(has_call), output_finish_reason=finish or "eof")
             if tool_call_count > 0:
                 audit["tool_call_count"] = tool_call_count
+            else:
+                audit.pop("tool_call_count", None)
             if tool_names:
                 audit["tool_names"] = list(tool_names)
+            else:
+                audit.pop("tool_names", None)
             if enforce:
                 audit["output_code_without_tools"] = bool(not has_call and content_prefix.lstrip().startswith(chr(96)*3))
         if not enforce:
@@ -7778,6 +7786,8 @@ def _sse_guard_empty_tool_turn(frames, allowed_names=None, audit=None):
                     if isinstance(content, list):
                         visible = visible or any(isinstance(v, dict) and bool(str(v.get("text") or "").strip()) for v in content)
                     reasoning = delta.get("reasoning_content")
+                    if not isinstance(reasoning, str) or not reasoning:
+                        reasoning = delta.get("reasoning")
                     if isinstance(reasoning, str):
                         reasoning_chars += len(reasoning)
                     for tc in delta.get("tool_calls") or []:
@@ -16028,7 +16038,7 @@ class Handler(BaseHTTPRequestHandler):
                     inner = iter(sse_with_heartbeat(
                         recover_leaked_tool_calls(
                             iter_inner_sse(upstream, holder=holder),
-                            allowed_names=_tool_names_from_payload(chat_req)),
+                            allowed_names=_tool_names_from_payload(chat_req), audit=usage_ctx),
                         self._sse_write,
                         **({"on_cancel": _an_abort} if callable(_an_abort) else {})))
                     first_line = _peek_or_none(inner)
@@ -16437,6 +16447,12 @@ class Handler(BaseHTTPRequestHandler):
             _u = obj.get("usage") or {}
             if _u:
                 try:
+                    round_trace = dict(usage_ctx)
+                    round_trace["protocol"] = (
+                        "openai_responses" if is_responses
+                        else ("anthropic" if web_request else "openai_chat")
+                    )
+                    _capture_chat_obj_trace(obj, round_trace)
                     record_usage(model, _u, stream=want_stream,
                                  elapsed_ms=int((time.time() - _round_t0) * 1000),
                                  account=account.uid if account else None,
@@ -16444,7 +16460,7 @@ class Handler(BaseHTTPRequestHandler):
                                  effort_requested=usage_ctx.get("effort_requested"),
                                  key_id=self._key_id_for_usage(),
                                  realm_reason=usage_ctx.get("realm_reason", ""),
-                                 session_trace=usage_ctx)
+                                 session_trace=round_trace)
                 except Exception as exc:
                     log("web tools: record_usage failed: %s" % exc,
                         level="WARN", tag="webtools")
@@ -16723,7 +16739,7 @@ class Handler(BaseHTTPRequestHandler):
                                 sse_with_heartbeat(
                                     recover_leaked_tool_calls(
                                         iter_inner_sse(cur, holder=holder),
-                                        allowed_names=_tool_names_from_payload(chat_req)),
+                                        allowed_names=_tool_names_from_payload(chat_req), audit=usage_ctx),
                                     self._sse_write,
                                     **({"on_cancel": _resp_abort} if callable(_resp_abort) else {}))))
                             first_line = _peek_or_none(inner)

@@ -727,6 +727,7 @@ def _load_usage_rows(px):
                     )
                     out_reason_chars = _safe_int(raw.get("output_reasoning_chars"), 0)
                     out_content_chars = _safe_int(raw.get("output_content_chars"), 0)
+                    reason_tok = _safe_int(raw.get("reasoning_tokens"), 0)
                     rows.append({
                         "id": idx,
                         "ts": ts,
@@ -768,6 +769,7 @@ def _load_usage_rows(px):
                         "output_has_tool_call": bool(raw.get("output_has_tool_call") or tool_call_cnt > 0),
                         "output_content_chars": max(0, out_content_chars),
                         "output_reasoning_chars": max(0, out_reason_chars),
+                        "reasoning_tokens": max(0, reason_tok),
                         "output_finish_reason": str(raw.get("output_finish_reason") or ""),
                     })
         except OSError:
@@ -2385,13 +2387,16 @@ def _build_logs_page(px, query):
     hit_all = miss_all = hit_sw = miss_sw = hit_st = miss_st = 0
     sw_cnt = tool_cnt = think_cnt = 0
     ttft_sum = ttft_n = 0
+    def _has_thinking(row):
+        return (row.get("output_reasoning_chars") or 0) > 0 or (row.get("reasoning_tokens") or 0) > 0
+
     for r in base_filtered:
         sw = int(r.get("account_switches") or 0) > 0
         if sw:
             sw_cnt += 1
         if r.get("output_has_tool_call"):
             tool_cnt += 1
-        if (r.get("output_reasoning_chars") or 0) > 0:
+        if _has_thinking(r):
             think_cnt += 1
         if r.get("first_token_ms") is not None and r["first_token_ms"] > 0:
             ttft_sum += int(r["first_token_ms"])
@@ -2428,7 +2433,7 @@ def _build_logs_page(px, query):
     elif trace_filter == "switched":
         filtered = [r for r in base_filtered if (r.get("account_switches") or 0) > 0]
     elif trace_filter == "thinking":
-        filtered = [r for r in base_filtered if (r.get("output_reasoning_chars") or 0) > 0]
+        filtered = [r for r in base_filtered if _has_thinking(r)]
     else:
         filtered = base_filtered
 
@@ -2480,6 +2485,7 @@ def _build_logs_page(px, query):
                 "output_has_tool_call": bool(r.get("output_has_tool_call")),
                 "output_content_chars": int(r.get("output_content_chars") or 0),
                 "output_reasoning_chars": int(r.get("output_reasoning_chars") or 0),
+                "reasoning_tokens": int(r.get("reasoning_tokens") or 0),
                 "output_finish_reason": r.get("output_finish_reason") or None,
                 "gen_ms": r.get("gen_ms"),
             },

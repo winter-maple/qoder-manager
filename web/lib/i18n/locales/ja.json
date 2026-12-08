@@ -784,6 +784,7 @@
     "agentSwitchCacheHint": "このターンでアカウント切替が発生したため、アカウント別プレフィックスキャッシュのヒット率が低下しています。",
     "agentOutputSummary": "Agent 出力・ツール呼び出し",
     "agentThinkingChars": "思考 {n} 文字",
+    "agentThinkingTokens": "思考 {n} tokens",
     "agentContentChars": "本文 {n} 文字",
     "agentToolsCalled": "ツール呼び出し {n} 回：",
     "agentTimelineTitle": "アカウント選択・切替タイムライン",

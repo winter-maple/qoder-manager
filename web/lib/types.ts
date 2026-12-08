@@ -798,6 +798,7 @@ export interface AgentTrace {
   output_has_tool_call: boolean;
   output_content_chars: number;
   output_reasoning_chars: number;
+  reasoning_tokens?: number;
   output_finish_reason?: string | null;
   gen_ms?: number | null;
 }

@@ -248,10 +248,10 @@ check("泄漏回归 · issue#11（[工具结果] 回声块）-> 事件流里无�
 _out8 = _run_new_entry(_split_frames(_FULL8), {"terminal"})
 check("泄漏回归 · issue#8（完整 marker+数组）-> 还原为 Anthropic tool_use，且无标记",
       _M not in _out8 and "\"type\": \"tool_use\"" in _out8)
-check("管线逐字一致（顺序 + allowed_names 取 chat_req）——静态钉住",
+check("管线逐字一致（顺序 + allowed_names 取 chat_req + audit 追踪）——静态钉住",
       "sse_with_heartbeat(" in _src
       and "recover_leaked_tool_calls(" in _src
-      and "allowed_names=_tool_names_from_payload(chat_req))," in _src)
+      and "allowed_names=_tool_names_from_payload(chat_req), audit=usage_ctx)," in _src)
 
 print()
 print("SUMMARY: TOTAL %d checks, %d passed, %d skipped"
