@@ -7,6 +7,15 @@
 - **v1.0.0** 起作为 **Qoder Manager** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.107`；下方保留历史内核演进记录以供追溯。
 
+## v1.1.2 — 修复用量统计页「当前并发」上限未同步面板单账号并发配置的问题（2026-12-08）
+
+### 修复
+
+- **实时并发容量与在途占用统计修复**：
+  - `qoder_wb_compat.py` 的 `GET /api/stats/realtime` 此前在流量守卫开启时硬编码按每号 `1` 槽计算 `capacity`（忽略了面板热配置的「单账号并发上限」），导致即使将单账号并发上限设为 `8`，1 个健康号仍显示「上限 1」。
+  - 新增 `_effective_per_account_limit()`、`_account_inflight_count()` 与 `_is_account_guarded()`，改为按 `健康账号数 × 当前生效单账号并发上限` 计算总容量（并自动叠加自适应节流档位；流量守卫关闭或存在未加闸门健康号时显示「不限」），同时补齐 `per_account_limit`、`busy_accounts`、`full_accounts`、`sticky`、账号级 `in_flight` 及 `Cache-Control: no-store`。
+  - 在 `tests/_test_round2_concurrency_fixes.py` 补充 `#16g`–`#16i` 回归断言覆盖多号、单号与守卫关闭三种场景。
+
 ## v1.1.1 — 修复日志页 Agent 洞察条点击 0 条分面后隐藏的问题（2026-12-08）
 
 ### 修复

@@ -23,8 +23,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("qoder2api All-in-One Windows Installer (Bundled Python Runtime)")]
 [assembly: AssemblyCompany("qoder2api")]
 [assembly: AssemblyProduct("qoder2api")]
-[assembly: AssemblyVersion("1.1.1.0")]
-[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyVersion("1.1.2.0")]
+[assembly: AssemblyFileVersion("1.1.2.0")]
 
 namespace qoder2apiSetup
 {
@@ -160,14 +160,14 @@ namespace qoder2apiSetup
                     object[] attrs = Assembly.GetExecutingAssembly().GetCustomAttributes(typeof(AssemblyFileVersionAttribute), false);
                     if (attrs != null && attrs.Length > 0)
                     {
-                        string v = ((AssemblyFileVersionAttribute)attrs[0]).Version ?? "1.1.1.0";
+                        string v = ((AssemblyFileVersionAttribute)attrs[0]).Version ?? "1.1.2.0";
                         if (v.EndsWith(".0", StringComparison.Ordinal) && v.Split('.').Length == 4)
                             return v.Substring(0, v.Length - 2);
                         return v;
                     }
                 }
                 catch { }
-                return "1.1.1";
+                return "1.1.2";
             }
         }
 
