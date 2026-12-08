@@ -8,7 +8,6 @@ import {
   KeyRound,
   Boxes,
   ScrollText,
-  Terminal,
   TrendingUp,
   Settings,
   PlusCircle,
@@ -599,12 +598,6 @@ export function ManagementBar() {
       title: t('nav.logs'),
       icon: <ScrollText {...IconOptions} />,
       href: '/logs',
-      groupKey: 'governance',
-    },
-    {
-      title: t('nav.agents'),
-      icon: <Terminal {...IconOptions} />,
-      href: '/agents',
       groupKey: 'governance',
     },
     {

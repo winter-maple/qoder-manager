@@ -20,7 +20,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *  # noqa: F401,F403
 
 P, A = bootstrap()
-import qoder_agents as AG
 import qoder_routing as R
 import qoder_settings as S
 import qoder_tasks as T
@@ -33,7 +32,6 @@ declare_suite(__file__, [
     "qoder_accounts.py",
     "qoder_routing.py",
     "qoder_tasks.py",
-    "qoder_agents.py",
     ".github/workflows/release.yml",
     "allow-firewall.bat",
     "start-qoder-proxy.bat",
@@ -276,14 +274,9 @@ try:
 finally:
     shutil.rmtree(_tmp_h7b, ignore_errors=True)
 
-# ================================================================ H-08 Loopback proxy-header & SSRF
-print("[H-08] Direct loopback guard rejects forwarded requests; agent fetch_models uses local catalog")
+# ================================================================ H-08 Loopback proxy-header guard
+print("[H-08] Direct loopback guard rejects forwarded requests")
 for _hdr in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "CF-Connecting-IP"):
-    _h_ag = _MiniHandler(body={"client": "claude-code", "base_url": "http://127.0.0.1:8790", "api_key": "k"},
-                         client_ip="127.0.0.1", headers={_hdr: "203.0.113.5"})
-    W.handle_api(P, _h_ag, "POST", "/api/agents/apply", {})
-    check("H-08a /api/agents/apply rejects %s on loopback" % _hdr, _h_ag.status == 403, _h_ag.status)
-
     _h_imp = _MiniHandler(body={}, client_ip="127.0.0.1", headers={_hdr: ""})
     W.handle_api(P, _h_imp, "POST", "/api/accounts/import-desktop", {})
     check("H-08b /api/accounts/import-desktop rejects %s (even empty) on loopback" % _hdr,
@@ -292,30 +285,6 @@ for _hdr in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "CF-Connecting-IP"):
 _h_imp_rem = _MiniHandler(body={}, client_ip="192.168.1.50")
 W.handle_api(P, _h_imp_rem, "POST", "/api/accounts/import-desktop", {})
 check("H-08c /api/accounts/import-desktop rejects remote IP", _h_imp_rem.status == 403, _h_imp_rem.status)
-
-# Verify /api/agents/apply fetch_models=True does NOT make outbound HTTP requests
-_tmp_h8 = tempfile.mkdtemp(prefix="qd-b1-h8-")
-_orig_acc_dir = P.ACCOUNTS_DIR
-_orig_api_key = P.API_KEY
-_orig_net_auth = P.NETWORK_AUTH_REQUIRED
-try:
-    P.ACCOUNTS_DIR = _tmp_h8
-    P.API_KEY = ""
-    P.NETWORK_AUTH_REQUIRED = False
-    with mock.patch.object(AG, "fetch_models_from_gateway", side_effect=AssertionError("must not call outbound HTTP")), \
-         mock.patch.object(AG, "integrate", return_value={"ok": True, "client": "claude-code"}) as _m_int, \
-         mock.patch.object(P, "gateway_models_for_agents", return_value={"models": [{"id": "Qwen3.8-Max"}]}):
-        _h_apply = _MiniHandler(
-            body={"client": "claude-code", "base_url": "http://169.254.169.254", "api_key": "", "fetch_models": True},
-            client_ip="127.0.0.1",
-        )
-        W.handle_api(P, _h_apply, "POST", "/api/agents/apply", {})
-    check("H-08d /api/agents/apply fetch_models=True resolves locally without outbound SSRF",
-          _h_apply.status == 200 and _m_int.called and _m_int.call_args.kwargs.get("models") == [{"id": "Qwen3.8-Max"}],
-          (_h_apply.status, _m_int.call_args if _m_int.called else None))
-finally:
-    P.ACCOUNTS_DIR, P.API_KEY, P.NETWORK_AUTH_REQUIRED = _orig_acc_dir, _orig_api_key, _orig_net_auth
-    shutil.rmtree(_tmp_h8, ignore_errors=True)
 
 # Verify Handler._client_is_direct_loopback blocks proxy forwarding headers on legacy routes
 _h_dir_ok = types.SimpleNamespace(client_address=("127.0.0.1", 50000), headers={"Host": "127.0.0.1:8790"})
@@ -327,52 +296,6 @@ _h_dir_fwd._has_proxy_forward_headers = lambda: P.Handler._has_proxy_forward_hea
 check("H-08g Handler._client_is_direct_loopback allows direct 127.0.0.1 and rejects X-Forwarded-For",
       P.Handler._client_is_direct_loopback(_h_dir_ok) is True
       and P.Handler._client_is_direct_loopback(_h_dir_fwd) is False)
-
-# Verify gateway_models_for_agents_for_key enforces API key auth when auth_required() is True
-_tmp_h8k = tempfile.mkdtemp(prefix="qd-b1-h8k-")
-_orig_acc_dir, _orig_api_key, _orig_net_auth = P.ACCOUNTS_DIR, P.API_KEY, P.NETWORK_AUTH_REQUIRED
-try:
-    P.ACCOUNTS_DIR = _tmp_h8k
-    P.API_KEY = ""
-    P.NETWORK_AUTH_REQUIRED = True
-    S.set_api_keys(_tmp_h8k, [{"id": "k1", "name": "QwenOnly", "key": "qd-qwen-only-key",
-                               "realm": "intl", "enabled": True, "models": ["qwen*"]}])
-    _bad_key_err = ""
-    try:
-        P.gateway_models_for_agents_for_key("wrong-key")
-    except AG.AgentConfigError as exc:
-        _bad_key_err = str(exc)
-    with mock.patch.object(P, "gateway_models_for_agents", return_value={"models": [
-        {"id": "Qwen3.8-Max"}, {"id": "DeepSeek-V4-Pro"},
-    ]}):
-        _filtered_models = P.gateway_models_for_agents_for_key("qd-qwen-only-key")
-    check("H-08h gateway_models_for_agents_for_key rejects wrong key (401) and filters by key whitelist",
-          "401" in _bad_key_err and [m["id"] for m in _filtered_models] == ["Qwen3.8-Max"],
-          (_bad_key_err, _filtered_models))
-finally:
-    P.ACCOUNTS_DIR, P.API_KEY, P.NETWORK_AUTH_REQUIRED = _orig_acc_dir, _orig_api_key, _orig_net_auth
-    shutil.rmtree(_tmp_h8k, ignore_errors=True)
-
-# Verify fetch_models_from_gateway blocks redirects and >2MB payloads
-_redir_err = ""
-try:
-    AG._NoRedirectHandler().redirect_request(None, None, 302, "Found", {}, "http://169.254.169.254/")
-except AG.AgentConfigError as exc:
-    _redir_err = str(exc)
-check("H-08e fetch_models_from_gateway redirect handler blocks redirects", "redirect" in _redir_err.lower(), _redir_err)
-
-class _OversizeResp:
-    def __enter__(self): return self
-    def __exit__(self, *a): return False
-    def read(self, n=-1): return b"x" * (AG._MAX_GATEWAY_MODELS_BYTES + 1)
-
-_size_err = ""
-with mock.patch.object(AG.urllib.request, "build_opener", return_value=types.SimpleNamespace(open=lambda req, timeout=10: _OversizeResp())):
-    try:
-        AG.fetch_models_from_gateway("http://127.0.0.1:8790", "k")
-    except AG.AgentConfigError as exc:
-        _size_err = str(exc)
-check("H-08f fetch_models_from_gateway enforces 2 MB cap", "2 mb" in _size_err.lower(), _size_err)
 
 # ================================================================ H-09 RESERVED_ACCOUNT_UIDS
 print("[H-09] RESERVED_ACCOUNT_UIDS blocks active system files and Windows reserved device names")

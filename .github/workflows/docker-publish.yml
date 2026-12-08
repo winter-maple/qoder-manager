@@ -59,7 +59,7 @@ jobs:
           # 1) 应用模块必须都在镜像里（用源码里的 import 反查，防「新增文件忘了 COPY」）
           docker run --rm --entrypoint sh "$IMG" -c 'cd /app && for m in $(grep -hoE "^import (qoder_[a-z_]+)" *.py | awk "{print \$2}" | sort -u); do test -f "/app/$m.py" || { echo "MISSING: $m.py"; exit 1; }; done; echo "all app modules present"'
           # 2) 关键模块可导入，且应用代码归 root 只读、运行时进程降权为 appuser (UID 1000)
-          docker run --rm --entrypoint python "$IMG" -c "import qoder_proxy, qoder_anthropic, qoder_cache, qoder_images, qoder_agents, qoder_routing, qoder_admin, qoder_logpaths; assert len(qoder_agents.CLIENTS) >= 31; assert qoder_agents.template('aider', 'http://127.0.0.1:8790')['files']; assert qoder_images.status()['codec_available']; print('imports and image codec ok')"
+          docker run --rm --entrypoint python "$IMG" -c "import qoder_proxy, qoder_anthropic, qoder_cache, qoder_images, qoder_routing, qoder_admin, qoder_logpaths; assert qoder_images.status()['codec_available']; print('imports and image codec ok')"
           docker run --rm "$IMG" python -c "import os; assert os.getuid() == 1000, os.getuid(); assert os.stat('/app/qoder_proxy.py').st_uid == 0; print('privilege drop & read-only code ownership ok')"
           # 3) 挂载全新宿主机目录（root:root）验证权限对齐、启动探活与 PID 1 SIGTERM 退出
           SMOKE_DIR="$(mktemp -d)"

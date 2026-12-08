@@ -15,7 +15,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import ROOT, bootstrap, check, declare_suite, finish
 
 P, A = bootstrap()
-import qoder_agents as AG          # noqa: E402
 import qoder_catalog as CAT        # noqa: E402
 import qoder_external_web as EW    # noqa: E402
 import qoder_fingerprint as FP     # noqa: E402
@@ -33,7 +32,6 @@ declare_suite(__file__, [
     "qoder_webtools.py",
     "qoder_external_web.py",
     "qoder_sign.py",
-    "qoder_agents.py",
     "qoder_catalog.py",
     "Dockerfile",
     "README.md",
@@ -142,8 +140,8 @@ check("core modules wire through qoder_net_policy and Dockerfile copies qoder_ne
       and "qoder_net_policy.py" in open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8").read())
 
 
-# ================================================================ 3) qoder_sign, qoder_agents, qoder_catalog, README
-print("[3] qoder_sign DPAPI/CosySessionCache, qoder_agents CLI/0o600, qoder_catalog paren fallback, README")
+# ================================================================ 3) qoder_sign, qoder_catalog, README
+print("[3] qoder_sign DPAPI/CosySessionCache, qoder_catalog paren fallback, README")
 _sign_src = open(os.path.join(ROOT, "qoder_sign.py"), encoding="utf-8").read()
 check("qoder_sign uses WinDLL('crypt32', use_last_error=True) for both protect and unprotect",
       _sign_src.count('WinDLL("crypt32", use_last_error=True)') == 2
@@ -170,28 +168,6 @@ finally:
     FP.set_install_salt(_orig_salt)
 check("CosySessionCache invalidates on org_id, user_type, and install_salt change even with same access_token",
       _s1 is _s2 and _s3 is not _s1 and _s4 is not _s3 and _s5 is not _s4)
-
-# qoder_agents CLI flag parsing with --no-models before other options
-_captured = {}
-def _fake_plan(cid, burl, akey, model=None, models=None):
-    _captured.update(client=cid, base_url=burl, api_key=akey, model=model, models=models)
-    return {"files": []}
-
-with mock.patch.object(AG, "plan", side_effect=_fake_plan), \
-     mock.patch.object(AG, "fetch_models_from_gateway", side_effect=AssertionError("must not fetch with --no-models")):
-    _rc_ag = AG.main(["plan", "--no-models", "--client", "aider", "--base-url", "http://127.0.0.1:8790", "--key", "sk-test", "--model", "Qwen3.8-Max"])
-check("qoder_agents.main parses --no-models before key-value flags without shifting args",
-      _rc_ag == 0
-      and _captured.get("client") == "aider"
-      and _captured.get("base_url") == "http://127.0.0.1:8790"
-      and _captured.get("api_key") == "sk-test"
-      and _captured.get("model") == "Qwen3.8-Max"
-      and _captured.get("models") == [],
-      (_rc_ag, _captured))
-
-_ag_src = open(os.path.join(ROOT, "qoder_agents.py"), encoding="utf-8").read()
-check("qoder_agents._atomic_write_bytes enforces 0o600 on POSIX and drops zip(argv[1::2], argv[2::2])",
-      "os.chmod(tmp, 0o600)" in _ag_src and "argv[1::2]" not in _ag_src)
 
 # qoder_catalog parenthetical display fallback
 _expect_key = CAT.resolve_upstream_key("Qwen3.8-Max")

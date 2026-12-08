@@ -39,7 +39,7 @@ function check(name, got, want) {
 /** 测试用的假翻译：只认下面这张表，认不出就把键原样返回（于是漏翻译会显形） */
 const STUB = {
   'nav.dashboard': '总览', 'nav.accounts': '账号', 'nav.tasks': '任务', 'nav.keys': '密钥',
-  'nav.agents': '智能体', 'nav.models': '模型', 'nav.playground': '测试台',
+  'nav.models': '模型', 'nav.playground': '测试台',
   'nav.stats': '统计', 'nav.logs': '日志', 'nav.settings': '设置',
   'nav.groupOverview': '总览', 'nav.groupOps': '运营', 'nav.groupGovernance': '治理',
   'settings.tabUpstream': '上游配置', 'settings.tabModels': '模型映射', 'settings.tabAlerts': '告警通知',
@@ -85,10 +85,10 @@ check(
 // 剩下的是「只在底栏里出现、任何零依赖模块里都没有」的页面。这里写死它们，
 // 是为了让「多出来的那一项」变成失败；它们与底栏是否一致由 Python 守卫比对
 // （那边能从 ManagementBar.tsx 里解析出真实的 dockItems）。
-const DOCK_ONLY = ['/dashboard', '/keys', '/agents', '/stats', '/logs', '/settings'];
+const DOCK_ONLY = ['/dashboard', '/keys', '/stats', '/logs', '/settings'];
 
 check(
-  '不在 section-nav / settings-tabs 里的项，正好是那 6 个底栏专属页',
+  '不在 section-nav / settings-tabs 里的项，正好是那 5 个底栏专属页',
   NAV_COMMANDS.map((c) => c.href)
     .filter((h) => !SECTIONS.some((s) => SECTION_NAV[s].some((i) => i.href === h))
                 && !SETTINGS_TABS.some((tab) => settingsTabHref(tab) === h))

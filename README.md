@@ -22,7 +22,7 @@
 
 ## 核心特性
 
-- **现代化暗黑控制台（Next.js 15 + React 19）**：提供仪表盘、账号池、API 密钥、模型目录、用量统计、请求流水、实时流式测试台（Playground）、定时任务与智能体配置，支持 5 种语言切换（简中 / 繁中 / English / 日本語 / 한국어）与 `Ctrl+K` 命令面板；前端静态导出后由 Python 网关直接托管，无需常驻 Node 进程。
+- **现代化暗黑控制台（Next.js 15 + React 19）**：提供仪表盘、账号池、API 密钥、模型目录、用量统计、请求流水、实时流式测试台（Playground）与定时任务，支持 5 种语言切换（简中 / 繁中 / English / 日本語 / 한국어）与 `Ctrl+K` 命令面板；前端静态导出后由 Python 网关直接托管，无需常驻 Node 进程。
 - **Windows 原生桌面客户端（`qoder2api.exe`）**：基于系统 Edge WebView2 + 系统托盘的轻量原生壳，支持单实例防重开、托盘驻留、开机自启与一键切换直连 / 系统代理网络模式；Release 页直接提供开箱即用的便携 ZIP 包，源码编译也仅依赖系统内置 `.NET Framework 4.x`。
 - **三种主流 API 协议**：原生支持 OpenAI Chat Completions（`/v1/chat/completions`）、Responses API（`/v1/responses`，适配 Codex CLI）、Anthropic Messages（`/v1/messages`，适配 Claude Code），完整覆盖流式思考、多模态图片与工具调用。
 - **双区多账号池与智能路由**：国内版（CN）/ 国际版（INTL）独立账号池、出口代理与官方动态模型目录，按模型自动选区；支持账号轮询、会话亲和、故障冷却换号，以及 OAuth 授权、PAT 导入与本机官方客户端凭证扫描。
@@ -106,7 +106,7 @@ curl http://127.0.0.1:8790/v1/chat/completions \
   -d '{"model": "Qwen3.8-Flash", "messages": [{"role": "user", "content": "你好"}]}'
 ```
 
-控制台「智能体配置」覆盖 **31 个热门客户端 / Harness**，其中 **13 类支持自动写入配置与一键还原**：Claude Code、Codex CLI、OpenCode、DSH、Crush、Aider、Continue、Pi、Factory Droid、GitHub Copilot CLI、OpenHands CLI、Kilo CLI、Mistral Vibe。详见 [客户端接入](docs/clients.md)。
+更多客户端接入示例（OpenAI / Codex Responses / Claude Code Anthropic Messages）详见 [客户端接入](docs/clients.md)。
 
 ## 文档索引
 
@@ -116,7 +116,7 @@ curl http://127.0.0.1:8790/v1/chat/completions \
 | [部署指南](docs/deployment.md) | 本机 / 局域网 / Docker 部署、防火墙、出口代理与升级 |
 | [配置参考](docs/configuration.md) | 命令行参数、环境变量、API Key、模型闸门与限额护栏 |
 | [账号与签到](docs/accounts.md) | 添加账号、凭证生命周期、10:00 签到周期与定时调度 |
-| [客户端接入](docs/clients.md) | 三种协议接入示例与智能体一键配置 |
+| [客户端接入](docs/clients.md) | OpenAI / Codex Responses / Claude Code 三种协议接入示例 |
 | [模型目录](docs/models.md) | 模型来源、命名、双区路由、峰谷价与思考档位 |
 | [接口参考](docs/api.md) | HTTP 端点与鉴权方式 |
 | [故障排查](docs/troubleshooting.md) | 常见问题、诊断脚本与已知限制 |

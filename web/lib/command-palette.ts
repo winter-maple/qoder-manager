@@ -95,8 +95,6 @@ export const NAV_COMMANDS: readonly NavSeed[] = [
    keywords: 'stats statistics usage realtime rpm 统计 用量 实时 并发'},
   {href: '/logs', labelKey: 'nav.logs', groupKey: 'nav.groupGovernance',
    keywords: 'logs log request 日志 请求流水'},
-  {href: '/agents', labelKey: 'nav.agents', groupKey: 'nav.groupGovernance',
-   keywords: 'agents cli claude codex opencode 智能体 客户端 一键配置'},
   {href: '/settings', labelKey: 'nav.settings', groupKey: 'nav.groupGovernance',
    keywords: 'settings config 设置 配置'},
   {href: '/settings/upstream', labelKey: 'settings.tabUpstream', groupKey: 'nav.settings',

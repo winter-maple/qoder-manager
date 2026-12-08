@@ -4,7 +4,6 @@
 - [OpenAI 兼容客户端](#openai-兼容客户端)
 - [Codex CLI（Responses API）](#codex-cliresponses-api)
 - [Claude Code（Anthropic Messages）](#claude-codeanthropic-messages)
-- [智能体一键配置](#智能体一键配置)
 
 ## 通用参数
 
@@ -48,7 +47,7 @@ Cherry Studio、Chatbox、NextChat、Kelivo 等客户端，按上面的通用参
 
 开启网关 Web 工具后，Responses 可代跑 `web_search` / `web_fetch`。Codex remote compaction（`compaction_trigger`）仍记一条 WARNING 后按普通请求继续，长会话可能撞上下文窗口。
 
-最简单的方式是用下面的[智能体一键配置](#智能体一键配置)。手动配置的话，在 `~/.codex/config.toml` 里加一个 provider：
+在 `~/.codex/config.toml` 里加一个 provider：
 
 ```toml
 model_provider = "qoder-proxy"
@@ -91,53 +90,6 @@ export ANTHROPIC_MODEL="Qwen3.8-Max"
 每次模型推理中，思考兼容块先于正文或工具块；托管 Web 工具会拼接多次推理，因此后续思考块可能排在之前的正文和工具结果之后。普通 SSE 在关闭思考块前发空 `signature_delta`；正文或工具块开始后，迟到的思考片段不再输出，不影响上游用量。用量见网关扩展 `usage.output_tokens_details.thinking_tokens`，旧字段 `reasoning_tokens` 仍可用。
 
 `messages` 里的 system 消息默认会原位改成 user 消息，让顶层 system 每一轮都保持不变，从而保证前缀缓存的命中率（`QD_ANTHROPIC_MSG_SYSTEM`）。
-
-## 智能体一键配置
-
-看板「智能体配置」页会检测本机装了哪些 AI 客户端，然后一键把它们的配置指向这个网关：
-
-| 客户端 | 写入的文件 | 协议 |
-|---|---|---|
-| Claude Code | `~/.claude/settings.json` | Anthropic Messages |
-| Codex CLI | `~/.codex/config.toml`、`~/.codex/auth.json` | Responses API |
-| OpenCode | `~/.config/opencode/opencode.json` | OpenAI 兼容 |
-| DSH (DeepSeek Harness) | `~/.dsh/settings.yaml`、`~/.dsh/.credentials.yaml` | OpenAI 兼容 |
-| Crush (Charm) | `~/.config/crush/crush.json` | OpenAI 兼容 |
-| Aider | `~/.aider.conf.yml` | OpenAI 兼容 |
-| Continue | `~/.continue/config.yaml` | OpenAI 兼容 |
-| Pi Coding Agent | `~/.pi/agent/models.json` | OpenAI 兼容 |
-| Factory Droid | `~/.factory/settings.json` | OpenAI 兼容 |
-| GitHub Copilot CLI | `~/.copilot/providers.json` | OpenAI 兼容 BYOK |
-| OpenHands CLI | `~/.openhands/agent_settings.json` | OpenAI 兼容 |
-| Kilo Code CLI | `~/.config/kilo/kilo.json`（已有 JSONC 选择原路径） | OpenAI 兼容 |
-| Mistral Vibe | `~/.vibe/config.toml`、`~/.vibe/.env` | OpenAI 兼容 |
-
-共 **31 个客户端，13 类自动适配**。Goose、Qwen Code、Cline、Roo Code、Kilo VS Code、Cursor、Windsurf、Trae、Zed、Junie、Augment、Cherry Studio、Chatbox、LobeChat、Open WebUI 等按官方能力提供检测/手动接入；Gemini CLI、Amp 等原生协议不冒充 OpenAI 兼容，也不写入其私有登录数据库。客户端版本变化可能需要按卡片中的官方文档调整。
-
-API Base URL、cURL、Chat Completions、Responses、Anthropic Messages 示例已统一迁移到「智能体配置」页。每个客户端的「占位符模板 / 接入指引」从空白临时环境构建，只包含 `YOUR_API_KEY`，不读取本机客户端配置或调用 Key reveal。只有用户点击「一键配置」才显式读取选定 Key 并写入客户端。
-
-检测只检查 PATH、约定配置目录、VS Code/Cursor/Windsurf 扩展目录及应用目录，不启动客户端、不读取系统凭据库。自动配置只面向网关所在机器；Docker/远程部署仍在客户端机器运行独立配置器。
-
-- **保留其他设置**：YAML/TOML 使用局部字段或受控块增量修改；JSON 进行字段级合并（可能重新格式化），其他 provider 保留；复杂 JSONC 不盲目重写。OpenCode 按官方 v1 格式生成 models 映射，而非数组。
-- **可以还原**：写入前会备份原文件（`accounts/agent-backups/`，每个文件保留最近 10 份）。点「还原」后，文件会逐字节恢复到接入前的样子，网关新建的文件也会被删除
-- **全部成功才生效**：如果一个客户端要写多个文件，其中任意一个失败，全部回滚
-- **自动填好模型表**：写入时会从网关拉取 `/v1/models`，顺便验证 Key 是否有效
-- **Key 只写在客户端的配置里**：网关这边只保存 Key 的 sha256 指纹
-- **只能改网关所在机器上的配置**：这个功能只接受本机（loopback）访问，远程打开看板或网关跑在容器里时不可用
-
-**客户端装在另一台机器上**（例如网关跑在 NAS 上）时，在客户端所在的机器上运行配置器 CLI：
-
-```bash
-# 获取配置器（公开只读端点，不需要面板密码）
-curl -fsSL http://<网关地址>:8790/agents/cli -o qoder_agents.py
-
-python qoder_agents.py list                                    # 列出本机已安装的客户端
-python qoder_agents.py apply --client dsh \
-    --base-url http://<网关地址>:8790 --key <API Key>          # 接入
-python qoder_agents.py restore --client dsh                    # 还原
-```
-
-`--client` 自动配置支持 `claude-code`、`codex`、`opencode`、`dsh`、`crush`、`aider`、`continue`、`pi`、`factory-droid`、`copilot-cli`、`openhands`、`kilo-cli`、`mistral-vibe`。其他目录项提供检测与手动指引。
 
 ### DSH：工具后没有继续工作的排查
 

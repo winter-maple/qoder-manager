@@ -108,13 +108,8 @@ const readWeb = (rel) => fs.readFileSync(path.join(WEB, rel), 'utf8');
   assert.ok(chatInput.includes('e.nativeEvent.isComposing || e.keyCode === 229'), 'AiChatInput guards IME composition Enter');
 }
 
-// 9. AgentsPage BASE_PATH + CopyButton showLabel + DialogBody; Settings split save; not-found spacing; 5 locales
+// 9. Settings split save; not-found spacing; 5 locales
 {
-  const agents = readWeb('app/(main)/agents/page.tsx');
-  assert.ok(agents.includes('`${window.location.origin}${BASE_PATH}`'), 'AgentsPage includes BASE_PATH in default baseUrl');
-  assert.ok(agents.includes('size="sm"') && agents.includes('showLabel'), 'AgentsPage CopyButton shows label');
-  assert.ok(!agents.includes('<DialogBody className="space-y-'), 'AgentsPage wraps inner div inside DialogBody');
-
   const settings = readWeb('app/(main)/settings/layout.tsx');
   assert.ok(settings.includes('async function saveBannedModels()'), 'Settings separates banned_models save');
   assert.ok(

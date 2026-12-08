@@ -231,15 +231,6 @@ SIGTERM 相同的收尾路径：`server_close()` → atexit（pid 文件清理�
 | GET | `/usage/timeseries` | 用量时间序列 |
 | GET | `/usage/daily` | 每日用量，`?days=7\|30&group=model\|realm\|key\|account` |
 
-### 智能体配置
-
-| 方法 | 路径 | 鉴权 | 说明 |
-|---|---|---|---|
-| GET | `/agents` | 面板 | 本机客户端检测结果与接入状态 |
-| GET | `/agents/models` | 面板 | 用于预填客户端配置的模型表 |
-| GET | `/agents/cli` | 公开 | 配置器 CLI 的源码，供远程机器下载 |
-| POST | `/agents/apply`、`/agents/restore` | 面板，且只接受本机访问 | 写入客户端配置 / 还原到接入前 |
-
 
 ## 用量洞察（参考 wb 的三项能力）
 

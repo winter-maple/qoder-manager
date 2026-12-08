@@ -1098,24 +1098,6 @@ export interface QoderDesktopCred {
   error?: string;
 }
 
-export interface QoderAgentItem {
-  id: string;
-  name: string;
-  category?: string;
-  protocol?: string;
-  installed?: boolean;
-  configured?: boolean;
-  auto_supported?: boolean;
-  supports_auto?: boolean;
-  config_path?: string;
-  backup_exists?: boolean;
-  has_backup?: boolean;
-  status?: string;
-  note?: string;
-  docs_hint?: string;
-  [key: string]: unknown;
-}
-
 export const qoderApi = {
   importPat: (pat: string, realm: Realm) =>
     post<{ok: boolean; uid: string; nickname: string; realm: Realm}>('/api/accounts/import-pat', {pat, realm}),
@@ -1175,16 +1157,6 @@ export const qoderApi = {
     post<Record<string, unknown>>('/api/scheduler/toggle', enabled === undefined ? {} : {enabled}),
   triggerScheduler: () =>
     post<{ok: boolean; message?: string; status?: Record<string, unknown>}>('/api/scheduler/trigger', {}),
-  agentsOverview: () =>
-    get<{clients?: QoderAgentItem[]; agents?: QoderAgentItem[]; loopback?: boolean; [key: string]: unknown}>('/api/agents'),
-  agentsModels: (realm?: Realm) =>
-    get<{models: string[]; realm: Realm}>('/api/agents/models', {realm}),
-  agentTemplate: (client: string, base_url: string, model = 'auto') =>
-    get<Record<string, unknown>>('/api/agents/template', {client, base_url, model}),
-  applyAgent: (body: {client: string; base_url: string; api_key: string; model?: string; fetch_models?: boolean}) =>
-    post<Record<string, unknown>>('/api/agents/apply', body),
-  restoreAgent: (client: string) =>
-    post<Record<string, unknown>>('/api/agents/restore', {client}),
   settings: () => get<Record<string, unknown>>('/api/qoder/settings'),
   saveSettings: (body: Record<string, unknown>) => post<Record<string, unknown>>('/api/qoder/settings', body),
   changePassword: (current: string, nextPassword: string) =>

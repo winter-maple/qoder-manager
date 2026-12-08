@@ -22,7 +22,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *  # noqa: F401,F403
 
 P, A = bootstrap()
-import qoder_agents as AG
 import qoder_anthropic as AN
 import qoder_anthropic_web as AW
 import qoder_catalog as CAT
@@ -43,7 +42,7 @@ declare_suite(__file__, [
     "qoder_settings.py", "qoder_http_pool.py", "qoder_traffic_guard.py",
     "qoder_logpaths.py", "qoder_proxy.py", "qoder_accounts.py",
     "qoder_routing.py", "qoder_scheduler.py", "qoder_tasks.py",
-    "qoder_pricing.py", "qoder_images.py", "qoder_agents.py",
+    "qoder_pricing.py", "qoder_images.py",
     "qoder_webtools.py", "qoder_anthropic.py", "qoder_anthropic_web.py",
     "qoder_web_response.py", "qoder_wb_compat.py",
 ])
@@ -561,7 +560,7 @@ try:
           (pr_o, pool_o.get("u-wrong-99"), os.listdir(d_oauth)))
 
     # =========================================================================
-    # 6. qoder_routing, qoder_scheduler, qoder_tasks, qoder_pricing, qoder_images, qoder_agents
+    # 6. qoder_routing, qoder_scheduler, qoder_tasks, qoder_pricing, qoder_images
     # =========================================================================
     print("[B2-6] routing, scheduler, tasks, pricing, images, agents")
     # Routing preview allow_refresh=False & lazy tier candidates
@@ -651,15 +650,6 @@ try:
     img_src = open(os.path.join(ROOT, "qoder_images.py"), encoding="utf-8").read()
     check("qoder_images does not mutate global warnings.filters via catch_warnings",
           "catch_warnings" not in img_src)
-
-    # qoder_agents atomic write uses mkstemp (no fixed .qagent.tmp) and has _STATE_LOCK
-    d_ag = os.path.join(TMP, "agents")
-    os.makedirs(d_ag, exist_ok=True)
-    ag_file = os.path.join(d_ag, "cfg.json")
-    AG._atomic_write_bytes(ag_file, b'{"ok":true}')
-    check("qoder_agents _atomic_write_bytes writes cleanly with no .tmp leftover and _STATE_LOCK exists",
-          open(ag_file, "rb").read() == b'{"ok":true}' and hasattr(AG, "_STATE_LOCK")
-          and not any(".tmp" in n for n in os.listdir(d_ag)))
 
     # =========================================================================
     # 7. qoder_webtools, qoder_anthropic, qoder_anthropic_web, qoder_web_response
@@ -862,7 +852,7 @@ try:
         _models_cache={}, _offline_models_cache={},
         _usage=P._empty_stats(), _empty_stats=P._empty_stats,
         qoder_accounts=A, qoder_activity=P.qoder_activity,
-        qoder_pricing=PR, qoder_settings=ST, qoder_catalog=CAT, qoder_agents=AG,
+        qoder_pricing=PR, qoder_settings=ST, qoder_catalog=CAT,
         configured_keys=lambda: ST.api_keys(d_wb),
         exclusive_realm=lambda m: "",
         fetch_models=lambda realm="cn", force=False: [],

@@ -15,8 +15,7 @@ Covers verified bugs fixed in the full-stack audit:
  10. /api/account-risk ignores manual force-cooling and exposes needs_review=True
  11. /api/accounts/refresh-credits & /credits honor realm and do not fake success on failure
  12. POST /api/keys validates short/duplicate custom_token
- 13. GET /api/agents/template returns HTTP 400 on invalid input
- 14. GET /api/qoder/settings exposes raw *_setting fields and blocks can_shutdown on forwarded requests
+ 13. GET /api/qoder/settings exposes raw *_setting fields and blocks can_shutdown on forwarded requests
  15. _load_usage_rows handles cached_reported=False, auto resolved cost, and CURRENT_REALM cache invalidation
  16. _build_model_catalog & /api/playground/models expose off effort, banned/disabled, and filter playground models
  17. _handle_playground_chat sends [DONE] and returns HTTP error JSON on first-chunk UpstreamStatus
@@ -256,7 +255,6 @@ try:
         qoder_pricing=PR,
         qoder_settings=ST,
         qoder_catalog=P.qoder_catalog,
-        qoder_agents=P.qoder_agents,
         configured_keys=lambda: ST.api_keys(ACC_DIR),
         runtime_settings_view=lambda: {
             "tool_echo_mode": "strict",
@@ -404,11 +402,6 @@ try:
     check("A19 POST /api/keys rejects short (<4) custom_token with 400 and duplicate with 409",
           h_short.status == 400 and h_ok.status == 200 and h_dup.status == 409,
           (h_short.status, h_ok.status, h_dup.status))
-
-    h_tpl = DummyHandler()
-    WB.handle_api(px, h_tpl, "GET", "/api/agents/template", {"client": ["no-such-client"], "base_url": ["bad-url"]})
-    check("A20 GET /api/agents/template returns HTTP 400 JSON on invalid client/url",
-          h_tpl.status == 400 and bool(h_tpl.payload.get("detail")), (h_tpl.status, h_tpl.payload))
 
     h_set = DummyHandler(headers={"X-Forwarded-For": "1.2.3.4"}, loopback=True)
     WB.handle_api(px, h_set, "GET", "/api/qoder/settings", {})

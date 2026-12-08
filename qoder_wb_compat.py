@@ -843,7 +843,7 @@ def should_serve_webui_get(px, handler, path):
     falling through to backend JSON/API routes.
 
     Disambiguates overlapping paths like `/accounts`, `/logs`, `/tasks`,
-    `/models`, `/settings`, `/agents`:
+    `/models`, `/settings`:
       - Browser HTML navigations carry `Accept: text/html` and no `X-Panel-Token`,
         or Next.js trailing-slash routes like `/accounts/`, `/settings/system/`.
       - Direct JSON/API fetches (curl/tests) carry `X-Panel-Token` or
@@ -867,9 +867,9 @@ def should_serve_webui_get(px, handler, path):
         return True
     # Overlapping top-level routes: serve HTML only for browser document navigations
     # or trailing-slash page routes (legacy APIs never use trailing slashes)
-    if p in ("/accounts/", "/tasks/", "/logs/", "/models/", "/agents/", "/settings/"):
+    if p in ("/accounts/", "/tasks/", "/logs/", "/models/", "/settings/"):
         return True
-    if p in ("/accounts", "/tasks", "/logs", "/models", "/agents", "/settings"):
+    if p in ("/accounts", "/tasks", "/logs", "/models", "/settings"):
         accept = (handler.headers.get("Accept") or "").lower()
         has_token_hdr = bool((handler.headers.get("X-Panel-Token") or "").strip())
         if "text/html" in accept and not has_token_hdr:
@@ -5046,69 +5046,7 @@ def _handle_api_inner(px, handler, method, path, query):
         })
         return True
 
-    # ── 10. Qoder Native Agents, Settings, Routing, Diagnostics ───────────
-    if path == "/api/agents" and method == "GET":
-        try:
-            data = px.qoder_agents.overview(px.ACCOUNTS_DIR)
-            data["loopback"] = handler._client_is_loopback()
-            handler._json(200, data)
-        except Exception as exc:
-            _detail_error(handler, 500, str(exc))
-        return True
-
-    if path == "/api/agents/models" and method == "GET":
-        qr = to_qoder_realm((query.get("realm") or [""])[0]) or px.CURRENT_REALM or "cn"
-        entries = px.fetch_models(realm=qr) or []
-        ids = []
-        seen = set()
-        for raw_mid, raw_meta in entries:
-            try:
-                entry = px.model_entry(raw_mid, raw_meta if isinstance(raw_meta, dict) else {}, realm=qr)
-                mid = str((entry or {}).get("id") or raw_mid).strip()
-            except Exception:
-                mid = str(raw_mid or "").strip()
-            if mid and mid.lower() not in seen:
-                seen.add(mid.lower())
-                ids.append(mid)
-        handler._json(200, {"models": ids, "realm": to_ui_realm(qr)})
-        return True
-
-    if path == "/api/agents/template" and method == "GET":
-        client = str((query.get("client") or [""])[0])
-        base_url = str((query.get("base_url") or ["http://127.0.0.1:%s" % getattr(px, "PORT", 8790)])[0])
-        model = str((query.get("model") or ["auto"])[0])
-        try:
-            handler._json(200, px.qoder_agents.template(client, base_url, model=model))
-        except Exception as exc:
-            _detail_error(handler, 400, str(exc))
-        return True
-
-    if path in ("/api/agents/apply", "/api/agents/restore") and method == "POST":
-        if not _is_direct_loopback(handler):
-            _detail_error(handler, 403, "仅允许本机回环写入客户端配置")
-            return True
-        body = _read_json_body(handler) or {}
-        try:
-            cid = str(body.get("client") or "").strip()
-            if path == "/api/agents/apply":
-                base_url = str(body.get("base_url") or "").strip()
-                api_key = str(body.get("api_key") or "").strip()
-                model = str(body.get("model") or "").strip() or None
-                models = None
-                if body.get("fetch_models"):
-                    if hasattr(px, "gateway_models_for_agents_for_key"):
-                        models = px.gateway_models_for_agents_for_key(api_key)
-                    else:
-                        models = px.qoder_agents.fetch_models_from_gateway(base_url, api_key)
-                res = px.qoder_agents.integrate(
-                    px.ACCOUNTS_DIR, cid, base_url, api_key, model=model, models=models)
-            else:
-                res = px.qoder_agents.restore(px.ACCOUNTS_DIR, cid)
-            handler._json(200, res)
-        except Exception as exc:
-            _detail_error(handler, 400, str(exc))
-        return True
-
+    # ── 10. Qoder Native Settings, Routing, Diagnostics ───────────────────
     if path == "/api/qoder/settings":
         def _enrich_settings_view(v):
             v["current_realm"] = px.CURRENT_REALM

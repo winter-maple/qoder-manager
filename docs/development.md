@@ -18,7 +18,6 @@
 | `qoder_tasks.py` | 签到、活动领取、Pro 福利包、批量执行、Token 保活 |
 | `qoder_scheduler.py` | 整点调度器 |
 | `qoder_settings.py` | 面板密码、API Key、模型闸门、限额护栏、面板会话 |
-| `qoder_agents.py` | 智能体一键配置；也可以作为独立的 CLI 运行 |
 | `qoder_fingerprint.py` | 按 UID 派生设备指纹（`derive_id`） |
 | `baseprompt.json` | 官方推理请求体模板 |
 | `qoder_wb_compat.py` | WebUI `/api/*` 适配与静态托管层 |

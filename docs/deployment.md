@@ -161,7 +161,6 @@ docker run -d --name qoder-proxy --restart unless-stopped \
 | `accounts/settings.json` | 面板密码摘要、API Key、模型闸门、限额配置 |
 | `accounts/machine_identity.json` | 缓存的机器身份 |
 | `accounts/models-cache-<区域>.json` | 上次成功获取的官方模型清单，7 天内有效。上游暂时不可用时用它兜底 |
-| `accounts/agent-backups/` | 智能体一键配置写入前的原文件备份 |
 | `accounts/scheduler/state.json` | 调度器状态 |
 | `usage/usage.jsonl` | 请求流水 |
 | `usage/usage-summary.json` | 用量汇总 |
