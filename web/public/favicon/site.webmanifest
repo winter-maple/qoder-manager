@@ -1,6 +1,6 @@
 {
-  "name": "Qoder Manager",
-  "short_name": "Qoder Manager",
+  "name": "qoder2api",
+  "short_name": "qoder2api",
   "description": "Qoder 双区账号池管理控制台与 OpenAI / Anthropic 兼容反代网关",
   "icons": [
     {

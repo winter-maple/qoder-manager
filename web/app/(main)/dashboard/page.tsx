@@ -158,7 +158,7 @@ async function loadPoolSnapshot(): Promise<GroupSlice[]> {
   const settled = await Promise.allSettled(
     targets.map(async (g): Promise<GroupSlice> => {
       const gid = g.id ?? null;
-      // 优先取 `/api/upstream/status`：Qoder Manager 后端已在该响应中返回完整的 Account
+      // 优先取 `/api/upstream/status`：qoder2api 后端已在该响应中返回完整的 Account
       // 记录（与 `/api/accounts` 同源），可直接复用，避免首屏与 30s 心跳双倍触发服务端聚合。
       const up = await upstreamApi.status(gid).then(
         (value) => ({status: 'fulfilled' as const, value}),

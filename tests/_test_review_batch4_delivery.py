@@ -38,8 +38,8 @@ declare_suite(__file__, [
     "stop-qoder-proxy.bat",
     "stop-qoder-proxy.sh",
     "allow-firewall.sh",
-    "windows/desktop/QoderManager.cs",
-    "windows/installer/QoderManagerSetup.cs",
+    "windows/desktop/qoder2api.cs",
+    "windows/installer/qoder2apiSetup.cs",
     "windows/installer/build-setup.ps1",
 ])
 
@@ -70,8 +70,8 @@ _rel_data = {
     "html_url": "https://github.com/winter-maple/qoder2api/releases/tag/v1.2.3",
     "assets": [
         {
-            "name": "QoderManager-v1.2.3-windows-x64.zip",
-            "browser_download_url": "https://github.com/winter-maple/qoder2api/releases/download/v1.2.3/QoderManager-v1.2.3-windows-x64.zip",
+            "name": "qoder2api-v1.2.3-windows-x64.zip",
+            "browser_download_url": "https://github.com/winter-maple/qoder2api/releases/download/v1.2.3/qoder2api-v1.2.3-windows-x64.zip",
         },
         {
             "name": "qoder2api-v1.2.3-update.tar.gz",
@@ -92,8 +92,8 @@ check("_parse_release_payload selects deterministic -update.tar.gz asset and tar
 
 _fake_hash = "a" * 64
 _sums_txt = (
-    ("b" * 64) + "  QoderManager-v1.2.3-windows-x64.zip\n"
-    + ("c" * 64) + "  QoderManagerSetup.exe\n"
+    ("b" * 64) + "  qoder2api-v1.2.3-windows-x64.zip\n"
+    + ("c" * 64) + "  qoder2apiSetup.exe\n"
     + _fake_hash + "  qoder2api-v1.2.3-update.tar.gz\n"
 ).encode("utf-8")
 with mock.patch.object(UPD.urllib.request, "urlopen", return_value=_FakeResponse(_sums_txt)):
@@ -351,15 +351,15 @@ check("allow-firewall.sh validates port 1..65535 and checks firewall command exi
       and "if ! iptables -I INPUT" in _fw_sh)
 
 
-# ================================================================ 5) Windows Desktop QoderManager.cs
-print("[5] Windows Desktop QoderManager.cs: popup lockdown, desktop-data folder, supervisor locking & PID match")
-_desk_cs = open(os.path.join(ROOT, "windows", "desktop", "QoderManager.cs"), encoding="utf-8").read()
-check("QoderManager.cs locks down NewWindowRequested unconditionally, hooks FrameNavigationStarting, uses AbsoluteUri",
+# ================================================================ 5) Windows Desktop qoder2api.cs
+print("[5] Windows Desktop qoder2api.cs: popup lockdown, desktop-data folder, supervisor locking & PID match")
+_desk_cs = open(os.path.join(ROOT, "windows", "desktop", "qoder2api.cs"), encoding="utf-8").read()
+check("qoder2api.cs locks down NewWindowRequested unconditionally, hooks FrameNavigationStarting, uses AbsoluteUri",
       "core.FrameNavigationStarting += OnFrameNavigationStarting;" in _desk_cs
       and "private void OnFrameNavigationStarting(" in _desk_cs
       and "e.Handled = true;" in _desk_cs[_desk_cs.index("private void OnNewWindowRequested"):_desk_cs.index("private void OnNewWindowRequested") + 400]
       and "parsed.AbsoluteUri" in _desk_cs)
-check("QoderManager.cs moves WebView2 UserDataFolder out of logs\\ to desktop-data\\webview2",
+check("qoder2api.cs moves WebView2 UserDataFolder out of logs\\ to desktop-data\\webview2",
       'Path.Combine(_repoDir, "desktop-data", "webview2")' in _desk_cs
       and "desktop-webview2" not in _desk_cs)
 check("GatewaySupervisor serializes ops with SemaphoreSlim, watches hProcess exit, and checks h.Pid == spawnedPid",
@@ -367,15 +367,15 @@ check("GatewaySupervisor serializes ops with SemaphoreSlim, watches hProcess exi
       and "WaitForSingleObject(hProcess, 0)" in _desk_cs
       and "GetExitCodeProcess(hProcess, out exitCode)" in _desk_cs
       and "h.Pid == spawnedPid" in _desk_cs)
-check("QoderManager.cs scopes single-instance mutex by exeDir+port and keeps CLI --port non-persistent",
+check("qoder2api.cs scopes single-instance mutex by exeDir+port and keeps CLI --port non-persistent",
       "ComputeInstanceScopeHash(" in _desk_cs
       and "int effectivePort = portOverride > 0 ? portOverride : prefs.Port;" in _desk_cs
       and "if (portOverride > 0) prefs.Port = portOverride;" not in _desk_cs[_desk_cs.index("private static int RunDesktopUi"):])
 
 
-# ================================================================ 6) H-21 QoderManagerSetup.cs & build-setup.ps1
+# ================================================================ 6) H-21 qoder2apiSetup.cs & build-setup.ps1
 print("[6] H-21 Windows Setup: pre-validation, staging+rollback, panel_password_default, uninstall order, build-setup.ps1")
-_setup_cs = open(os.path.join(ROOT, "windows", "installer", "QoderManagerSetup.cs"), encoding="utf-8").read()
+_setup_cs = open(os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.cs"), encoding="utf-8").read()
 _build_ps1 = open(os.path.join(ROOT, "windows", "installer", "build-setup.ps1"), encoding="utf-8").read()
 
 check("HasExistingPanelPassword rejects legacy panel_password_default: true",
@@ -394,7 +394,7 @@ _ps_match = re.search(r'string psScript = @"([\s\S]*?)";', _setup_cs)
 _ps_script = _ps_match.group(1).replace('""', '"') if _ps_match else ""
 check("uninstall.ps1 deletes program files BEFORE removing HKCU Uninstall entry and cleans backups/umid/desktop-data/pid",
       bool(_ps_script)
-      and _ps_script.index("install-manifest.txt") < _ps_script.index("HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QoderManager")
+      and _ps_script.index("install-manifest.txt") < _ps_script.index("HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\qoder2api")
       and "msedgewebview2.exe" in _ps_script
       and "qoder-proxy.pid" in _ps_script
       and "'backups','umid','desktop-data'" in _ps_script)
@@ -407,7 +407,7 @@ check("build-setup.ps1 asserts AssemblyFileVersion fail-closed and preserves dev
 if sys.platform == "win32":
     # Verify embedded uninstall.ps1 PowerShell AST has 0 syntax errors
     _ast_cmd = (
-        "$src = Get-Content -Raw -Encoding UTF8 '" + os.path.join(ROOT, "windows", "installer", "QoderManagerSetup.cs").replace("'", "''") + "'; "
+        "$src = Get-Content -Raw -Encoding UTF8 '" + os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.cs").replace("'", "''") + "'; "
         "$m = [regex]::Match($src, 'string psScript = @\"([\\s\\S]*?)\";'); "
         "$ps = $m.Groups[1].Value.Replace('\"\"', '\"'); "
         "$t=$null; $e=$null; "

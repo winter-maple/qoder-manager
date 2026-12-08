@@ -678,7 +678,7 @@ export function ManagementBar() {
                                 {me.username}
                               </div>
                               <div className="truncate text-xs text-muted-foreground">
-                                Qoder Manager
+                                qoder2api
                               </div>
                               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                                 <Badge variant="secondary" className="h-5 rounded-full px-2 text-[10px]">

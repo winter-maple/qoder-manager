@@ -1,4 +1,4 @@
-# Qoder Manager
+# qoder2api
 
 纯 Python 零依赖双区反代网关与 Next.js 现代化 Web 控制台一体化项目（[winter-maple/qoder2api](https://github.com/winter-maple/qoder2api)）。
 
@@ -38,7 +38,7 @@ python qoder_proxy.py --set-panel-password
 python qoder_proxy.py --host 127.0.0.1 --port 8790
 ```
 
-浏览器访问 `http://127.0.0.1:8790` 即可进入控制台（Windows 下也可直接运行 `QoderManager.exe` 桌面应用）。
+浏览器访问 `http://127.0.0.1:8790` 即可进入控制台（Windows 下也可直接运行 `qoder2api.exe` 桌面应用）。
 
 ### 3. 本地前端开发热重载（可选）
 

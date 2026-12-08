@@ -95,11 +95,11 @@ export default function LoginPage() {
         <div className="mb-6 flex flex-col items-center gap-3 text-center">
           <img
             src={withBasePath('/favicon/apple-touch-icon.png?v=qm2')}
-            alt="Qoder Manager"
+            alt="qoder2api"
             className="h-11 w-11 rounded-2xl shadow-sm"
           />
           <div className="space-y-1">
-            <h1 className="text-lg font-semibold tracking-[-0.01em]">Qoder Manager</h1>
+            <h1 className="text-lg font-semibold tracking-[-0.01em]">qoder2api</h1>
             <p className="text-xs text-muted-foreground">
               {t('login.subtitle')}
             </p>

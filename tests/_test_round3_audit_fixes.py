@@ -39,7 +39,7 @@ declare_suite(
         "qoder_wb_compat.py",
         "qoder_pricing.py",
         "qoder_agents.py",
-        "windows/installer/QoderManagerSetup.cs",
+        "windows/installer/qoder2apiSetup.cs",
     ],
 )
 
@@ -283,7 +283,7 @@ with tempfile.TemporaryDirectory(prefix="r3-quota-") as _qtmp:
 # [P1-4] Windows installer directory guard & manifest-driven uninstaller
 # ----------------------------------------------------------------------------
 print("[P1-4] Windows installer & uninstaller path boundary + manifest safety")
-_setup_path = os.path.join(ROOT, "windows", "installer", "QoderManagerSetup.cs")
+_setup_path = os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.cs")
 _setup_src = open(_setup_path, encoding="utf-8").read()
 _ps_match = re.search(r'string psScript = @"([\s\S]*?)";', _setup_src)
 check("P1-4a extracted embedded uninstall.ps1 template", _ps_match is not None)

@@ -1,8 +1,8 @@
-"""Qoder Manager WebUI API adapter.
+"""qoder2api WebUI API adapter.
 
 Zero external dependencies (Python standard library only).
 Translates `/api/*` endpoints expected by the Next.js static dashboard (`web/out`)
-onto Qoder Manager's native runtime state, account pool, usage JSONL, pricing,
+onto qoder2api's native runtime state, account pool, usage JSONL, pricing,
 catalog, scheduler, tasks, agents, and settings — without fabricating data.
 """
 import collections
@@ -2921,7 +2921,7 @@ def _handle_api_inner(px, handler, method, path, query):
             handler._json(200, {
                 "items": [{
                     "id": None,
-                    "name": "Qoder Manager",
+                    "name": "qoder2api",
                     "base_url": "http://127.0.0.1:%s" % getattr(px, "PORT", 8790),
                     "has_key": bool(px.API_KEY or keys),
                     "api_key_masked": (px.API_KEY[:4] + "******") if px.API_KEY else "",
@@ -2935,12 +2935,12 @@ def _handle_api_inner(px, handler, method, path, query):
             })
             return True
         if method == "POST":
-            _detail_error(handler, 400, "Qoder Manager 内置统一双区账号池，无需额外添加外部上游分组")
+            _detail_error(handler, 400, "qoder2api 内置统一双区账号池，无需额外添加外部上游分组")
             return True
 
     if re.match(r"^/api/upstreams/[^/]+(?:/probe)?$", path):
         if path.endswith("/probe") and method == "POST":
-            handler._json(200, {"ok": True, "message": "内置 Qoder Manager 网关在线"})
+            handler._json(200, {"ok": True, "message": "内置 qoder2api 网关在线"})
             return True
         if method in ("PATCH", "DELETE"):
             _detail_error(handler, 400, "默认内置上游分组不支持修改或删除")
@@ -2996,7 +2996,7 @@ def _handle_api_inner(px, handler, method, path, query):
         return True
 
     if path == "/api/restart" and method == "POST":
-        handler._json(200, {"ok": True, "message": "Qoder Manager 配置均已热生效，无需重启"})
+        handler._json(200, {"ok": True, "message": "qoder2api 配置均已热生效，无需重启"})
         return True
 
     # ── 4. Accounts ───────────────────────────────────────────────────────
@@ -3108,7 +3108,7 @@ def _handle_api_inner(px, handler, method, path, query):
             "accounts": accs,
             "pool_synced": len(accs),
             "pool_available": True,
-            "upstream": {"id": None, "name": "Qoder Manager", "is_default": True},
+            "upstream": {"id": None, "name": "qoder2api", "is_default": True},
             "auth_dir": px.ACCOUNTS_DIR,
             "manageable": True,
         })
@@ -3649,7 +3649,7 @@ def _handle_api_inner(px, handler, method, path, query):
                 })
                 return True
             if action == "move" and method == "POST":
-                _detail_error(handler, 400, "Qoder Manager 使用统一双区账号池，暂不支持跨分组移动")
+                _detail_error(handler, 400, "qoder2api 使用统一双区账号池，暂不支持跨分组移动")
                 return True
             if action == "clear-cooling" and method == "POST":
                 _clear_account_runtime_penalties(acc)
@@ -4808,7 +4808,7 @@ def _handle_api_inner(px, handler, method, path, query):
         status_code = 0
         err_msg = ""
         try:
-            req = urllib.request.Request(target, method="HEAD", headers={"User-Agent": "QoderManager/Probe"})
+            req = urllib.request.Request(target, method="HEAD", headers={"User-Agent": "qoder2api/Probe"})
             opener = px.qoder_accounts._opener_for_request(follow_redirects=False, proxy_map=eff_map)
             with opener.open(req, timeout=6) as resp:
                 status_code = int(getattr(resp, "status", 200) or 200)

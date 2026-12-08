@@ -25,7 +25,7 @@ declare_suite(__file__, [
     "qoder_updater.py",
     "_install_umid.py",
     "qoder_wb_compat.py",
-    "windows/desktop/QoderManager.cs",
+    "windows/desktop/qoder2api.cs",
     "web/components/common/accounts/AddAccountDialog.tsx",
     "web/lib/api.ts",
 ])
@@ -294,22 +294,22 @@ with tempfile.TemporaryDirectory(prefix="p3-cred-") as _tmp:
 
 
 # ---------------------------------------------------------------- 5) Windows Desktop & WebUI security invariants
-print("[5] Windows Desktop QoderManager.cs/manifest & WebUI AddAccountDialog/api.ts invariants")
-_cs = open(os.path.join(ROOT, "windows", "desktop", "QoderManager.cs"), encoding="utf-8").read()
-_manifest = open(os.path.join(ROOT, "windows", "desktop", "QoderManager.manifest"), encoding="utf-8").read()
+print("[5] Windows Desktop qoder2api.cs/manifest & WebUI AddAccountDialog/api.ts invariants")
+_cs = open(os.path.join(ROOT, "windows", "desktop", "qoder2api.cs"), encoding="utf-8").read()
+_manifest = open(os.path.join(ROOT, "windows", "desktop", "qoder2api.manifest"), encoding="utf-8").read()
 _dlg = open(os.path.join(ROOT, "web", "components", "common", "accounts", "AddAccountDialog.tsx"), encoding="utf-8").read()
 _api = open(os.path.join(ROOT, "web", "lib", "api.ts"), encoding="utf-8").read()
 
-check("QoderManager.manifest version synced to qoder_proxy.VERSION",
+check("qoder2api.manifest version synced to qoder_proxy.VERSION",
       ('version="%s.0"' % P.VERSION) in _manifest, P.VERSION)
-check("QoderManager.cs hooks NavigationStarting and restricts to IsLocalGatewayUri",
+check("qoder2api.cs hooks NavigationStarting and restricts to IsLocalGatewayUri",
       "core.NavigationStarting += OnNavigationStarting;" in _cs and "IsLocalGatewayUri(" in _cs)
-check("QoderManager.cs validates http/https scheme before ShellExecute",
+check("qoder2api.cs validates http/https scheme before ShellExecute",
       "IsSafeExternalBrowserUrl(" in _cs and 'scheme != "http" && scheme != "https"' in _cs)
-check("QoderManager.cs disables DevTools by default (opt-in via DevToolsEnabled)",
+check("qoder2api.cs disables DevTools by default (opt-in via DevToolsEnabled)",
       "internal static bool DevToolsEnabled = false;" in _cs
       and "core.Settings.AreDevToolsEnabled = allowDevTools;" in _cs)
-check("QoderManager.cs uses boundary-checked repo match & graceful CTRL_BREAK_EVENT before Kill",
+check("qoder2api.cs uses boundary-checked repo match & graceful CTRL_BREAK_EVENT before Kill",
       "ContainsPathWithBoundary(" in _cs and "TrySendGracefulBreak(" in _cs)
 check("AddAccountDialog passes targetUid on both OAuth retry buttons",
       "startOAuth(realm)" not in _dlg and _dlg.count("startOAuth(realm, targetUid)") >= 3)

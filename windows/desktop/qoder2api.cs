@@ -1,4 +1,4 @@
-// Qoder Manager — Native Windows Desktop App (WinForms + Edge WebView2 + System Tray)
+// qoder2api — Native Windows Desktop App (WinForms + Edge WebView2 + System Tray)
 // Compiles with built-in .NET Framework 4.x csc.exe (C# 5.0 compatible).
 
 using System;
@@ -20,13 +20,13 @@ using Microsoft.Win32;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
-[assembly: AssemblyTitle("Qoder Manager")]
-[assembly: AssemblyDescription("Qoder Manager Desktop Application (WebView2 + System Tray)")]
-[assembly: AssemblyProduct("Qoder Manager")]
+[assembly: AssemblyTitle("qoder2api")]
+[assembly: AssemblyDescription("qoder2api Desktop Application (WebView2 + System Tray)")]
+[assembly: AssemblyProduct("qoder2api")]
 [assembly: AssemblyVersion("1.0.15.0")]
 [assembly: AssemblyFileVersion("1.0.15.0")]
 
-namespace QoderManagerDesktop
+namespace qoder2apiDesktop
 {
     internal static class NativeMethods
     {
@@ -973,7 +973,8 @@ namespace QoderManagerDesktop
     internal static class AutoStartHelper
     {
         private const string RunSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string ValueName = "QoderManager";
+        private const string ValueName = "qoder2api";
+        private const string LegacyValueName = "QoderManager";
 
         public static bool IsEnabled()
         {
@@ -994,6 +995,7 @@ namespace QoderManagerDesktop
             using (RegistryKey rk = Registry.CurrentUser.OpenSubKey(RunSubKey, true))
             {
                 if (rk == null) return;
+                rk.DeleteValue(LegacyValueName, false);
                 if (enable)
                 {
                     rk.SetValue(ValueName, string.Format("\"{0}\" --tray", exePath));
@@ -1049,7 +1051,7 @@ namespace QoderManagerDesktop
 
             Icon appIcon = LoadAppIcon();
             this.Icon = appIcon;
-            this.Text = "Qoder Manager";
+            this.Text = "qoder2api";
             this.BackColor = Color.FromArgb(11, 12, 16);
             this.ForeColor = Color.FromArgb(235, 238, 245);
             this.MinimumSize = new Size(960, 620);
@@ -1138,7 +1140,7 @@ namespace QoderManagerDesktop
             center.RowStyles.Add(new RowStyle(SizeType.Percent, 58F));
 
             _splashTitle = new Label();
-            _splashTitle.Text = "Qoder Manager";
+            _splashTitle.Text = "qoder2api";
             _splashTitle.Font = new Font("Microsoft YaHei UI", 18F, FontStyle.Bold);
             _splashTitle.ForeColor = Color.White;
             _splashTitle.AutoSize = true;
@@ -1146,7 +1148,7 @@ namespace QoderManagerDesktop
             _splashTitle.Margin = new Padding(0, 0, 0, 10);
 
             _splashDetail = new Label();
-            _splashDetail.Text = "正在连接 / 启动 Qoder Manager 本地网关…";
+            _splashDetail.Text = "正在连接 / 启动 qoder2api 本地网关…";
             _splashDetail.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Regular);
             _splashDetail.ForeColor = Color.FromArgb(160, 168, 184);
             _splashDetail.AutoSize = true;
@@ -1196,7 +1198,7 @@ namespace QoderManagerDesktop
         {
             ContextMenuStrip menu = new ContextMenuStrip();
 
-            ToolStripMenuItem miOpen = new ToolStripMenuItem("打开 Qoder Manager");
+            ToolStripMenuItem miOpen = new ToolStripMenuItem("打开 qoder2api");
             miOpen.Font = new Font(miOpen.Font, FontStyle.Bold);
             miOpen.Click += delegate { RestoreFromTray(); };
             menu.Items.Add(miOpen);
@@ -1253,11 +1255,11 @@ namespace QoderManagerDesktop
                     bool next = !_miAutoStart.Checked;
                     AutoStartHelper.SetEnabled(next, Application.ExecutablePath);
                     _miAutoStart.Checked = AutoStartHelper.IsEnabled();
-                    ShowTrayBalloon("Qoder Manager", next ? "已开启开机自启（启动后将静默驻留托盘）。" : "已关闭开机自启。");
+                    ShowTrayBalloon("qoder2api", next ? "已开启开机自启（启动后将静默驻留托盘）。" : "已关闭开机自启。");
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show("设置开机自启失败：" + ex.Message, "Qoder Manager", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show("设置开机自启失败：" + ex.Message, "qoder2api", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             };
             menu.Items.Add(_miAutoStart);
@@ -1282,7 +1284,7 @@ namespace QoderManagerDesktop
 
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = appIcon;
-            _trayIcon.Text = "Qoder Manager";
+            _trayIcon.Text = "qoder2api";
             _trayIcon.ContextMenuStrip = menu;
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += delegate { RestoreFromTray(); };
@@ -1312,7 +1314,7 @@ namespace QoderManagerDesktop
 
         private void BeginStartupSequence()
         {
-            SetSplash("正在连接 / 启动 Qoder Manager 本地网关…", false);
+            SetSplash("正在连接 / 启动 qoder2api 本地网关…", false);
             Task.Factory.StartNew(delegate
             {
                 string err;
@@ -1487,7 +1489,7 @@ namespace QoderManagerDesktop
         private void RestartGatewayAsync(string message)
         {
             SetSplash(message, false);
-            ShowTrayBalloon("Qoder Manager", message);
+            ShowTrayBalloon("qoder2api", message);
             Task.Factory.StartNew(delegate
             {
                 string err;
@@ -1497,7 +1499,7 @@ namespace QoderManagerDesktop
                     if (!ok)
                     {
                         SetSplash("网关重启失败：" + err, true);
-                        ShowTrayBalloon("Qoder Manager", "网关重启失败：" + err);
+                        ShowTrayBalloon("qoder2api", "网关重启失败：" + err);
                         return;
                     }
                     PollHealthAsync();
@@ -1510,7 +1512,7 @@ namespace QoderManagerDesktop
                     {
                         InitOrNavigateWebView();
                     }
-                    ShowTrayBalloon("Qoder Manager", "本地网关已重新就绪（" + (_prefs.NetworkMode == "direct" ? "直连模式" : "系统代理") + "）。");
+                    ShowTrayBalloon("qoder2api", "本地网关已重新就绪（" + (_prefs.NetworkMode == "direct" ? "直连模式" : "系统代理") + "）。");
                 });
             });
         }
@@ -1525,7 +1527,7 @@ namespace QoderManagerDesktop
                     SafeUi(delegate
                     {
                         UpdateHealthUi(new HealthSnapshot { Online = false });
-                        ShowTrayBalloon("Qoder Manager", "网关服务已停止。");
+                        ShowTrayBalloon("qoder2api", "网关服务已停止。");
                     });
                 });
             }
@@ -1566,13 +1568,13 @@ namespace QoderManagerDesktop
                 _miStatus.Text = string.Format("状态：运行中 · PID {0} · 账号 {1}/{2} · {3} · {4}",
                     snap.Pid > 0 ? snap.Pid.ToString() : "-", snap.Ready, snap.Accounts, realmCn, modeLabel);
                 _miToggleGateway.Text = "停止网关服务";
-                SetTrayTooltip(string.Format("Qoder Manager · 运行中 ({0}/{1} 就绪 · {2})", snap.Ready, snap.Accounts, modeLabel));
+                SetTrayTooltip(string.Format("qoder2api · 运行中 ({0}/{1} 就绪 · {2})", snap.Ready, snap.Accounts, modeLabel));
             }
             else
             {
                 _miStatus.Text = "状态：未运行";
                 _miToggleGateway.Text = "启动网关服务";
-                SetTrayTooltip("Qoder Manager · 网关未运行");
+                SetTrayTooltip("qoder2api · 网关未运行");
             }
         }
 
@@ -1645,7 +1647,7 @@ namespace QoderManagerDesktop
                 {
                     _prefs.TrayHintShown = true;
                     _prefs.Save(_prefsPath);
-                    ShowTrayBalloon("Qoder Manager", "已最小化到系统托盘，网关继续在后台运行；双击托盘图标可重新打开。");
+                    ShowTrayBalloon("qoder2api", "已最小化到系统托盘，网关继续在后台运行；双击托盘图标可重新打开。");
                 }
             }
         }
@@ -1806,8 +1808,8 @@ namespace QoderManagerDesktop
             DesktopPrefs loadedPrefs = DesktopPrefs.Load(prefsPath);
             int effectivePort = portOverride > 0 ? portOverride : loadedPrefs.Port;
             string scopeHash = ComputeInstanceScopeHash(exeDir, effectivePort);
-            string mutexName = "Local\\QoderManagerDesktop_v1_" + scopeHash + "_Mutex";
-            string showEventName = "Local\\QoderManagerDesktop_v1_" + scopeHash + "_ShowEvent";
+            string mutexName = "Local\\qoder2apiDesktop_v1_" + scopeHash + "_Mutex";
+            string showEventName = "Local\\qoder2apiDesktop_v1_" + scopeHash + "_ShowEvent";
 
             bool createdNew;
             using (Mutex mutex = new Mutex(true, mutexName, out createdNew))
@@ -1855,7 +1857,7 @@ namespace QoderManagerDesktop
             HealthSnapshot h = sup.ProbeHealth(2000);
 
             StringBuilder sb = new StringBuilder();
-            sb.AppendLine("QoderManager Self-Test:");
+            sb.AppendLine("qoder2api Self-Test:");
             sb.AppendLine("  RepoDir       : " + repoDir);
             sb.AppendLine("  PythonExe     : " + py);
             sb.AppendLine("  qoder_proxy   : " + File.Exists(proxyPy));

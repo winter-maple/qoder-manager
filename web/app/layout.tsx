@@ -32,10 +32,10 @@ export const viewport: Viewport = {
 
 export const metadata: Metadata = {
   title: {
-    template: '%s - Qoder Manager',
-    default: 'Qoder Manager',
+    template: '%s - qoder2api',
+    default: 'qoder2api',
   },
-  description: 'Qoder Manager - Dual-realm Qoder account pool console and OpenAI/Anthropic compatible gateway',
+  description: 'qoder2api - Dual-realm Qoder account pool console and OpenAI/Anthropic compatible gateway',
   // 图标 / 清单的 URL 也要带部署前缀（PR #60 评审补漏）：Next 只给 `_next`
   // 静态资源与 next/link 跳转补 basePath，**不会**改写 metadata 里的这些字符串
   // ——实测子路径部署下产物里仍是 `href="/favicon/..."`，会被请求到域名根（通常是

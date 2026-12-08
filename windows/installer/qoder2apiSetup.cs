@@ -1,6 +1,6 @@
-// Qoder Manager - Single-File Windows Installer (WinForms, .NET Framework 4.x csc.exe)
-// Embeds the full portable bundle + official Python embeddable runtime as QoderManager.Payload.zip.
-// Zero external SDKs, zero UAC prompt (per-user %LocalAppData%\QoderManager default), upgrade-safe.
+// qoder2api - Single-File Windows Installer (WinForms, .NET Framework 4.x csc.exe)
+// Embeds the full portable bundle + official Python embeddable runtime as qoder2api.Payload.zip.
+// Zero external SDKs, zero UAC prompt (per-user %LocalAppData%\qoder2api default), upgrade-safe.
 
 using System;
 using System.Collections.Generic;
@@ -19,14 +19,14 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Qoder Manager Setup")]
-[assembly: AssemblyDescription("Qoder Manager All-in-One Windows Installer (Bundled Python Runtime)")]
-[assembly: AssemblyCompany("Qoder Manager")]
-[assembly: AssemblyProduct("Qoder Manager")]
+[assembly: AssemblyTitle("qoder2api Setup")]
+[assembly: AssemblyDescription("qoder2api All-in-One Windows Installer (Bundled Python Runtime)")]
+[assembly: AssemblyCompany("qoder2api")]
+[assembly: AssemblyProduct("qoder2api")]
 [assembly: AssemblyVersion("1.0.15.0")]
 [assembly: AssemblyFileVersion("1.0.15.0")]
 
-namespace QoderManagerSetup
+namespace qoder2apiSetup
 {
     internal static class Native
     {
@@ -139,14 +139,14 @@ namespace QoderManagerSetup
         public static string DefaultInstallDir()
         {
             string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            return Path.Combine(localApp, "QoderManager");
+            return Path.Combine(localApp, "qoder2api");
         }
     }
 
     internal static class InstallerCore
     {
-        public const string PayloadResourceName = "QoderManager.Payload.zip";
-        private const string UninstallRegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\QoderManager";
+        public const string PayloadResourceName = "qoder2api.Payload.zip";
+        private const string UninstallRegPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\qoder2api";
 
         public static string AppVersion
         {
@@ -221,7 +221,8 @@ namespace QoderManagerSetup
         public static bool IsExistingInstall(string installDir)
         {
             if (string.IsNullOrWhiteSpace(installDir)) return false;
-            return File.Exists(Path.Combine(installDir, "QoderManager.exe"))
+            return File.Exists(Path.Combine(installDir, "qoder2api.exe"))
+                || File.Exists(Path.Combine(installDir, "QoderManager.exe"))
                 || File.Exists(Path.Combine(installDir, "qoder_proxy.py"));
         }
 
@@ -251,7 +252,7 @@ namespace QoderManagerSetup
             string root = (Path.GetPathRoot(full) ?? "").TrimEnd('\\', '/');
             if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
             {
-                error = "不能直接安装到磁盘根目录（" + full + "\\），请选择专用子目录（例如 " + Path.Combine(full + "\\", "QoderManager") + "）。";
+                error = "不能直接安装到磁盘根目录（" + full + "\\），请选择专用子目录（例如 " + Path.Combine(full + "\\", "qoder2api") + "）。";
                 return false;
             }
 
@@ -280,7 +281,7 @@ namespace QoderManagerSetup
                     string sp = (Environment.GetFolderPath(sf) ?? "").TrimEnd('\\', '/');
                     if (!string.IsNullOrEmpty(sp) && string.Equals(full, sp, StringComparison.OrdinalIgnoreCase))
                     {
-                        error = "不能直接安装到系统或用户根目录（" + full + "），请选择专用子目录（例如 " + Path.Combine(full, "QoderManager") + "）。";
+                        error = "不能直接安装到系统或用户根目录（" + full + "），请选择专用子目录（例如 " + Path.Combine(full, "qoder2api") + "）。";
                         return false;
                     }
                 }
@@ -305,7 +306,7 @@ namespace QoderManagerSetup
                     {
                         if (en.MoveNext())
                         {
-                            error = "目标目录已包含其他文件且不是现有的 Qoder Manager 安装目录。为避免覆盖或卸载误删其他文件，请选择空目录或专用子目录（例如 " + Path.Combine(full, "QoderManager") + "）。";
+                            error = "目标目录已包含其他文件且不是现有的 qoder2api 安装目录。为避免覆盖或卸载误删其他文件，请选择空目录或专用子目录（例如 " + Path.Combine(full, "qoder2api") + "）。";
                             return false;
                         }
                     }
@@ -340,7 +341,7 @@ namespace QoderManagerSetup
         public static bool SelfTest(out string report)
         {
             StringBuilder sb = new StringBuilder();
-            sb.AppendLine("QoderManagerSetup Self-Test (v" + AppVersion + "):");
+            sb.AppendLine("qoder2apiSetup Self-Test (v" + AppVersion + "):");
             try
             {
                 using (Stream res = Assembly.GetExecutingAssembly().GetManifestResourceStream(PayloadResourceName))
@@ -372,7 +373,7 @@ namespace QoderManagerSetup
 
                         string[] required = new[]
                         {
-                            "QoderManager.exe",
+                            "qoder2api.exe",
                             "qoder_proxy.py",
                             "qoder_accounts.py",
                             "qoder_settings.py",
@@ -439,7 +440,7 @@ namespace QoderManagerSetup
             {
                 using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
                     "SELECT ProcessId, Name, ExecutablePath, CommandLine FROM Win32_Process " +
-                    "WHERE Name = 'QoderManager.exe' OR Name = 'msedgewebview2.exe' OR Name = 'python.exe' OR Name = 'pythonw.exe'"))
+                    "WHERE Name = 'qoder2api.exe' OR Name = 'QoderManager.exe' OR Name = 'msedgewebview2.exe' OR Name = 'python.exe' OR Name = 'pythonw.exe'"))
                 {
                     foreach (ManagementObject obj in searcher.Get())
                     {
@@ -451,7 +452,7 @@ namespace QoderManagerSetup
                             string exe = Convert.ToString(obj["ExecutablePath"]) ?? "";
                             string cmd = Convert.ToString(obj["CommandLine"]) ?? "";
                             bool match = false;
-                            if (name == "qodermanager.exe")
+                            if (name == "qoder2api.exe" || name == "qodermanager.exe")
                             {
                                 match = exe.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase);
                             }
@@ -478,7 +479,7 @@ namespace QoderManagerSetup
             catch { }
 
             if (pids.Count == 0) return;
-            log("正在停止目标目录中运行的 Qoder Manager 相关进程 (" + pids.Count + " 个)…");
+            log("正在停止目标目录中运行的 qoder2api 相关进程 (" + pids.Count + " 个)…");
             foreach (int pid in pids)
             {
                 try
@@ -638,7 +639,7 @@ namespace QoderManagerSetup
             string uninstallPs1 = Path.Combine(installDir, "uninstall.ps1");
             string uninstallCmd = Path.Combine(installDir, "Uninstall.cmd");
 
-            string psScript = @"# Qoder Manager Uninstaller
+            string psScript = @"# qoder2api Uninstaller
 param([switch]$Silent, [switch]$RemoveData)
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms
@@ -648,8 +649,8 @@ $KeepData = -not $RemoveData
 
 if (-not $Silent) {
     $ans = [System.Windows.Forms.MessageBox]::Show(
-        ""确定要卸载 Qoder Manager 吗？`r`n`r`n安装目录: $InstallDir"",
-        '卸载 Qoder Manager',
+        ""确定要卸载 qoder2api 吗？`r`n`r`n安装目录: $InstallDir"",
+        '卸载 qoder2api',
         [System.Windows.Forms.MessageBoxButtons]::YesNo,
         [System.Windows.Forms.MessageBoxIcon]::Question
     )
@@ -684,7 +685,7 @@ function Test-PathBoundaryMatch([string]$text, [string]$needle) {
 }
 
 Get-CimInstance Win32_Process | Where-Object {
-    ($_.Name -ieq 'QoderManager.exe' -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($normPrefix, [System.StringComparison]::OrdinalIgnoreCase)) -or
+    ($_.Name -in @('qoder2api.exe','QoderManager.exe') -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($normPrefix, [System.StringComparison]::OrdinalIgnoreCase)) -or
     ($_.Name -ieq 'msedgewebview2.exe' -and (Test-PathBoundaryMatch $_.CommandLine $norm)) -or
     ($_.Name -in @('python.exe','pythonw.exe') -and (
         ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($normPrefix, [System.StringComparison]::OrdinalIgnoreCase)) -or
@@ -694,13 +695,13 @@ Get-CimInstance Win32_Process | Where-Object {
 Start-Sleep -Milliseconds 600
 
 # Remove shortcuts & startup key
-$desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Qoder Manager.lnk'
-$startMenuLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Qoder Manager.lnk'
+$desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'qoder2api.lnk'
+$startMenuLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'qoder2api.lnk'
 if (Test-Path -LiteralPath $desktopLnk) { Remove-Item -LiteralPath $desktopLnk -Force }
 if (Test-Path -LiteralPath $startMenuLnk) { Remove-Item -LiteralPath $startMenuLnk -Force }
-Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'QoderManager' -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'qoder2api' -ErrorAction SilentlyContinue
 
-# Remove only files owned by Qoder Manager BEFORE unregistering Uninstall entry
+# Remove only files owned by qoder2api BEFORE unregistering Uninstall entry
 # so that a blocked/partial uninstall remains recoverable from Windows Settings -> Apps.
 $hadDeleteError = $false
 $manifestPath = Join-Path $norm 'install-manifest.txt'
@@ -732,7 +733,7 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
             try { Remove-Item -LiteralPath $dp -Recurse -Force -ErrorAction Stop } catch { $hadDeleteError = $true }
         }
     }
-    foreach ($f in @('QoderManager.exe','Uninstall.cmd','baseprompt.json','qoder_catalog_cn.json','qoder_catalog_intl.json','start-qoder-proxy.bat','stop-qoder-proxy.bat','allow-firewall.bat','README.md','WEBUI.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md')) {
+    foreach ($f in @('qoder2api.exe','QoderManager.exe','Uninstall.cmd','baseprompt.json','qoder_catalog_cn.json','qoder_catalog_intl.json','start-qoder-proxy.bat','stop-qoder-proxy.bat','allow-firewall.bat','README.md','WEBUI.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md')) {
         $fp = Join-Path $norm $f
         if (Test-Path -LiteralPath $fp -PathType Leaf) {
             try { Remove-Item -LiteralPath $fp -Force -ErrorAction Stop } catch { $hadDeleteError = $true }
@@ -772,9 +773,9 @@ $trackedDirs | Sort-Object Length -Descending | ForEach-Object {
 }
 
 # Remove Uninstall registry entry only after core program files are gone
-$coreExeStillPresent = Test-Path -LiteralPath (Join-Path $norm 'QoderManager.exe') -PathType Leaf
+$coreExeStillPresent = Test-Path -LiteralPath (Join-Path $norm 'qoder2api.exe') -PathType Leaf
 if (-not $coreExeStillPresent -and -not $hadDeleteError) {
-    Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\QoderManager' -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\qoder2api' -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Self-delete uninstall.ps1 and remove $InstallDir ONLY if completely empty
@@ -796,7 +797,7 @@ if (-not $Silent) {
     } else {
         $tail = if ($KeepData) { ""`r`n已保留账号与日志目录：$InstallDir\accounts"" } else { '' }
         [System.Windows.Forms.MessageBox]::Show(
-            ""Qoder Manager 已卸载完成。$tail"",
+            ""qoder2api 已卸载完成。$tail"",
             '卸载完成',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Information
@@ -817,10 +818,10 @@ if (-not $Silent) {
                 {
                     if (key != null)
                     {
-                        string exePath = Path.Combine(installDir, "QoderManager.exe");
-                        key.SetValue("DisplayName", "Qoder Manager");
+                        string exePath = Path.Combine(installDir, "qoder2api.exe");
+                        key.SetValue("DisplayName", "qoder2api");
                         key.SetValue("DisplayVersion", AppVersion);
-                        key.SetValue("Publisher", "Qoder Manager");
+                        key.SetValue("Publisher", "qoder2api");
                         key.SetValue("InstallLocation", installDir);
                         key.SetValue("DisplayIcon", exePath + ",0");
                         key.SetValue("UninstallString",
@@ -996,7 +997,7 @@ if (-not $Silent) {
                 // 3. Verify critical files in staging BEFORE stopping processes or swapping existing installation.
                 string[] criticalFiles = new[]
                 {
-                    "QoderManager.exe",
+                    "qoder2api.exe",
                     "qoder_proxy.py",
                     Path.Combine("web", "out", "index.html"),
                     Path.Combine("python", "python.exe"),
@@ -1086,17 +1087,17 @@ if (-not $Silent) {
                 committed = true;
 
                 onProgress(90, "正在注册快捷方式与卸载信息…");
-                string exePath = Path.Combine(dir, "QoderManager.exe");
+                string exePath = Path.Combine(dir, "qoder2api.exe");
                 if (opts.CreateDesktopShortcut)
                 {
-                    string desktopLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "Qoder Manager.lnk");
-                    CreateShortcut(desktopLnk, exePath, dir, "Qoder Manager 桌面控制台");
+                    string desktopLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "qoder2api.lnk");
+                    CreateShortcut(desktopLnk, exePath, dir, "qoder2api 桌面控制台");
                     onLog("已创建桌面快捷方式：" + desktopLnk);
                 }
                 if (opts.CreateStartMenuShortcut)
                 {
-                    string startLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Qoder Manager.lnk");
-                    CreateShortcut(startLnk, exePath, dir, "Qoder Manager 桌面控制台");
+                    string startLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "qoder2api.lnk");
+                    CreateShortcut(startLnk, exePath, dir, "qoder2api 桌面控制台");
                     onLog("已创建开始菜单快捷方式：" + startLnk);
                 }
                 if (opts.CreateDesktopShortcut || opts.CreateStartMenuShortcut)
@@ -1111,7 +1112,7 @@ if (-not $Silent) {
                 onProgress(100, "安装完成！");
                 if (opts.LaunchAfterInstall && File.Exists(exePath))
                 {
-                    onLog("正在启动 Qoder Manager…");
+                    onLog("正在启动 qoder2api…");
                     ProcessStartInfo launch = new ProcessStartInfo(exePath);
                     launch.WorkingDirectory = dir;
                     launch.UseShellExecute = true;
@@ -1717,7 +1718,7 @@ if (-not $Silent) {
             if (_dpi < 1.0f) _dpi = 1.0f;
             if (_dpi > 3.0f) _dpi = 3.0f;
 
-            Text = "Qoder Manager v" + InstallerCore.AppVersion + " 安装向导";
+            Text = "qoder2api v" + InstallerCore.AppVersion + " 安装向导";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -1811,7 +1812,7 @@ if (-not $Silent) {
 
                 // Title + version pill
                 int textX = M + iconBox + S(14);
-                string titleText = "Qoder Manager";
+                string titleText = "qoder2api";
                 string verText = "v" + InstallerCore.AppVersion;
                 using (Font titleFont = new Font("Microsoft YaHei UI", 14.5f, FontStyle.Bold))
                 using (Font verFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold))
@@ -2356,15 +2357,15 @@ if (-not $Silent) {
         {
             using (FolderBrowserDialog dlg = new FolderBrowserDialog())
             {
-                dlg.Description = "选择 Qoder Manager 安装目录";
+                dlg.Description = "选择 qoder2api 安装目录";
                 if (Directory.Exists(_txtDir.Text)) dlg.SelectedPath = _txtDir.Text;
                 if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
                 {
                     string chosen = dlg.SelectedPath;
-                    if (!chosen.EndsWith("QoderManager", StringComparison.OrdinalIgnoreCase)
+                    if (!chosen.EndsWith("qoder2api", StringComparison.OrdinalIgnoreCase)
                         && !InstallerCore.IsExistingInstall(chosen))
                     {
-                        chosen = Path.Combine(chosen, "QoderManager");
+                        chosen = Path.Combine(chosen, "qoder2api");
                     }
                     _txtDir.Text = chosen;
                     _txtDir.InnerTextBox.SelectionStart = 0;
@@ -2486,7 +2487,7 @@ if (-not $Silent) {
                         _btnClose.Enabled = true;
                         if (opts.LaunchAfterInstall)
                         {
-                            _lblStatus.Text = "安装完成！Qoder Manager 已启动。";
+                            _lblStatus.Text = "安装完成！qoder2api 已启动。";
                             _lblStatus.ForeColor = TextGreen;
                         }
                     }));

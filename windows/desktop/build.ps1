@@ -1,4 +1,4 @@
-# Build QoderManager.exe (Native Windows Desktop App: WinForms + Edge WebView2 + System Tray)
+# Build qoder2api.exe (Native Windows Desktop App: WinForms + Edge WebView2 + System Tray)
 # Uses Windows built-in .NET Framework 4.x csc.exe (zero external SDK required).
 #
 # Usage:
@@ -8,20 +8,20 @@
 param(
     [switch]$CreateDesktopShortcut,
     [string]$OutputPath = "",
-    [string]$ShortcutName = "Qoder Manager"
+    [string]$ShortcutName = "qoder2api"
 )
 
 $ErrorActionPreference = "Stop"
 
 $DesktopDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $DesktopDir)
-$SourceFile = Join-Path $DesktopDir "QoderManager.cs"
-$ManifestFile = Join-Path $DesktopDir "QoderManager.manifest"
-$IconFile = Join-Path $DesktopDir "QoderManager.ico"
+$SourceFile = Join-Path $DesktopDir "qoder2api.cs"
+$ManifestFile = Join-Path $DesktopDir "qoder2api.manifest"
+$IconFile = Join-Path $DesktopDir "qoder2api.ico"
 $RuntimeDir = Join-Path $RepoRoot "desktop-runtime"
 
 if (-not $OutputPath) {
-    $OutputPath = Join-Path $RepoRoot "QoderManager.exe"
+    $OutputPath = Join-Path $RepoRoot "qoder2api.exe"
 }
 
 if (-not (Test-Path $SourceFile)) {
@@ -112,10 +112,10 @@ function Resolve-WebView2Dlls {
     Copy-Item $foundLoader $loaderDst -Force
 }
 
-# 3. Generate multi-resolution PNG-in-ICO from Qoder Manager 512px PNG icon
+# 3. Generate multi-resolution PNG-in-ICO from qoder2api 512px PNG icon
 Add-Type -AssemblyName System.Drawing
 
-function Build-QoderManagerIco {
+function Build-AppIco {
     param([string]$OutPath)
 
     $pngCandidates = @(
@@ -129,7 +129,7 @@ function Build-QoderManagerIco {
             Copy-Item $fallbackIco $OutPath -Force
             return
         }
-        throw "Qoder Manager icon PNG not found under web\public\favicon\"
+        throw "qoder2api icon PNG not found under web\public\favicon\"
     }
 
     $srcImg = [System.Drawing.Image]::FromFile($srcPng)
@@ -192,8 +192,8 @@ function Build-QoderManagerIco {
 Write-Host "[1/4] Preparing WebView2 runtime DLLs in desktop-runtime\..."
 Resolve-WebView2Dlls -TargetDir $RuntimeDir
 
-Write-Host "[2/4] Generating crisp multi-size Qoder Manager icon..."
-Build-QoderManagerIco -OutPath $IconFile
+Write-Host "[2/4] Generating crisp multi-size qoder2api icon..."
+Build-AppIco -OutPath $IconFile
 
 Write-Host "[3/4] Compiling $OutputPath via csc.exe (x64, PerMonitorV2 DPI)..."
 $coreDll = Join-Path $RuntimeDir "Microsoft.Web.WebView2.Core.dll"
@@ -237,7 +237,7 @@ if ($CreateDesktopShortcut) {
     $sc.TargetPath = $exeInfo.FullName
     $sc.WorkingDirectory = $RepoRoot
     $sc.IconLocation = "$($exeInfo.FullName),0"
-    $sc.Description = "Qoder Manager Desktop Application"
+    $sc.Description = "qoder2api Desktop Application"
     $sc.Save()
     Write-Host "[OK] Desktop shortcut created: $lnkPath"
 } else {

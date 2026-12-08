@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.0.15.0" processorArchitecture="*" name="QoderManager.Setup" type="win32"/>
-  <description>Qoder Manager Windows Single-File Setup</description>
+  <assemblyIdentity version="1.0.15.0" processorArchitecture="*" name="qoder2api.Setup" type="win32"/>
+  <description>qoder2api Windows Single-File Setup</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

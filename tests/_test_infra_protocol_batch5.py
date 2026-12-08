@@ -160,20 +160,20 @@ _tests_yml = open(os.path.join(ROOT, ".github", "workflows", "tests.yml"), encod
 _rel_yml = open(os.path.join(ROOT, ".github", "workflows", "release.yml"), encoding="utf-8").read()
 check("tests.yml includes tsc, eslint, desktop-compile, and manifest/package.json version-assert",
       "tsc --noEmit" in _tests_yml and "npx eslint ." in _tests_yml
-      and "desktop-compile:" in _tests_yml and "QoderManager.manifest" in _tests_yml
+      and "desktop-compile:" in _tests_yml and "qoder2api.manifest" in _tests_yml
       and "web/package.json" in _tests_yml)
 check("release.yml pins pywebview and validates manifest + web/package.json versions",
       ("pywebview==5.4" in _rel_yml or "pywebview>=5.3,<6" in _rel_yml)
-      and "QoderManager.manifest" in _rel_yml
+      and "qoder2api.manifest" in _rel_yml
       and "web\\package.json" in _rel_yml)
 
 # Live cross-file version check across all 4 sources
-_cs = open(os.path.join(ROOT, "windows", "desktop", "QoderManager.cs"), encoding="utf-8").read()
-_man = open(os.path.join(ROOT, "windows", "desktop", "QoderManager.manifest"), encoding="utf-8").read()
+_cs = open(os.path.join(ROOT, "windows", "desktop", "qoder2api.cs"), encoding="utf-8").read()
+_man = open(os.path.join(ROOT, "windows", "desktop", "qoder2api.manifest"), encoding="utf-8").read()
 _wpkg = json.load(open(os.path.join(ROOT, "web", "package.json"), encoding="utf-8"))
 _m_cs = re.search(r'AssemblyVersion\("([^"]+)"\)', _cs)
 _m_man = re.search(r'assemblyIdentity\s+version="([^"]+)"', _man)
-check("all 4 version sources match (qoder_proxy.VERSION, QoderManager.cs, manifest, web/package.json)",
+check("all 4 version sources match (qoder_proxy.VERSION, qoder2api.cs, manifest, web/package.json)",
       _m_cs and _m_man and _m_cs.group(1) == P.VERSION + ".0"
       and _m_man.group(1) == P.VERSION + ".0" and _wpkg["version"] == P.VERSION,
       (P.VERSION, _m_cs and _m_cs.group(1), _m_man and _m_man.group(1), _wpkg.get("version")))
@@ -189,7 +189,7 @@ check("documentation & template drift fixed (no start-qoder-proxy-lan.bat, port 
 
 # ---------------------------------------------------------------- 6) DNS transient failover & aligned INTL default gateway
 print("[6] DNS transient failover, launcher INTL gateway default & SSRF preservation")
-check("QoderManager.cs and start-qoder-proxy.bat default QD_INTL_GATEWAY to https://api.qoder.sh",
+check("qoder2api.cs and start-qoder-proxy.bat default QD_INTL_GATEWAY to https://api.qoder.sh",
       'SetEnvDefault(envMap, "QD_INTL_GATEWAY", "https://api.qoder.sh");' in _cs
       and 'QD_INTL_GATEWAY=https://api.qoder.sh' in _start_bat
       and "api1.qoder.sh" not in _cs and "api1.qoder.sh" not in _start_bat)
@@ -514,25 +514,25 @@ check("http_json does NOT retry SSRF private-IP rejection (fails on attempt 1)",
       _ssrf_blocked and _ssrf_calls[0] == 1, (_ssrf_blocked, _ssrf_calls[0]))
 
 # ---------------------------------------------------------------- 7) Single-file Windows Setup installer invariants
-print("[7] Single-file Windows installer (QoderManagerSetup.exe) & CI invariants")
-_setup_cs = open(os.path.join(ROOT, "windows", "installer", "QoderManagerSetup.cs"), encoding="utf-8").read()
-_setup_man = open(os.path.join(ROOT, "windows", "installer", "QoderManagerSetup.manifest"), encoding="utf-8").read()
+print("[7] Single-file Windows installer (qoder2apiSetup.exe) & CI invariants")
+_setup_cs = open(os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.cs"), encoding="utf-8").read()
+_setup_man = open(os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.manifest"), encoding="utf-8").read()
 _setup_ps1 = open(os.path.join(ROOT, "windows", "installer", "build-setup.ps1"), encoding="utf-8").read()
 _m_scs = re.search(r'AssemblyVersion\("([^"]+)"\)', _setup_cs)
 _m_sman = re.search(r'assemblyIdentity\s+version="([^"]+)"', _setup_man)
-check("QoderManagerSetup.cs and manifest versions match qoder_proxy.VERSION",
+check("qoder2apiSetup.cs and manifest versions match qoder_proxy.VERSION",
       _m_scs and _m_sman and _m_scs.group(1) == P.VERSION + ".0" and _m_sman.group(1) == P.VERSION + ".0",
       (P.VERSION, _m_scs and _m_scs.group(1), _m_sman and _m_sman.group(1)))
-check("QoderManagerSetup.cs enforces Zip-Slip path boundary, stdin password piping & accounts/logs preservation",
+check("qoder2apiSetup.cs enforces Zip-Slip path boundary, stdin password piping & accounts/logs preservation",
       "StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase)" in _setup_cs
       and "RedirectStandardInput = true" in _setup_cs
       and 'normRel.StartsWith("accounts/"' in _setup_cs
       and "ContainsPathWithBoundary(" in _setup_cs)
 check("build-setup.ps1 verifies official Python embeddable SHA-256 and patches python*._pth with '..'",
       "PythonSha256" in _setup_ps1 and "SHA-256 mismatch" in _setup_ps1 and 'python*._pth' in _setup_ps1)
-check("release.yml and tests.yml integrate QoderManagerSetup.exe build, compile smoke & version assert",
-      "build-setup.ps1" in _rel_yml and "QoderManagerSetup.exe" in _rel_yml
-      and "QoderManagerSetup.cs" in _tests_yml and "QoderManagerSetup.manifest" in _tests_yml)
+check("release.yml and tests.yml integrate qoder2apiSetup.exe build, compile smoke & version assert",
+      "build-setup.ps1" in _rel_yml and "qoder2apiSetup.exe" in _rel_yml
+      and "qoder2apiSetup.cs" in _tests_yml and "qoder2apiSetup.manifest" in _tests_yml)
 
 # ---------------------------------------------------------------- 8) Global outbound proxy settings & hot-reload
 print("[8] Global outbound proxy settings (direct / system / custom / env) & credential preservation")

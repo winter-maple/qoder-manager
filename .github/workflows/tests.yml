@@ -112,24 +112,24 @@ jobs:
       - name: Install pinned pywebview for WebView2 runtime DLLs
         shell: pwsh
         run: python -m pip install "pywebview==5.4"
-      - name: Compile QoderManager.exe
+      - name: Compile qoder2api.exe
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File windows\desktop\build.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path "QoderManager.exe")) { throw "QoderManager.exe not built" }
-      - name: Compile QoderManagerSetup.cs smoke check
+          if (-not (Test-Path "qoder2api.exe")) { throw "qoder2api.exe not built" }
+      - name: Compile qoder2apiSetup.cs smoke check
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          & $csc /nologo /optimize+ /warn:4 /target:winexe /platform:x64 /utf8output /codepage:65001 /win32manifest:windows\installer\QoderManagerSetup.manifest /out:QoderManagerSetup_compilecheck.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Management.dll /reference:System.Windows.Forms.dll windows\installer\QoderManagerSetup.cs
+          & $csc /nologo /optimize+ /warn:4 /target:winexe /platform:x64 /utf8output /codepage:65001 /win32manifest:windows\installer\qoder2apiSetup.manifest /out:qoder2apiSetup_compilecheck.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Management.dll /reference:System.Windows.Forms.dll windows\installer\qoder2apiSetup.cs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item QoderManagerSetup_compilecheck.exe -Force -ErrorAction SilentlyContinue
+          Remove-Item qoder2apiSetup_compilecheck.exe -Force -ErrorAction SilentlyContinue
 
   # 发版与日常 PR 纪律：qoder_proxy.py VERSION、桌面端 AssemblyVersion、
-  # QoderManager.manifest、web/package.json 四处源码版本必须一致；v* tag 还须与源码一致。
+  # qoder2api.manifest、web/package.json 四处源码版本必须一致；v* tag 还须与源码一致。
   version-assert:
     name: source versions (& tag) match
     runs-on: ubuntu-latest
@@ -139,12 +139,12 @@ jobs:
         run: |
           set -euo pipefail
           SRC=$(grep -oP 'VERSION = "\K[^"]+' qoder_proxy.py | head -n1 || true)
-          DESK=$(grep -oP 'AssemblyVersion\("\K[^"]+' windows/desktop/QoderManager.cs | head -n1 || true)
-          DESK_FILE=$(grep -oP 'AssemblyFileVersion\("\K[^"]+' windows/desktop/QoderManager.cs | head -n1 || true)
-          MANIFEST=$(grep -oP 'assemblyIdentity\s+version="\K[^"]+' windows/desktop/QoderManager.manifest | head -n1 || true)
-          SETUP_CS=$(grep -oP 'AssemblyVersion\("\K[^"]+' windows/installer/QoderManagerSetup.cs | head -n1 || true)
-          SETUP_FILE=$(grep -oP 'AssemblyFileVersion\("\K[^"]+' windows/installer/QoderManagerSetup.cs | head -n1 || true)
-          SETUP_MAN=$(grep -oP 'assemblyIdentity\s+version="\K[^"]+' windows/installer/QoderManagerSetup.manifest | head -n1 || true)
+          DESK=$(grep -oP 'AssemblyVersion\("\K[^"]+' windows/desktop/qoder2api.cs | head -n1 || true)
+          DESK_FILE=$(grep -oP 'AssemblyFileVersion\("\K[^"]+' windows/desktop/qoder2api.cs | head -n1 || true)
+          MANIFEST=$(grep -oP 'assemblyIdentity\s+version="\K[^"]+' windows/desktop/qoder2api.manifest | head -n1 || true)
+          SETUP_CS=$(grep -oP 'AssemblyVersion\("\K[^"]+' windows/installer/qoder2apiSetup.cs | head -n1 || true)
+          SETUP_FILE=$(grep -oP 'AssemblyFileVersion\("\K[^"]+' windows/installer/qoder2apiSetup.cs | head -n1 || true)
+          SETUP_MAN=$(grep -oP 'assemblyIdentity\s+version="\K[^"]+' windows/installer/qoder2apiSetup.manifest | head -n1 || true)
           WEBVER=$(python3 -c 'import json; print(json.load(open("web/package.json"))["version"])')
           echo "source: version=$SRC desktop=$DESK/$DESK_FILE manifest=$MANIFEST setup=$SETUP_CS/$SETUP_FILE setup_manifest=$SETUP_MAN web=$WEBVER ref=$GITHUB_REF"
           if [ -z "$SRC" ]; then
@@ -152,27 +152,27 @@ jobs:
             exit 1
           fi
           if [ -z "$DESK" ] || [ "$DESK" != "${SRC}.0" ]; then
-            echo "::error::QoderManager.cs AssemblyVersion ($DESK) != ${SRC}.0"
+            echo "::error::qoder2api.cs AssemblyVersion ($DESK) != ${SRC}.0"
             exit 1
           fi
           if [ -z "$DESK_FILE" ] || [ "$DESK_FILE" != "${SRC}.0" ]; then
-            echo "::error::QoderManager.cs AssemblyFileVersion ($DESK_FILE) != ${SRC}.0"
+            echo "::error::qoder2api.cs AssemblyFileVersion ($DESK_FILE) != ${SRC}.0"
             exit 1
           fi
           if [ -z "$MANIFEST" ] || [ "$MANIFEST" != "${SRC}.0" ]; then
-            echo "::error::QoderManager.manifest version ($MANIFEST) != ${SRC}.0"
+            echo "::error::qoder2api.manifest version ($MANIFEST) != ${SRC}.0"
             exit 1
           fi
           if [ -z "$SETUP_CS" ] || [ "$SETUP_CS" != "${SRC}.0" ]; then
-            echo "::error::QoderManagerSetup.cs AssemblyVersion ($SETUP_CS) != ${SRC}.0"
+            echo "::error::qoder2apiSetup.cs AssemblyVersion ($SETUP_CS) != ${SRC}.0"
             exit 1
           fi
           if [ -z "$SETUP_FILE" ] || [ "$SETUP_FILE" != "${SRC}.0" ]; then
-            echo "::error::QoderManagerSetup.cs AssemblyFileVersion ($SETUP_FILE) != ${SRC}.0"
+            echo "::error::qoder2apiSetup.cs AssemblyFileVersion ($SETUP_FILE) != ${SRC}.0"
             exit 1
           fi
           if [ -z "$SETUP_MAN" ] || [ "$SETUP_MAN" != "${SRC}.0" ]; then
-            echo "::error::QoderManagerSetup.manifest version ($SETUP_MAN) != ${SRC}.0"
+            echo "::error::qoder2apiSetup.manifest version ($SETUP_MAN) != ${SRC}.0"
             exit 1
           fi
           if [ "$WEBVER" != "$SRC" ]; then

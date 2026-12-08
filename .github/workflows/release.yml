@@ -73,27 +73,27 @@ jobs:
             throw "Release tag ($tag) does not match qoder_proxy.py VERSION ($srcVer)"
           }
 
-          $csContent = Get-Content -Raw -Encoding UTF8 "windows\desktop\QoderManager.cs"
+          $csContent = Get-Content -Raw -Encoding UTF8 "windows\desktop\qoder2api.cs"
           if ($csContent -notmatch 'AssemblyVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
-            throw "QoderManager.cs AssemblyVersion missing or does not match $srcVer.0"
+            throw "qoder2api.cs AssemblyVersion missing or does not match $srcVer.0"
           }
           if ($csContent -notmatch 'AssemblyFileVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
-            throw "QoderManager.cs AssemblyFileVersion missing or does not match $srcVer.0"
+            throw "qoder2api.cs AssemblyFileVersion missing or does not match $srcVer.0"
           }
-          $manifestContent = Get-Content -Raw -Encoding UTF8 "windows\desktop\QoderManager.manifest"
+          $manifestContent = Get-Content -Raw -Encoding UTF8 "windows\desktop\qoder2api.manifest"
           if ($manifestContent -notmatch 'assemblyIdentity\s+version="([^"]+)"' -or $Matches[1] -ne "$srcVer.0") {
-            throw "QoderManager.manifest version missing or does not match $srcVer.0"
+            throw "qoder2api.manifest version missing or does not match $srcVer.0"
           }
-          $setupCsContent = Get-Content -Raw -Encoding UTF8 "windows\installer\QoderManagerSetup.cs"
+          $setupCsContent = Get-Content -Raw -Encoding UTF8 "windows\installer\qoder2apiSetup.cs"
           if ($setupCsContent -notmatch 'AssemblyVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
-            throw "QoderManagerSetup.cs AssemblyVersion missing or does not match $srcVer.0"
+            throw "qoder2apiSetup.cs AssemblyVersion missing or does not match $srcVer.0"
           }
           if ($setupCsContent -notmatch 'AssemblyFileVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
-            throw "QoderManagerSetup.cs AssemblyFileVersion missing or does not match $srcVer.0"
+            throw "qoder2apiSetup.cs AssemblyFileVersion missing or does not match $srcVer.0"
           }
-          $setupManContent = Get-Content -Raw -Encoding UTF8 "windows\installer\QoderManagerSetup.manifest"
+          $setupManContent = Get-Content -Raw -Encoding UTF8 "windows\installer\qoder2apiSetup.manifest"
           if ($setupManContent -notmatch 'assemblyIdentity\s+version="([^"]+)"' -or $Matches[1] -ne "$srcVer.0") {
-            throw "QoderManagerSetup.manifest version missing or does not match $srcVer.0"
+            throw "qoder2apiSetup.manifest version missing or does not match $srcVer.0"
           }
           $webPkg = Get-Content -Raw -Encoding UTF8 "web\package.json" | ConvertFrom-Json
           if ($webPkg.version -ne $srcVer) {
@@ -128,14 +128,14 @@ jobs:
           python -m pip install "pywebview==5.4"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build QoderManager.exe desktop shell
+      - name: Build qoder2api.exe desktop shell
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File windows\desktop\build.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path "QoderManager.exe")) {
-            throw "QoderManager.exe was not built"
+          if (-not (Test-Path "qoder2api.exe")) {
+            throw "qoder2api.exe was not built"
           }
 
       - name: Stage clean portable bundle and run self-test
@@ -146,7 +146,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $tag = [string]$env:REL_TAG
-          $bundleName = "QoderManager-$tag-windows-x64"
+          $bundleName = "qoder2api-$tag-windows-x64"
           $distDir = Join-Path (Get-Location) "dist"
           $stageDir = Join-Path $distDir $bundleName
 
@@ -171,7 +171,7 @@ jobs:
             "start-qoder-proxy.bat",
             "stop-qoder-proxy.bat",
             "allow-firewall.bat",
-            "QoderManager.exe",
+            "qoder2api.exe",
             "README.md",
             "WEBUI.md",
             "CHANGELOG.md",
@@ -186,15 +186,15 @@ jobs:
           Copy-Item "desktop-runtime" -Destination (Join-Path $stageDir "desktop-runtime") -Recurse -Force
           Copy-Item "web\out\*" -Destination (Join-Path $stageDir "web\out") -Recurse -Force
 
-          # Verify portable directory itself passes QoderManager.exe --self-test
+          # Verify portable directory itself passes qoder2api.exe --self-test
           Push-Location $stageDir
           try {
-            $proc = Start-Process -FilePath (Join-Path $stageDir "QoderManager.exe") -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+            $proc = Start-Process -FilePath (Join-Path $stageDir "qoder2api.exe") -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
             if (Test-Path "logs\desktop-selftest.txt") {
               Get-Content "logs\desktop-selftest.txt" -Encoding UTF8 | Write-Host
             }
             if ($proc.ExitCode -ne 0) {
-              throw "QoderManager.exe --self-test failed with exit code $($proc.ExitCode)"
+              throw "qoder2api.exe --self-test failed with exit code $($proc.ExitCode)"
             }
           } finally {
             Pop-Location
@@ -217,15 +217,15 @@ jobs:
           Write-Host "SHA256: $hash"
 
           # Build all-in-one single-file installer (bundles official Python 3.12 embeddable runtime)
-          $setupExePath = Join-Path $distDir "QoderManagerSetup.exe"
+          $setupExePath = Join-Path $distDir "qoder2apiSetup.exe"
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File windows\installer\build-setup.ps1 -SkipWebBuild -SkipDesktopBuild -VerifySilentInstall -OutputPath $setupExePath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path $setupExePath)) {
-            throw "QoderManagerSetup.exe was not built"
+            throw "qoder2apiSetup.exe was not built"
           }
           $setupShaPath = "$setupExePath.sha256"
           $setupHash = (Get-FileHash -Path $setupExePath -Algorithm SHA256).Hash.ToLowerInvariant()
-          Add-Content -Path $shaPath -Value "$setupHash  QoderManagerSetup.exe" -Encoding Ascii
+          Add-Content -Path $shaPath -Value "$setupHash  qoder2apiSetup.exe" -Encoding Ascii
 
           # Build deterministic self-update tarball (runtime Python + catalogs + prebuilt web/out; zero tests/accounts/exe)
           $updateTarName = "qoder2api-$tag-update.tar.gz"
@@ -341,20 +341,20 @@ jobs:
 
           body = "\n".join(section_lines).strip()
           if not body:
-              body = f"## {tag}\n\nQoder Manager {tag} 正式发布。"
+              body = f"## {tag}\n\nqoder2api {tag} 正式发布。"
 
           footer = textwrap.dedent(f"""
           ---
 
           ### 下载与运行
 
-          - **Windows 单文件一键安装包（推荐，免装 Python / Node.js）**：下载下方 `QoderManagerSetup.exe` 双击安装（默认用户级安装到 `%LocalAppData%\\QoderManager`，内置官方 Python 3.12 运行时，首次安装可在向导中直接设置面板密码，覆盖升级自动保留 `accounts` 与 `logs`；可在 Windows「设置 → 应用」卸载）。
-          - **Windows 轻量便携包**：下载 `{zip_name}` 解压后，先在终端执行 `python qoder_proxy.py --set-panel-password`，再双击 `QoderManager.exe` 启动（需本机已安装 Python 3.9+）。
+          - **Windows 单文件一键安装包（推荐，免装 Python / Node.js）**：下载下方 `qoder2apiSetup.exe` 双击安装（默认用户级安装到 `%LocalAppData%\\qoder2api`，内置官方 Python 3.12 运行时，首次安装可在向导中直接设置面板密码，覆盖升级自动保留 `accounts` 与 `logs`；可在 Windows「设置 → 应用」卸载）。
+          - **Windows 轻量便携包**：下载 `{zip_name}` 解压后，先在终端执行 `python qoder_proxy.py --set-panel-password`，再双击 `qoder2api.exe` 启动（需本机已安装 Python 3.9+）。
           - **Docker 多架构镜像（amd64 / arm64）**：
             ```bash
             docker pull ghcr.io/{repo.lower()}:{ver}
             ```
-          - **文件校验**：请使用 `SHA256SUMS.txt` 或 `QoderManagerSetup.exe.sha256` 核对安装包完整性。
+          - **文件校验**：请使用 `SHA256SUMS.txt` 或 `qoder2apiSetup.exe.sha256` 核对安装包完整性。
           """).strip()
 
           os.makedirs("dist", exist_ok=True)
@@ -402,11 +402,11 @@ jobs:
           if ($LASTEXITCODE -eq 0) { $exists = $true }
 
           if ($exists) {
-            gh release edit $tag --title "Qoder Manager $tag" --notes-file $notesPath
+            gh release edit $tag --title "qoder2api $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             gh release upload $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --title "Qoder Manager $tag" --notes-file $notesPath
+            gh release create $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --title "qoder2api $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

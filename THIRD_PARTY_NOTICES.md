@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Qoder Manager incorporates, adapts, or builds upon the following open-source projects. We are deeply grateful to their authors and contributors.
+qoder2api incorporates, adapts, or builds upon the following open-source projects. We are deeply grateful to their authors and contributors.
 
 ---
 
@@ -16,7 +16,7 @@ Qoder Manager incorporates, adapts, or builds upon the following open-source pro
 ## 2. WorkBuddy Manager
 
 - **Repository**: https://github.com/ithtelab/workbuddy-manager
-- **Scope**: Next.js 15 dark console WebUI architecture, multi-page dashboard layout, i18n framework, interactive components, and visual design system adapted for Qoder Manager.
+- **Scope**: Next.js 15 dark console WebUI architecture, multi-page dashboard layout, i18n framework, interactive components, and visual design system adapted for qoder2api.
 - **License**: MIT License
 - **Copyright**: Copyright (c) 2026 WorkBuddy Manager contributors
 

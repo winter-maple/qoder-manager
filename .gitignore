@@ -38,9 +38,12 @@ python/
 _acc/
 
 # ---- Windows 桌面客户端与单文件安装包编译产物 ----
+qoder2api.exe
+qoder2apiSetup.exe
 QoderManager.exe
 QoderManagerSetup.exe
 desktop-runtime/
+windows/desktop/qoder2api.ico
 windows/desktop/QoderManager.ico
 windows/installer/.cache/
 windows/installer/dist/

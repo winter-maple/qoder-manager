@@ -1,4 +1,4 @@
-# Build QoderManagerSetup.exe (All-in-One Single-File Windows Installer with Bundled Python 3.12)
+# Build qoder2apiSetup.exe (All-in-One Single-File Windows Installer with Bundled Python 3.12)
 # Uses Windows built-in .NET Framework 4.x csc.exe (zero external installer SDK required).
 #
 # Usage:
@@ -34,15 +34,15 @@ function Get-Sha256Hex {
 
 $InstallerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $InstallerDir)
-$SourceFile = Join-Path $InstallerDir "QoderManagerSetup.cs"
-$ManifestFile = Join-Path $InstallerDir "QoderManagerSetup.manifest"
+$SourceFile = Join-Path $InstallerDir "qoder2apiSetup.cs"
+$ManifestFile = Join-Path $InstallerDir "qoder2apiSetup.manifest"
 $DesktopBuildScript = Join-Path $RepoRoot "windows\desktop\build.ps1"
-$IconFile = Join-Path $RepoRoot "windows\desktop\QoderManager.ico"
+$IconFile = Join-Path $RepoRoot "windows\desktop\qoder2api.ico"
 $CacheDir = Join-Path $InstallerDir ".cache"
 $DistDir = Join-Path $RepoRoot "dist"
 
 if (-not $OutputPath) {
-    $OutputPath = Join-Path $DistDir "QoderManagerSetup.exe"
+    $OutputPath = Join-Path $DistDir "qoder2apiSetup.exe"
 }
 
 # 1. Validate cross-file version sync
@@ -54,14 +54,14 @@ $AppVer = $Matches[1]
 
 $setupCsTxt = Get-Content -Raw -Encoding UTF8 $SourceFile
 if ($setupCsTxt -notmatch 'AssemblyVersion\("([^"]+)"\)' -or $Matches[1] -ne "$AppVer.0") {
-    throw "QoderManagerSetup.cs AssemblyVersion missing or does not match $AppVer.0"
+    throw "qoder2apiSetup.cs AssemblyVersion missing or does not match $AppVer.0"
 }
 if ($setupCsTxt -notmatch 'AssemblyFileVersion\("([^"]+)"\)' -or $Matches[1] -ne "$AppVer.0") {
-    throw "QoderManagerSetup.cs AssemblyFileVersion missing or does not match $AppVer.0"
+    throw "qoder2apiSetup.cs AssemblyFileVersion missing or does not match $AppVer.0"
 }
 $setupManTxt = Get-Content -Raw -Encoding UTF8 $ManifestFile
 if ($setupManTxt -notmatch 'assemblyIdentity\s+version="([^"]+)"' -or $Matches[1] -ne "$AppVer.0") {
-    throw "QoderManagerSetup.manifest version missing or does not match $AppVer.0"
+    throw "qoder2apiSetup.manifest version missing or does not match $AppVer.0"
 }
 
 # 2. Locate .NET Framework 4.x csc.exe (x64 preferred)
@@ -75,7 +75,7 @@ if (-not (Test-Path $CscExe)) {
     throw "Cannot locate .NET Framework 4.x csc.exe"
 }
 
-# 3. Ensure WebUI static export and QoderManager.exe exist
+# 3. Ensure WebUI static export and qoder2api.exe exist
 $WebOutIndex = Join-Path $RepoRoot "web\out\index.html"
 if (-not $SkipWebBuild -or -not (Test-Path $WebOutIndex)) {
     Write-Host "[1/7] Building Next.js WebUI static export (web/out)..."
@@ -90,13 +90,13 @@ if (-not $SkipWebBuild -or -not (Test-Path $WebOutIndex)) {
     Write-Host "[1/7] Reusing existing web/out/index.html"
 }
 
-$DesktopExe = Join-Path $RepoRoot "QoderManager.exe"
+$DesktopExe = Join-Path $RepoRoot "qoder2api.exe"
 if (-not $SkipDesktopBuild -or -not (Test-Path $DesktopExe) -or -not (Test-Path $IconFile)) {
-    Write-Host "[2/7] Building QoderManager.exe desktop shell..."
+    Write-Host "[2/7] Building qoder2api.exe desktop shell..."
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File $DesktopBuildScript
     if ($LASTEXITCODE -ne 0) { throw "windows\desktop\build.ps1 failed ($LASTEXITCODE)" }
 } else {
-    Write-Host "[2/7] Reusing existing QoderManager.exe and icon"
+    Write-Host "[2/7] Reusing existing qoder2api.exe and icon"
 }
 
 # 4. Obtain and SHA-256 verify official Python Windows Embeddable x64 ZIP
@@ -122,7 +122,7 @@ Write-Host "      Verified Python zip SHA-256: $actualPySha"
 Write-Host "[4/7] Staging clean all-in-one payload for v$AppVer..."
 $workRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("qm-setup-stage-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 $stageDir = Join-Path $workRoot "payload"
-$payloadZip = Join-Path $workRoot "QoderManager.Payload.zip"
+$payloadZip = Join-Path $workRoot "qoder2api.Payload.zip"
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
 try {
@@ -145,7 +145,7 @@ try {
         "start-qoder-proxy.bat",
         "stop-qoder-proxy.bat",
         "allow-firewall.bat",
-        "QoderManager.exe",
+        "qoder2api.exe",
         "README.md",
         "WEBUI.md",
         "CHANGELOG.md",
@@ -176,20 +176,20 @@ try {
         Set-Content -Path $pthFile.FullName -Value $newPth -Encoding Ascii
     }
 
-    # Smoke-test staged bundled python + QoderManager.exe --self-test BEFORE zipping
-    Write-Host "[5/7] Smoke-testing bundled Python runtime & staged QoderManager.exe..."
+    # Smoke-test staged bundled python + qoder2api.exe --self-test BEFORE zipping
+    Write-Host "[5/7] Smoke-testing bundled Python runtime & staged qoder2api.exe..."
     $stagedPy = Join-Path $pyStageDir "python.exe"
     Push-Location $stageDir
     try {
         & $stagedPy -c "import sys, ssl, sqlite3, qoder_proxy, qoder_accounts, qoder_wb_compat, qoder_settings; print('BUNDLED_PY_OK', sys.version.split()[0], qoder_proxy.VERSION)"
         if ($LASTEXITCODE -ne 0) { throw "Bundled Python import smoke-test failed ($LASTEXITCODE)" }
 
-        $p = Start-Process -FilePath (Join-Path $stageDir "QoderManager.exe") -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+        $p = Start-Process -FilePath (Join-Path $stageDir "qoder2api.exe") -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
         if (Test-Path "logs\desktop-selftest.txt") {
             Get-Content "logs\desktop-selftest.txt" -Encoding UTF8 | Write-Host
         }
         if ($p.ExitCode -ne 0) {
-            throw "Staged QoderManager.exe --self-test failed with exit code $($p.ExitCode)"
+            throw "Staged qoder2api.exe --self-test failed with exit code $($p.ExitCode)"
         }
         # Clean transient logs and __pycache__ generated during smoke test
         if (Test-Path "logs") { Remove-Item "logs" -Recurse -Force }
@@ -219,7 +219,7 @@ try {
         "/codepage:65001",
         "/win32icon:$IconFile",
         "/win32manifest:$ManifestFile",
-        "/resource:$payloadZip,QoderManager.Payload.zip",
+        "/resource:$payloadZip,qoder2api.Payload.zip",
         "/out:$OutputPath",
         "/reference:System.dll",
         "/reference:System.Core.dll",
@@ -232,18 +232,18 @@ try {
     )
     & $CscExe @cscArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "csc.exe compilation failed for QoderManagerSetup.exe ($LASTEXITCODE)"
+        throw "csc.exe compilation failed for qoder2apiSetup.exe ($LASTEXITCODE)"
     }
 
-    Write-Host "[7/7] Verifying QoderManagerSetup.exe --self-test & writing .sha256..."
+    Write-Host "[7/7] Verifying qoder2apiSetup.exe --self-test & writing .sha256..."
     $st = Start-Process -FilePath $OutputPath -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
     if ($st.ExitCode -ne 0) {
-        throw "QoderManagerSetup.exe --self-test failed ($($st.ExitCode))"
+        throw "qoder2apiSetup.exe --self-test failed ($($st.ExitCode))"
     }
 
     if ($VerifySilentInstall) {
         $e2eDir = Join-Path ([System.IO.Path]::GetTempPath()) ("qm-setup-e2e-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
-        $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\QoderManager"
+        $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\qoder2api"
         $regBackup = $null
         if (Test-Path $regPath) {
             $regBackup = @{}
@@ -260,17 +260,17 @@ try {
             if ($inst.ExitCode -ne 0) {
                 throw "Silent install E2E failed with exit code $($inst.ExitCode)"
             }
-            $e2eExe = Join-Path $e2eDir "QoderManager.exe"
+            $e2eExe = Join-Path $e2eDir "qoder2api.exe"
             $e2ePy = Join-Path $e2eDir "python\python.exe"
             if (-not (Test-Path $e2eExe) -or -not (Test-Path $e2ePy)) {
-                throw "Silent install E2E missing installed QoderManager.exe or python\python.exe"
+                throw "Silent install E2E missing installed qoder2api.exe or python\python.exe"
             }
             Push-Location $e2eDir
             try {
                 & $e2ePy -c "import qoder_proxy, qoder_settings; print('E2E_PY_OK', qoder_proxy.VERSION)"
                 if ($LASTEXITCODE -ne 0) { throw "Installed bundled python check failed" }
                 $e2eSt = Start-Process -FilePath $e2eExe -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
-                if ($e2eSt.ExitCode -ne 0) { throw "Installed QoderManager.exe --self-test failed ($($e2eSt.ExitCode))" }
+                if ($e2eSt.ExitCode -ne 0) { throw "Installed qoder2api.exe --self-test failed ($($e2eSt.ExitCode))" }
             } finally {
                 Pop-Location
             }
