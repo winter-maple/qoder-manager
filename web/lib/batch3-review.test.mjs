@@ -97,10 +97,17 @@ const readWeb = (rel) => fs.readFileSync(path.join(WEB, rel), 'utf8');
 
 // 8. ManagementBar storage try/catch & skipServer logout; FloatingDock Link; AiChatInput IME
 {
-  const bar = readWeb('components/common/layout/ManagementBar.tsx');
-  assert.ok(bar.includes('logout({skipServer: true})'), 'revokeSessions skips redundant /api/logout');
-  assert.ok(!/^\s*window\.localStorage\.(get|set)Item/m.test(bar.replace(/try\s*\{[^}]*\}/gs, '')),
-    'ManagementBar wraps all localStorage accesses in try/catch');
+  const profile = readWeb('components/common/layout/ProfileDialog.tsx');
+  assert.ok(profile.includes('logout({skipServer: true})'), 'revokeSessions skips redundant /api/logout');
+  for (const rel of [
+    'components/common/layout/ManagementBar.tsx',
+    'components/common/layout/useDockPosition.ts',
+    'components/common/layout/DockTipBubble.tsx',
+  ]) {
+    const src = readWeb(rel);
+    assert.ok(!/^\s*window\.localStorage\.(get|set)Item/m.test(src.replace(/try\s*\{[^}]*\}/gs, '')),
+      `${rel} wraps all localStorage accesses in try/catch`);
+  }
 
   const dock = readWeb('components/ui/floating-dock.tsx');
   assert.ok(dock.includes("import Link from 'next/link'") && dock.includes('<Link'), 'FloatingDock uses Next.js Link');
@@ -111,14 +118,15 @@ const readWeb = (rel) => fs.readFileSync(path.join(WEB, rel), 'utf8');
 
 // 9. Settings split save; not-found spacing; 5 locales
 {
-  const settings = readWeb('app/(main)/settings/layout.tsx');
-  assert.ok(settings.includes('async function saveBannedModels()'), 'Settings separates banned_models save');
+  const banned = readWeb('components/common/settings/BannedModelsCard.tsx');
+  const gateway = readWeb('components/common/settings/GatewayCoreCard.tsx');
+  assert.ok(banned.includes('async function saveBannedModels()'), 'Settings separates banned_models save');
   assert.ok(
-    !settings.includes('disabled={Boolean(teamMaxConcurrencyEnv)}'),
+    !gateway.includes('disabled={Boolean(teamMaxConcurrencyEnv)}'),
     'Settings allows panel hot-override of team_max_concurrency even when QD_TEAM_MAX_CONCURRENCY env is set',
   );
   assert.ok(
-    settings.includes('team_max_concurrency: concPayload'),
+    gateway.includes('team_max_concurrency: concPayload'),
     'Settings sends team_max_concurrency so panel can override or clear back to env/default',
   );
 
