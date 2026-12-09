@@ -2824,8 +2824,13 @@ check("Responses 流式：泄漏不回显为 output_text，转为 function_call 
       _text27 == "" and _fc27 and _fc27[0].get("name") == "terminal",
       (_text27, _fc27))
 
-_src27 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "qoder_proxy.py"), encoding="utf-8").read()
+_src27 = (
+    open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "qoder_proxy.py"), encoding="utf-8").read()
+    + "\n"
+    + open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "qoder_tool_recovery.py"), encoding="utf-8").read()
+)
 check("写入侧只引用 LEAK_MARKER 常量（无重复字面量）",
       _src27.count(json.dumps(P.LEAK_MARKER, ensure_ascii=False)) == 1
       and "LEAK_MARKER + " in _src27,

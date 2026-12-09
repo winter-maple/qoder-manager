@@ -9,7 +9,9 @@
 
 | 文件 | 职责 |
 |---|---|
-| `qoder_proxy.py` | 主程序：HTTP 路由、上游请求、协议转换、用量统计、看板鉴权 |
+| `qoder_proxy.py` | 主程序：HTTP 路由、上游请求、用量统计、看板鉴权（工具恢复与 Responses 协议已拆至独立模块并保留门面导出） |
+| `qoder_tool_recovery.py` | DeepSeek DSML / 泄漏工具调用回读 / 伪 XML 恢复与 SSE 流式工具守卫 |
+| `qoder_responses.py` | OpenAI Responses API (`/v1/responses`) 与 Chat Completions 双向翻译及 SSE 事件流 |
 | `qoder_anthropic.py` | Anthropic Messages 与 Chat 请求之间的双向转换 |
 | `qoder_sign.py` | COSY 签名、自定义 Base64；AES / GCM / RSA / DPAPI / QMC 的纯 Python 实现 |
 | `qoder_accounts.py` | 双区账号池、OAuth 设备授权、PAT、Token 生命周期、本机凭证扫描、机器身份 |

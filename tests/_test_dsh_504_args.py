@@ -8,9 +8,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_tool_recovery.py"])
 
 _src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_rec_src = io.open(os.path.join(ROOT, "qoder_tool_recovery.py"), encoding="utf-8").read()
 
 print("[504] 首字超时：同账号重试没有意义，直接换账号")
 check("有 _is_first_token_timeout", "def _is_first_token_timeout(" in _src)
@@ -28,7 +29,7 @@ check("命中后不再走同账号退避重试",
 check("记一条 WARN 便于排查", "rotating to another account" in _seg)
 
 print("[args] 坏 JSON 参数尽量修复，修不好才 fail-closed")
-check("有 _repair_args_json", "def _repair_args_json(" in _src)
+check("有 _repair_args_json", "def _repair_args_json(" in _rec_src)
 check("内层裸引号能修",
       json.loads(P._repair_args_json('{"command":"echo "hi" && ls"}'))["command"]
       == 'echo "hi" && ls')
@@ -38,13 +39,13 @@ check("彻底坏的返回 None（不伪造调用）", P._repair_args_json("{bad"
 check("空串返回空串", P._repair_args_json("") == "")
 
 print("[args] 解析器与坏参数判定都用上修复")
-_p = _src.index("def parse_leaked_tool_calls(")
-_pseg = _src[_p:_src.index("def _leak_body_offset(", _p)]
+_p = _rec_src.index("def parse_leaked_tool_calls(")
+_pseg = _rec_src[_p:_rec_src.index("def _leak_body_offset(", _p)]
 check("parse 里 arguments 非法先尝试修复", "_repair_args_json(args)" in _pseg)
 check("修复成功会计数（RECOVERY_STATS.args_repaired）",
       'RECOVERY_STATS["args_repaired"]' in _pseg.replace('\"', '"'))
-_b = _src.index("def _echo_with_bad_args(")
-_bseg = _src[_b:_src.index("def ", _b + 10)]
+_b = _rec_src.index("def _echo_with_bad_args(")
+_bseg = _rec_src[_b:_rec_src.index("def ", _b + 10)]
 check("坏参数判定容忍「可修复」的参数",
       "if _repair_args_json(args) is None:" in _bseg)
 

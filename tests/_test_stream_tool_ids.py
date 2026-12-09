@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_tool_recovery.py"])
 
 
 def frame(delta, finish=None, cid="c1", model="m"):
@@ -108,7 +108,7 @@ check("#47 端到端（回读路径）tool_calls 带非空 id",
       len(_e2e) == 1 and bool(_e2e[0].get("id")), _e2e)
 
 # ---- 7) 静态钉住：出口确实是包装器（防重构绕过）
-_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = open(os.path.join(ROOT, "qoder_tool_recovery.py"), encoding="utf-8").read()
 check("#47 recover_leaked_tool_calls 确实包了 _sse_fill_tool_call_ids",
       "_sse_fill_tool_call_ids(" in _src
       and "_sse_recover_dsml(" in _src

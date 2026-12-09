@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_responses.py"])
 
 # ---------------------------------------------------------------- 排队模式
 print("[87] 排队模式与中文原因")
@@ -77,8 +77,9 @@ check("#87 parallel_tool_calls 默认 True",
 _chat2 = P.responses_to_chat({"model": "m", "input": "hi",
                              "parallel_tool_calls": False})
 check("#87 显式 parallel_tool_calls 保留", _chat2.get("parallel_tool_calls") is False)
+_resp_src = open(os.path.join(ROOT, "qoder_responses.py"), encoding="utf-8").read()
 check("#87 未实现字段会显式告警（store/previous_response_id）",
-      "_note_ignored_responses" in _src and "not implemented" in _src)
+      "_note_ignored_responses" in _resp_src and "not implemented" in _resp_src)
 
 # ---------------------------------------------------------------- 质量指标
 print("[87] 质量指标 quality_snapshot")

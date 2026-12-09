@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_anthropic.py", "qoder_proxy.py", "qoder_accounts.py"])
+declare_suite(__file__, ["qoder_anthropic.py", "qoder_proxy.py", "qoder_responses.py", "qoder_accounts.py"])
 import qoder_anthropic as AN       # noqa: E402
 
 SUP = ["low", "high", "max"]       # dfmodel 实际支持的三档
@@ -163,7 +163,11 @@ P.normalize_tools(_obj63)
 check("#63 normalize_tools 同样过滤未知类型",
       all(t.get("type") in (None, "function") for t in _obj63["tools"]),
       [t.get("type") for t in _obj63["tools"]])
-_src63 = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src63 = (
+    open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+    + "\n"
+    + open(os.path.join(ROOT, "qoder_responses.py"), encoding="utf-8").read()
+)
 check("#63 responses 工具转换与 chat 规范化两处都过滤",
       "_log_unsupported_tool(_kind, \"responses-tools\")" in _src63
       and "_log_unsupported_tool(_kind2, \"chat-tools\")" in _src63)
