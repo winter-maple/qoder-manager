@@ -72,7 +72,7 @@ const readWeb = (rel) => fs.readFileSync(path.join(WEB, rel), 'utf8');
 
 // 5. H-24 Dashboard field spelling
 {
-  const src = readWeb('app/(main)/dashboard/page.tsx');
+  const src = readWeb('components/common/dashboard/dashboard-loaders.ts');
   assert.ok(src.includes("'remain_seconds' in upAccounts[0]"), 'Dashboard checks remain_seconds');
   assert.ok(!src.includes("'remaining_sec' in upAccounts[0]"), 'Dashboard removed misspelled remaining_sec');
 }
