@@ -97,7 +97,7 @@ export default function TasksPage() {
   const {values, errors, isInitialLoading, isInitialFailed, isRefreshing, reload} = useAsyncAll({
     qoder: () => qoderApi.tasksView(realm),
     runtimeLogs: () => accountApi.upstreamLogs(120),
-  }, [realm]);
+  }, [realm], [], {cacheKey: 'tasks:view'});
 
   useHeartbeat(reload, 60000);
 

@@ -5,8 +5,9 @@
  **/
 
 import Link from 'next/link';
+import {usePathname} from 'next/navigation';
 import {cn} from '@/lib/utils';
-import {withBasePath} from '@/lib/base-path';
+import {BASE_PATH, withBasePath} from '@/lib/base-path';
 import {splitByGroup} from '@/lib/dock-groups';
 import {ChevronUp} from 'lucide-react';
 import {
@@ -18,7 +19,21 @@ import {
   useTransform,
 } from 'motion/react';
 
-import {Fragment, useRef, useState, memo, useCallback} from 'react';
+import {Fragment, useEffect, useRef, useState, memo, useCallback} from 'react';
+
+function isDockRouteActive(pathname: string, href?: string): boolean {
+  if (!href) return false;
+  const stripped =
+    BASE_PATH && pathname.startsWith(BASE_PATH)
+      ? pathname.slice(BASE_PATH.length) || '/'
+      : pathname;
+  const cur = stripped.replace(/\/+$/, '') || '/';
+  const target = href.replace(/\/+$/, '') || '/';
+  if (cur === target || cur.startsWith(`${target}/`)) return true;
+  if (target === '/accounts' && (cur === '/tasks' || cur.startsWith('/tasks/'))) return true;
+  if (target === '/models' && (cur === '/playground' || cur.startsWith('/playground/'))) return true;
+  return false;
+}
 
 export type FloatingDockItem = {
   title: string;
@@ -240,31 +255,46 @@ const FloatingDockDesktop = memo(
       const mouseX = useMotionValue(Infinity);
       const rootRef = useRef<HTMLDivElement>(null);
       const [activeDivider, setActiveDivider] = useState<number | null>(null);
+      const rafRef = useRef<number | null>(null);
+      const lastClientX = useRef<number>(Infinity);
+
+      useEffect(() => () => {
+        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      }, []);
 
       const handleMouseMove = useCallback(
           (e: React.MouseEvent) => {
             mouseX.set(e.pageX);
-
-            const nodes =
-              rootRef.current?.querySelectorAll('[data-slot=dock-group-divider]');
-            let next: number | null = null;
-            if (nodes) {
-              for (let i = 0; i < nodes.length; i += 1) {
-                const rect = nodes[i].getBoundingClientRect();
-                if (e.clientX >= rect.left - DIVIDER_HIT_SLOP &&
-                    e.clientX <= rect.right + DIVIDER_HIT_SLOP) {
-                  next = i;
-                  break;
+            lastClientX.current = e.clientX;
+            if (rafRef.current !== null) return;
+            rafRef.current = requestAnimationFrame(() => {
+              rafRef.current = null;
+              const cx = lastClientX.current;
+              const nodes =
+                rootRef.current?.querySelectorAll('[data-slot=dock-group-divider]');
+              let next: number | null = null;
+              if (nodes && Number.isFinite(cx)) {
+                for (let i = 0; i < nodes.length; i += 1) {
+                  const rect = nodes[i].getBoundingClientRect();
+                  if (cx >= rect.left - DIVIDER_HIT_SLOP &&
+                      cx <= rect.right + DIVIDER_HIT_SLOP) {
+                    next = i;
+                    break;
+                  }
                 }
               }
-            }
-            // 值没变时 React 会跳过重渲染，所以这里可以放心每次 mousemove 都设。
-            setActiveDivider(next);
+              setActiveDivider(next);
+            });
           },
           [mouseX],
       );
 
       const handleMouseLeave = useCallback(() => {
+        if (rafRef.current !== null) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+        }
+        lastClientX.current = Infinity;
         mouseX.set(Infinity);
         setActiveDivider(null);
       }, [mouseX]);
@@ -384,26 +414,29 @@ const IconContainer = memo(
           [20, 35, 20],
       );
 
+      const pathname = usePathname() || '/';
+      const active = isDockRouteActive(pathname, href);
+
       const width = useSpring(widthTransform, {
-        mass: 0.1,
-        stiffness: 150,
-        damping: 12,
+        mass: 0.12,
+        stiffness: 220,
+        damping: 20,
       });
       const height = useSpring(heightTransform, {
-        mass: 0.1,
-        stiffness: 150,
-        damping: 12,
+        mass: 0.12,
+        stiffness: 220,
+        damping: 20,
       });
 
       const widthIcon = useSpring(widthTransformIcon, {
-        mass: 0.1,
-        stiffness: 150,
-        damping: 12,
+        mass: 0.12,
+        stiffness: 220,
+        damping: 20,
       });
       const heightIcon = useSpring(heightTransformIcon, {
-        mass: 0.1,
-        stiffness: 150,
-        damping: 12,
+        mass: 0.12,
+        stiffness: 220,
+        damping: 20,
       });
 
       const [hovered, setHovered] = useState(false);
@@ -422,9 +455,15 @@ const IconContainer = memo(
         <motion.div
           ref={ref}
           style={{width, height}}
+          whileTap={{scale: 0.92}}
           onMouseEnter={handleMouseEnter}
           onMouseLeave={handleMouseLeave}
-          className="relative flex aspect-square items-center justify-center rounded-full bg-gray-200 cursor-pointer dark:bg-neutral-800"
+          className={cn(
+            'relative flex aspect-square items-center justify-center rounded-full cursor-pointer transition-colors',
+            active
+              ? 'bg-neutral-300/90 text-foreground dark:bg-neutral-700/90'
+              : 'bg-gray-200 text-muted-foreground hover:text-foreground dark:bg-neutral-800',
+          )}
         >
           <AnimatePresence>
             {hovered && (
@@ -432,6 +471,7 @@ const IconContainer = memo(
                 initial={{opacity: 0, y: 10, x: '-50%'}}
                 animate={{opacity: 1, y: 0, x: '-50%'}}
                 exit={{opacity: 0, y: 2, x: '-50%'}}
+                transition={{duration: 0.14, ease: 'easeOut'}}
                 className="absolute -top-8 left-1/2 w-fit rounded-md border border-gray-200 bg-gray-100 px-2 py-0.5 text-xs whitespace-pre text-neutral-700 dark:border-neutral-900 dark:bg-neutral-800 dark:text-white"
               >
                 {tooltip || title}
@@ -444,6 +484,12 @@ const IconContainer = memo(
           >
             {customComponent || icon}
           </motion.div>
+          {active && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute -bottom-2 left-1/2 h-1 w-1 -translate-x-1/2 rounded-full bg-foreground/80"
+            />
+          )}
         </motion.div>
       );
 

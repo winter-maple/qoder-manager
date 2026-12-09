@@ -7,6 +7,7 @@ import {
   Columns3,
   Filter,
 } from 'lucide-react';
+import {motion} from 'motion/react';
 import {Button} from '@/components/ui/button';
 import {Popover, PopoverContent, PopoverTrigger} from '@/components/ui/popover';
 import {
@@ -37,6 +38,7 @@ import {cn} from '@/lib/utils';
 export type StatsDataTabKey = 'logs' | 'models' | 'accounts' | 'keys';
 
 const TAB_ORDER: StatsDataTabKey[] = ['logs', 'models', 'accounts', 'keys'];
+const DATA_TAB_SPRING = {type: 'spring' as const, bounce: 0, duration: 0.28};
 
 type LogColKey =
   | 'channel'
@@ -247,13 +249,20 @@ export function StatsDataTabs({
                 className={cn(
                   'relative inline-flex shrink-0 cursor-pointer items-center gap-1.5 px-3 py-3 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring',
                   active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
-                  'after:pointer-events-none after:absolute after:inset-x-2 after:bottom-0 after:border-b-2 after:border-transparent aria-selected:after:border-foreground',
                 )}
               >
                 <span>{tab.label}</span>
                 <span className="rounded-md bg-muted/80 px-1.5 py-0.5 text-[11px] text-muted-foreground tabular-nums">
                   {fmtNumber(tab.count)}
                 </span>
+                {active && (
+                  <motion.span
+                    layoutId="stats-data-underline"
+                    transition={DATA_TAB_SPRING}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-2 bottom-0 border-b-2 border-foreground"
+                  />
+                )}
               </button>
             );
           })}

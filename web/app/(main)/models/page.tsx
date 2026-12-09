@@ -145,7 +145,7 @@ export default function ModelsPage() {
    */
   const {values, isInitialLoading, isInitialFailed, isRefreshing, reload} = useAsyncAll({
     catalog: () => modelApi.catalog(realm, forceNext.current),
-  }, [realm]);
+  }, [realm], [], {cacheKey: 'models:catalog'});
 
   const data: ModelCatalog | null = values.catalog ?? null;
 

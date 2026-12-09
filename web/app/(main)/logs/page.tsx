@@ -90,19 +90,20 @@ export default function LogsPage() {
     },
     [realm],
     [page, days, keyId, status, modelQ, ipQ, account, traceFilter],
+    {cacheKey: 'logs:list'},
   );
 
   const {
     values: keyValues,
     errors: keyErrors,
     reload: reloadKeys,
-  } = useAsyncAll({keys: () => keyApi.list()}, []);
+  } = useAsyncAll({keys: () => keyApi.list()}, [], [], {cacheKey: 'logs:keys'});
 
   const {
     values: accountValues,
     errors: accountErrors,
     reload: reloadAccounts,
-  } = useAsyncAll({accounts: () => accountApi.list()}, []);
+  } = useAsyncAll({accounts: () => accountApi.list()}, [], [], {cacheKey: 'logs:accounts'});
 
   const {
     values: backfillValues,

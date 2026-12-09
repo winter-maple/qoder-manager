@@ -60,7 +60,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     qoder: () => qoderApi.settings(),
     proxy: () => proxyApi.settings(),
     update: () => systemApi.checkUpdate(false),
-  }, []);
+  }, [], [], {cacheKey: 'settings:main'});
 
   const rawCfg = values.qoder as Record<string, unknown> | undefined;
   const cfg = rawCfg ?? {};

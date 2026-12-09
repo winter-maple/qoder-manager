@@ -66,13 +66,23 @@ export function useAccountsPool(realm: Realm, isAdmin: boolean) {
 
   /** 账号池主数据，单独一个 hook 精确反映首屏就绪与失败态 */
   const {values, errors, isInitialLoading, isInitialFailed, isRefreshing, reload} =
-    useAsyncAll({pool: () => accountApi.list(groupId)}, [groupId]);
+    useAsyncAll({pool: () => accountApi.list(groupId)}, [groupId], [], {cacheKey: 'accounts:pool'});
 
   /** 当前分组的上游状态（冷却 / 成功计数 / 池内成员），失败时降级为「未知」 */
-  const poolStatus = useAsyncAll({upstream: () => upstreamApi.status(groupId)}, [groupId]);
+  const poolStatus = useAsyncAll(
+    {upstream: () => upstreamApi.status(groupId)},
+    [groupId],
+    [],
+    {cacheKey: 'accounts:status'},
+  );
 
   /** 分组清单不随 groupId 变化，切分组时不清空切换条 */
-  const groupList = useAsyncAll({groups: () => upstreamsApi.list()}, []);
+  const groupList = useAsyncAll(
+    {groups: () => upstreamsApi.list()},
+    [],
+    [],
+    {cacheKey: 'accounts:groups'},
+  );
 
   const accounts: Account[] | undefined = values.pool?.accounts;
   const upstream: UpstreamStatus | null = poolStatus.values.upstream ?? null;

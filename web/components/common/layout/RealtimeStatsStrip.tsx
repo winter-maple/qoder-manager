@@ -50,9 +50,11 @@ function clockOf(epoch: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+const LAST_REALTIME = new Map<number, StatsRealtime>();
+
 export function RealtimeStatsStrip({days}: {days: number}) {
   const t = useT();
-  const [data, setData] = useState<StatsRealtime | null>(null);
+  const [data, setData] = useState<StatsRealtime | null>(() => LAST_REALTIME.get(days) ?? null);
   const [failed, setFailed] = useState(false);
 
   /**
@@ -91,6 +93,7 @@ export function RealtimeStatsStrip({days}: {days: number}) {
       .realtime(days)
       .then((next) => {
         if (ticket !== seq.current) return;
+        LAST_REALTIME.set(days, next);
         setData(next);
         setFailed(false);
       })

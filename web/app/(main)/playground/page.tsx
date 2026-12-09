@@ -71,6 +71,8 @@ export default function PlaygroundPage() {
   } = useAsyncAll(
     {models: async () => (await playgroundApi.models(realm)).models || []},
     [realm],
+    [],
+    {cacheKey: 'playground:models'},
   );
   const models: ChatModelOption[] = values.models ?? NO_MODELS;
 

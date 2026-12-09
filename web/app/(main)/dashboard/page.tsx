@@ -74,12 +74,12 @@ export default function DashboardPage() {
     pool: () => loadPoolSnapshot(),
     summary: () => statsApi.summary(realm),
     daily: () => statsApi.daily(14, realm),
-  }, [realm]);
+  }, [realm], [], {cacheKey: 'dashboard:main'});
 
   // 实时积分独立取数线（issue #444），避免账号多时阻塞首屏渲染
   const creditsState = useAsyncAll({
     credits: () => loadGroupCredits(),
-  }, [realm]);
+  }, [realm], [], {cacheKey: 'dashboard:credits'});
 
   const [flowDays, setFlowDays] = useState('1');
   const [flowChart, setFlowChart] = useState<CreditsChartType>('bar');
@@ -98,7 +98,7 @@ export default function DashboardPage() {
 
   const flowState = useAsyncAll({
     flow: () => statsApi.creditsFlow(Number(flowDays) || 1, realm),
-  }, [realm, flowDays]);
+  }, [realm, flowDays], [], {cacheKey: 'dashboard:flow'});
 
   const rawFlow = flowState.values.flow;
   const flow: CreditsFlow =

@@ -4,6 +4,7 @@ import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import {useRef, useState, type KeyboardEvent} from 'react';
 import {ChevronUp} from 'lucide-react';
+import {AnimatePresence, motion} from 'motion/react';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {MetricToggletip} from './MetricToggletip';
 import {fmtCredit, fmtNumber} from '@/lib/format';
@@ -26,6 +27,7 @@ const StatsOverviewChart = dynamic(
 );
 
 const METRIC_ORDER: StatsMetricKey[] = ['cost', 'requests', 'tokens', 'cache_hit_rate'];
+const TAB_SPRING = {type: 'spring' as const, bounce: 0, duration: 0.28};
 
 export interface StatsHeroCardProps {
   overview: StatsOverview | null;
@@ -158,11 +160,16 @@ export function StatsHeroCard({
                 tabIndex={active ? 0 : -1}
                 onClick={() => onMetricChange(item.key)}
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                className={cn(
-                  'absolute inset-0 cursor-pointer transition-colors hover:bg-muted/20 focus-visible:z-20 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring',
-                  'after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:border-b-2 after:border-transparent aria-selected:after:border-foreground',
-                )}
+                className="absolute inset-0 cursor-pointer transition-colors hover:bg-muted/20 focus-visible:z-20 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
               />
+              {active && (
+                <motion.span
+                  layoutId="stats-hero-underline"
+                  transition={TAB_SPRING}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 z-10 border-b-2 border-foreground"
+                />
+              )}
               <div className="pointer-events-none relative z-10 flex items-center gap-1.5 text-xs text-muted-foreground">
                 <span id={labelId}>{item.label}</span>
                 {item.help && (
@@ -200,37 +207,46 @@ export function StatsHeroCard({
       </div>
 
       {/* Row 2: Collapsible 4-column sub-metrics strip */}
-      {subExpanded && (
-        <div
-          id="stats-submetrics-strip"
-          className="grid grid-cols-2 gap-y-3 bg-muted/15 px-5 py-3 lg:grid-cols-4"
-        >
-          <div>
-            <div className="text-[11px] text-muted-foreground">{t('stats.ccsNewInput')}</div>
-            <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
-              {summary ? fmtCcsTokens(summary.new_input_tokens) : '—'}
+      <AnimatePresence initial={false}>
+        {subExpanded && (
+          <motion.div
+            key="submetrics"
+            id="stats-submetrics-strip"
+            initial={{height: 0, opacity: 0}}
+            animate={{height: 'auto', opacity: 1}}
+            exit={{height: 0, opacity: 0}}
+            transition={{duration: 0.2, ease: [0.22, 1, 0.36, 1]}}
+            className="overflow-hidden"
+          >
+            <div className="grid grid-cols-2 gap-y-3 bg-muted/15 px-5 py-3 lg:grid-cols-4">
+              <div>
+                <div className="text-[11px] text-muted-foreground">{t('stats.ccsNewInput')}</div>
+                <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
+                  {summary ? fmtCcsTokens(summary.new_input_tokens) : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-muted-foreground">{t('stats.ccsOutput')}</div>
+                <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
+                  {summary ? fmtCcsTokens(summary.completion_tokens) : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-muted-foreground">{t('stats.ccsActualCredit')}</div>
+                <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
+                  {summary ? fmtCredit(summary.credit) : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-muted-foreground">{t('stats.ccsCacheHit')}</div>
+                <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
+                  {summary ? fmtCcsTokens(summary.cache_hit_tokens) : '—'}
+                </div>
+              </div>
             </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">{t('stats.ccsOutput')}</div>
-            <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
-              {summary ? fmtCcsTokens(summary.completion_tokens) : '—'}
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">{t('stats.ccsActualCredit')}</div>
-            <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
-              {summary ? fmtCredit(summary.credit) : '—'}
-            </div>
-          </div>
-          <div>
-            <div className="text-[11px] text-muted-foreground">{t('stats.ccsCacheHit')}</div>
-            <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
-              {summary ? fmtCcsTokens(summary.cache_hit_tokens) : '—'}
-            </div>
-          </div>
-        </div>
-      )}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Divider with centered circular collapse/expand chevron (matching CC Switch) */}
       <div className="relative flex items-center justify-center border-t border-border/60">

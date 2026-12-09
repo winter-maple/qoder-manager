@@ -99,6 +99,8 @@ export default function KeysPage() {
   } = useAsyncAll(
     {keys: () => keyApi.list()},
     [],
+    [],
+    {cacheKey: 'keys:list'},
   );
 
   const keys = (values.keys ?? []) as KeyWithNote[];

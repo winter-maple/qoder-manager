@@ -160,6 +160,8 @@ export default function StatsPage() {
       },
     },
     [realm, days, customStart, customEnd, channel, model, account, keyId],
+    [],
+    {cacheKey: 'stats:overview'},
   );
 
   // 2. Request logs table (isolated so pagination/status filter never flickers KPIs/chart)
@@ -198,6 +200,7 @@ export default function StatsPage() {
       statusFilter,
       logsPage,
     ],
+    {cacheKey: 'stats:logs'},
   );
 
   const reloadAll = useCallback(() => {

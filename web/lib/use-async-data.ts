@@ -2,6 +2,14 @@
 
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {asyncFlags, depMode, splitSettled, type DepPrints, type FetchMode} from '@/lib/async-state';
+import {getAsyncCache, makeAsyncCacheKey, setAsyncCache} from '@/lib/async-cache';
+
+export interface AsyncAllOptions {
+  /** Optional in-memory SWR cache namespace (eliminates skeleton flash on back/forth navigation) */
+  cacheKey?: string;
+  /** Optional TTL in ms (defaults to 5 minutes) */
+  staleMs?: number;
+}
 
 /** 字段名 → 取数函数 */
 export type AsyncFetchers<T> = {[K in keyof T]: () => Promise<T[K]>};
@@ -58,10 +66,24 @@ export function useAsyncAll<T extends Record<string, unknown>>(
   fetchers: AsyncFetchers<T>,
   deps: readonly unknown[] = [],
   refreshDeps: readonly unknown[] = [],
+  options?: AsyncAllOptions,
 ): AsyncAllState<T> {
-  const [values, setValues] = useState<Partial<T>>({});
+  const depsKey = JSON.stringify(deps);
+  const refreshKey = JSON.stringify(refreshDeps);
+  const fullCacheKey = makeAsyncCacheKey(options?.cacheKey, depsKey, refreshKey);
+  const staleMs = options?.staleMs;
+
+  const [values, setValues] = useState<Partial<T>>(() => {
+    if (typeof window === 'undefined' || !fullCacheKey) return {};
+    return getAsyncCache<T>(fullCacheKey, staleMs) ?? {};
+  });
   const [errors, setErrors] = useState<Partial<Record<keyof T, unknown>>>({});
   const [pending, setPending] = useState(true);
+
+  const cacheKeyRef = useRef(fullCacheKey);
+  cacheKeyRef.current = fullCacheKey;
+  const staleMsRef = useRef(staleMs);
+  staleMsRef.current = staleMs;
 
   /**
    * 请求序号：只让**最新一次**发起的请求写状态。
@@ -83,10 +105,16 @@ export function useAsyncAll<T extends Record<string, unknown>>(
 
   const run = useCallback((mode: FetchMode): Promise<boolean> => {
     const mine = ++seq.current;
+    const activeCacheKey = cacheKeyRef.current;
     if (mode === 'initial') {
-      // deps 变了 = 换了一个数据上下文。旧数据**必须**清掉：留着比空着更糟
-      // ——界面各处（标题、卡片提示）已经按新上下文说话了，数字却还是旧的。
-      setValues({});
+      // If we have a warm client SWR snapshot for this exact (namespace + deps + refreshDeps),
+      // hydrate it immediately so switching pages/realms feels instantaneous with zero skeleton flash;
+      // otherwise clear stale data from the previous context.
+      const warm =
+        typeof window !== 'undefined' && activeCacheKey
+          ? getAsyncCache<T>(activeCacheKey, staleMsRef.current)
+          : null;
+      setValues(warm ?? {});
       setErrors({});
     }
     setPending(true);
@@ -102,9 +130,18 @@ export function useAsyncAll<T extends Record<string, unknown>>(
       const fresh = splitSettled(keys as string[], settled);
       // 刷新时**合并**而不是替换：这次失败的字段保留上一次的值。整体替换的话，
       // 心跳里任何一个请求超时都会把已经显示出来的内容清空。
-      setValues((prev) => (
-        mode === 'initial' ? fresh.values : {...prev, ...fresh.values}
-      ) as Partial<T>);
+      setValues((prev) => {
+        const hasFresh = Object.keys(fresh.values).length > 0;
+        const next = (
+          mode === 'initial'
+            ? (hasFresh ? fresh.values : prev)
+            : {...prev, ...fresh.values}
+        ) as Partial<T>;
+        if (activeCacheKey && Object.keys(next).length > 0) {
+          setAsyncCache(activeCacheKey, next as Record<string, unknown>);
+        }
+        return next;
+      });
       // errors 整体替换：这次成功了的字段，上一次的失败记录要一并清掉，
       // 否则「部分数据加载失败」的提示会永远挂着。
       setErrors(fresh.errors as Partial<Record<keyof T, unknown>>);
@@ -113,12 +150,6 @@ export function useAsyncAll<T extends Record<string, unknown>>(
       return Object.keys(fresh.errors).length === 0;
     });
   }, []);
-
-  // deps 是调用方写的数组字面量，每帧都是新引用，直接当依赖会让首屏请求每帧重发；
-  // 序列化成字符串才能比出「真的变了」。（依赖写成 depsKey 而不是 deps：后者每帧
-  // 都是新数组，effect 会每帧重跑，首屏请求也就每帧重发一次。）
-  const depsKey = JSON.stringify(deps);
-  const refreshKey = JSON.stringify(refreshDeps);
 
   /**
    * 上一次的依赖指纹。`context` 初值取 null，于是首屏一定算出 'initial'——
