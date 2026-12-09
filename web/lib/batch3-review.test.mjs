@@ -79,11 +79,12 @@ const readWeb = (rel) => fs.readFileSync(path.join(WEB, rel), 'utf8');
 
 // 6. H-25 Accounts refreshAllTokens deps, credits scope guard, unmount timer cleanup
 {
-  const src = readWeb('app/(main)/accounts/page.tsx');
-  assert.ok(src.includes('[reloadAll, groupId, realm, t]'), 'refreshAllTokens includes realm and t deps');
-  assert.ok(src.includes('creditsScopeRef'), 'refreshCredits validates active realm/group scope');
-  assert.ok(src.includes('clearLoginTimers'), 'login success timers are tracked and cleared on unmount');
-  assert.ok(/clearPress\(\);\r?\n\s*document\.removeEventListener/.test(src), 'drag long-press timer cleared on unmount');
+  const poolSrc = readWeb('components/common/accounts/useAccountsPool.ts');
+  const dragSrc = readWeb('components/common/accounts/useAccountDragOrder.ts');
+  assert.ok(poolSrc.includes('[reloadAll, groupId, realm, t]'), 'refreshAllTokens includes realm and t deps');
+  assert.ok(poolSrc.includes('creditsScopeRef'), 'refreshCredits validates active realm/group scope');
+  assert.ok(poolSrc.includes('clearLoginTimers'), 'login success timers are tracked and cleared on unmount');
+  assert.ok(/clearPress\(\);\r?\n\s*document\.removeEventListener/.test(dragSrc), 'drag long-press timer cleared on unmount');
 }
 
 // 7. H-26 ModelProbeDialog unmount abort + API timeout/signal
