@@ -26,7 +26,7 @@
 | `qoder_traffic_guard.py` | 单账号并发闸门、滑动窗口自适应节流与租约心跳 |
 | `qoder_http_pool.py` | 上游推理 HTTP/1.1 Keep-Alive 连接池（支持直连与代理隧道） |
 | `baseprompt.json` | 官方推理请求体模板 |
-| `qoder_wb_compat.py` | WebUI `/api/*` 适配、增量用量解析与静态托管层 |
+| `qoder_wb_compat.py` | WebUI `/api/*` 薄门面、公共 HTTP/静态托管与声明式路由分发（领域实现拆分为 `qoder_wb_accounts.py`、`qoder_wb_telemetry.py`、`qoder_wb_admin.py`） |
 | `web/` | Next.js 15 现代化 Web 控制台源码（Node.js 22.6+，`npm run build:export` 输出到 `web/out/`） |
 
 ## 测试
