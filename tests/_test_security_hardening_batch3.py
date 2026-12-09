@@ -315,8 +315,11 @@ check("AddAccountDialog passes targetUid on both OAuth retry buttons",
       "startOAuth(realm)" not in _dlg and _dlg.count("startOAuth(realm, targetUid)") >= 3)
 check("AddAccountDialog masks PAT input with password type by default",
       "type={patVisible ? 'text' : 'password'}" in _dlg and "useState(false)" in _dlg)
-check("web/lib/api.ts accountApi.credits uses POST (no state-changing GET)",
-      "post<{" in _api[_api.index("credits: (file: string"):_api.index("refreshCredits:")]
-      and "get<{" not in _api[_api.index("credits: (file: string"):_api.index("refreshCredits:")])
+_acct_block = _api[_api.index("export const accountApi"):_api.index("export const upstreamApi")]
+_rc_block = _acct_block[_acct_block.index("refreshCredits:"):_acct_block.index("checkinAll:")]
+check("web/lib/api.ts credits refresh uses POST (no state-changing GET)",
+      "post<{" in _rc_block
+      and "get<{" not in _rc_block
+      and "/credits" not in _acct_block)
 
 finish()

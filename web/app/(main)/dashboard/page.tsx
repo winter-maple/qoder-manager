@@ -1,28 +1,14 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import {useEffect, useMemo, useState} from 'react';
 import type {ReactNode} from 'react';
 import Link from 'next/link';
 import {Users, CircleCheck, TriangleAlert, Activity, Server, Coins, ChevronRight} from 'lucide-react';
-import {
-  Area,
-  AreaChart,
-  Bar,
-  CartesianGrid,
-  ComposedChart,
-  Legend,
-  Line,
-  LineChart,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {collectScopedExpiries} from '@/lib/dashboard-credits';
-import {flowSeries, flowAxis, flowTop as niceFlowTop, flowBars as toFlowBars} from '@/lib/credits-flow-chart';
+import {flowSeries, flowTop as niceFlowTop, flowBars as toFlowBars} from '@/lib/credits-flow-chart';
 import {
   getCreditsChartType,
   getExpiryDailyGroup,
@@ -71,6 +57,15 @@ import {AccountRiskWarnings} from '@/components/common/accounts/AccountRiskWarni
 import {EmptyState} from '@/components/common/layout/EmptyState';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
+
+const DashboardCallsAreaChart = dynamic(
+  () => import('@/components/common/dashboard/DashboardCharts').then((m) => m.DashboardCallsAreaChart),
+  {ssr: false, loading: () => <SkeletonBar className="h-[220px] w-full rounded-xl" />},
+);
+const DashboardCreditsFlowChart = dynamic(
+  () => import('@/components/common/dashboard/DashboardCharts').then((m) => m.DashboardCreditsFlowChart),
+  {ssr: false, loading: () => <SkeletonBar className="h-[220px] w-full rounded-xl" />},
+);
 import {Badge} from '@/components/ui/badge';
 import {Button} from '@/components/ui/button';
 import {
@@ -316,7 +311,6 @@ export default function DashboardPage() {
    * hourly 时那里自然退回天序列，维持单点渲染。
    */
   const {points: flowPoints, byHour: flowByHour} = flowSeries(flow);
-  const flowXAxis = flowAxis(flowByHour);
   /** 发散柱：支出取负让柱子向下生长；net 用折线叠在同一根轴上。 */
   const flowBars = useMemo(() => toFlowBars(flowPoints), [flowPoints]);
   /**
@@ -734,47 +728,7 @@ export default function DashboardPage() {
           </div>
           <div className="h-[220px] w-full">
             {chartData.length ? (
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chartData} margin={{top: 4, right: 8, bottom: 0, left: 0}}>
-                  <defs>
-                    <linearGradient id="gReq" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="var(--chart-1)" stopOpacity={0.35} />
-                      <stop offset="100%" stopColor="var(--chart-1)" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-                  <XAxis dataKey="day" tickLine={false} axisLine={false} fontSize={11} stroke="var(--muted-foreground)" />
-                  <YAxis tickLine={false} axisLine={false} fontSize={11} stroke="var(--muted-foreground)" />
-                  <Tooltip
-                    contentStyle={{
-                      background: 'var(--popover)',
-                      border: '1px solid var(--border)',
-                      borderRadius: 12,
-                      fontSize: 12,
-                    }}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="requests"
-                    name={t('metric.requests')}
-                    stroke="var(--chart-1)"
-                    fill="url(#gReq)"
-                    strokeWidth={2}
-                  />
-                  {/* 失败曲线单独画（虚线、不发散填充）：它来自另一份数据源，
-                      与请求数不是「同一条曲线的两个部分」，不该堆叠。
-                      没有失败时这条线贴着 0，不干扰读数。 */}
-                  <Area
-                    type="monotone"
-                    dataKey="failed"
-                    name={t('dashboard.failedRequests')}
-                    stroke="var(--destructive)"
-                    fill="none"
-                    strokeWidth={1.5}
-                    strokeDasharray="4 3"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
+              <DashboardCallsAreaChart data={chartData} />
             ) : 'daily' in errors ? null : (
               // 用量取不到时**不说**「暂无调用数据」：那是在断言「你没有调用过」，
               // 而事实是这份数据没拿到（`daily` 单独失败时整页错误态不会出现）。
@@ -902,92 +856,13 @@ export default function DashboardPage() {
                 4 位数的刻度会越出图表左边缘被裁掉（issue #184 的遮挡就是这么来的）。 */}
             <div className="mt-4 h-[220px] w-full">
               {hasFlow ? (
-                <ResponsiveContainer width="100%" height="100%">
-                  {flowChart === 'bar' ? (
-                    /* 单轴发散柱（issue #263）：收入向上、支出向下（取负）、净增
-                       折线叠在中间。同一根轴，任何高度差都是真实数值差；双轴折线
-                       里两轴各自缩放，「哪根线更高」不代表数值高低。 */
-                    <ComposedChart data={flowBars} margin={{top: 4, right: 4, bottom: 0, left: 0}}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-                      <XAxis
-                        dataKey={flowXAxis.dataKey}
-                        tickLine={false} axisLine={false} fontSize={11}
-                        stroke="var(--muted-foreground)"
-                        interval={flowXAxis.interval}
-                        tickFormatter={(v) => flowXAxis.format(v)}
-                      />
-                      {/* 刻度取绝对值：支出柱是负值，但读数不该显示成「-600」。 */}
-                      <YAxis
-                        tickLine={false} axisLine={false} fontSize={11}
-                        stroke="var(--muted-foreground)" width={52}
-                        allowDecimals={false} domain={[-flowTop, flowTop]}
-                        tickFormatter={(v) => fmtCompact(Math.abs(Number(v)))}
-                      />
-                      <ReferenceLine y={0} stroke="var(--muted-foreground)" strokeWidth={1} />
-                      <Tooltip
-                        contentStyle={{
-                          background: 'var(--popover)',
-                          border: '1px solid var(--border)',
-                          borderRadius: 12,
-                          fontSize: 12,
-                        }}
-                        formatter={(value, name) => {
-                          const n = Number(value);
-                          const shown = name === t('dashboard.expense') ? Math.abs(n) : n;
-                          return [fmtNumber(shown), String(name)] as [string, string];
-                        }}
-                      />
-                      <Legend wrapperStyle={{fontSize: 11}} />
-                      <Bar dataKey="income" name={t('dashboard.income')} fill="var(--chart-2)"
-                           radius={[3, 3, 0, 0]} maxBarSize={22} minPointSize={2} />
-                      <Bar dataKey="expenseDown" name={t('dashboard.expense')}
-                           fill="var(--destructive)" radius={[0, 0, 3, 3]}
-                           maxBarSize={22} minPointSize={2} />
-                      <Line dataKey="net" name={t('dashboard.creditsNet')}
-                            stroke="var(--chart-3)" strokeWidth={2} dot={false} />
-                    </ComposedChart>
-                  ) : (
-                    /* 折线（现状，保留）：看趋势走势更连续省空间。单日时段下
-                       X 轴换成小时（issue #285），否则只会剩一个孤点。 */
-                    <LineChart data={flowPoints} margin={{top: 4, right: 4, bottom: 0, left: 0}}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-                      <XAxis
-                        dataKey={flowXAxis.dataKey}
-                        tickLine={false} axisLine={false} fontSize={11}
-                        stroke="var(--muted-foreground)"
-                        interval={flowXAxis.interval}
-                        tickFormatter={(v) => flowXAxis.format(v)}
-                      />
-                      {/* 单 Y 轴（issue #500）：收入与支出同单位（积分），必须共用一根
-                          刻度。以前的双轴各自缩放，33 倍的量级差在图上只剩「差不多高」，
-                          读者会得出相反的结论；支出小时贴着 0 是真实比例，比较量级本来
-                          就该看这一点（要同时看清两条趋势可用柱状/缩短时段）。 */}
-                      <YAxis tickLine={false} axisLine={false} fontSize={11}
-                             stroke="var(--muted-foreground)" width={52} />
-                      <Tooltip
-                        contentStyle={{
-                          background: 'var(--popover)',
-                          border: '1px solid var(--border)',
-                          borderRadius: 12,
-                          fontSize: 12,
-                        }}
-                        /* 与柱状图同一口径：Recharts 默认把原始浮点数直接塞进提示框，
-                           支出是 usage.credit 的累加，会显示成 10 位小数（issue #365）。 */
-                        formatter={(value, name) => {
-                          const n = Number(value);
-                          return [fmtNumber(n), String(name)] as [string, string];
-                        }}
-                      />
-                      <Legend wrapperStyle={{fontSize: 11}} />
-                      <Line type="monotone" dataKey="income"
-                            name={t('dashboard.income')} stroke="var(--chart-2)"
-                            strokeWidth={2} dot={false} />
-                      <Line type="monotone" dataKey="expense"
-                            name={t('dashboard.expense')} stroke="var(--destructive)"
-                            strokeWidth={2} dot={false} />
-                    </LineChart>
-                  )}
-                </ResponsiveContainer>
+                <DashboardCreditsFlowChart
+                  chartType={flowChart}
+                  flowPoints={flowPoints}
+                  flowBars={flowBars}
+                  flowByHour={flowByHour}
+                  flowTop={flowTop}
+                />
               ) : (
                 <div className="grid h-full place-items-center text-xs text-muted-foreground">
                   {t('dashboard.creditsFlowEmpty')}

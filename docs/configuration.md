@@ -268,8 +268,8 @@ Redis 仅开放 Compose 内部网络，数据由专用命名卷保存。
 | `QD_MACHINE_IDENTITY_CACHE_TTL` | `0` | 缓存有效期（秒），到期后换新身份；`0` 表示永不过期 |
 | `QD_MACHINE_IDENTITY_RESET` | — | 设为 `1` 时，启动后清空缓存并换新身份 |
 | `QD_MACHINE_IDENTITY_VOTE` | `1` | 首次采集身份时多次采样取多数，设为 `0` 时只采一次 |
-| `QD_DESKTOP_VERSION` | `0.4.8` | 覆盖签到请求里上报的桌面客户端版本号 |
-| `QD_COSY_VERSION` | `1.1.75` | 覆盖推理 / 模型请求里上报的 CLI 版本号（`cosy-version` 请求头与签名 payload） |
+| `QD_DESKTOP_VERSION` | `0.6.2` | 覆盖签到请求里上报的桌面客户端版本号 |
+| `QD_COSY_VERSION` | `auto`（兜底 `1.1.107`） | 覆盖推理 / 模型请求里上报的 CLI 版本号（`cosy-version` 请求头与签名 payload） |
 | `QD_DEVICE_ID_LEGACY` | `0` | 设为 `1` 时，推理用的设备码保持 v1.5.9 之前的 32 位 hex 形态（默认是 UUIDv4 形态）。从旧版本升级、不想让上游把存量账号看成换了设备时使用 |
 | `QD_COSY_OS_HEADERS` | `1` | 请求携带 `cosy-machineos`（SSE 另带 `cosy-machinehostname`）请求头，`0` 表示关闭 |
 | `QD_COSY_MACHINE_OS` | 按运行平台 | 覆盖 `cosy-machineos` 的取值；默认 Windows 上为 `x86_64_win32`、其他平台为 `x86_64_linux`，设为 `auto` 时按系统与架构自动识别（`{x86_64,aarch64}_{win32,darwin,linux}`） |
@@ -482,5 +482,7 @@ lenient 是**折中**：它把「整轮丢失」换成「这一轮没有工具�
 | `QD_CHECKIN_STAGGER_SECS` | `300` | 定时多账号批量签到时按账号 UID 稳定哈希错峰的窗口（秒），设为 `0` 关闭 |
 | `QD_HTTP_POOL` | `on` | 上游推理 HTTP/1.1 Keep-Alive 连接池（支持直连及 HTTP 代理 CONNECT 隧道、SSE `[DONE]` 尾部自动排空复用、陈旧连接自动重建）；设为 `off` 回退每次新建连接 |
 | `POST /accounts/proxy` | 继承全局代理 | 为单个账号设置独立 `proxyUrl`（支持 `http://...`、`https://...`、`direct` 或留空继承全局）；非法代理 fail-closed 禁止出站，绝不静默直连 |
-| `QD_ENCRYPT_ACCOUNTS=1` | `0` | Windows 下启用 DPAPI (`CryptProtectData`) 加密本地 `accounts/*.json` 敏感令牌字段；提供 CLI 一键迁移 `python qoder_proxy.py --encrypt-accounts` / `--decrypt-accounts` |
+| `QD_ENCRYPT_ACCOUNTS=1` | `0` | Windows 下启用 DPAPI (`CryptProtectData`) 加密本地 `accounts/*.json` 敏感令牌字段；已加密账号后续自动保存会保持加密状态不会静默降级为明文；提供 CLI 一键迁移 `python qoder_proxy.py --encrypt-accounts` / `--decrypt-accounts` |
+| `QD_USAGE_ROTATE_MB` / `QD_USAGE_ROTATE_KEEP` | `20` MB / 保留 `6` 份 | `logs/usage/usage.jsonl` 体积自动轮转阈值（设 `0` 关闭轮转）与历史归档保留份数；面板按字节偏移增量解析并自动合并历史归档 |
+| `QD_WEBHOOK_ALLOW_PRIVATE` | `0`（关闭） | Webhook 告警默认只允许公网 HTTPS（即使开启 `use_proxy` 也会做 DNS/私网/回环/元数据拦截）；内网自建接收端测试时可显式设 `1` 放行 |
 | `start-qoder-proxy.bat` | — | Windows 唯一启动脚本（已合入全部单号 + Claude Code 推荐增强：`QD_IDENTITY_GUARD=1`、`QD_TRAFFIC_GUARD=on`、`QD_ADAPTIVE_THROTTLE=on`、`QD_COSY_VERSION=auto`、`QD_COSY_CLI_PROFILE=modern`、`QD_COSY_NATIVE_UMID=auto`、`QD_INTL_GATEWAY=https://api1.qoder.sh`、`QD_PASSTHROUGH_PARAMS=1`、`QD_SESSION_CACHE=memory`、`QD_PROXY_DEFAULT_REALM=intl` 并保留系统代理） |

@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
@@ -77,17 +78,42 @@ import {EmptyState} from '@/components/common/layout/EmptyState';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
-import {AddAccountDialog} from '@/components/common/accounts/AddAccountDialog';
 import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsButton';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
-import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
-import {MoveAccountDialog} from '@/components/common/accounts/MoveAccountDialog';
-import {UpstreamFormDialog} from '@/components/common/upstreams/UpstreamFormDialog';
-import {AccountCoolingDialog} from '@/components/common/accounts/AccountCoolingDialog';
-import {AccountModelLimitsDialog} from '@/components/common/accounts/AccountModelLimitsDialog';
-import {ReloginQueueDialog} from '@/components/common/accounts/ReloginQueue';
-import {ModelProbeDialog} from '@/components/common/accounts/ModelProbeDialog';
 import {AccountRiskWarnings} from '@/components/common/accounts/AccountRiskWarnings';
+
+const AddAccountDialog = dynamic(
+  () => import('@/components/common/accounts/AddAccountDialog').then((m) => m.AddAccountDialog),
+  {ssr: false},
+);
+const AccountNoteDialog = dynamic(
+  () => import('@/components/common/accounts/AccountNoteDialog').then((m) => m.AccountNoteDialog),
+  {ssr: false},
+);
+const MoveAccountDialog = dynamic(
+  () => import('@/components/common/accounts/MoveAccountDialog').then((m) => m.MoveAccountDialog),
+  {ssr: false},
+);
+const UpstreamFormDialog = dynamic(
+  () => import('@/components/common/upstreams/UpstreamFormDialog').then((m) => m.UpstreamFormDialog),
+  {ssr: false},
+);
+const AccountCoolingDialog = dynamic(
+  () => import('@/components/common/accounts/AccountCoolingDialog').then((m) => m.AccountCoolingDialog),
+  {ssr: false},
+);
+const AccountModelLimitsDialog = dynamic(
+  () => import('@/components/common/accounts/AccountModelLimitsDialog').then((m) => m.AccountModelLimitsDialog),
+  {ssr: false},
+);
+const ReloginQueueDialog = dynamic(
+  () => import('@/components/common/accounts/ReloginQueue').then((m) => m.ReloginQueueDialog),
+  {ssr: false},
+);
+const ModelProbeDialog = dynamic(
+  () => import('@/components/common/accounts/ModelProbeDialog').then((m) => m.ModelProbeDialog),
+  {ssr: false},
+);
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
 import {useI18n} from '@/lib/i18n/provider';
@@ -2122,56 +2148,70 @@ export default function AccountsPage() {
         </Link>
       </div>
 
-      <AddAccountDialog open={addOpen} onOpenChange={setAddOpen}
-                        onSuccess={handleLoginSuccess} upstreamId={groupId} />
-      <ReloginQueueDialog
-        open={queueOpen}
-        onOpenChange={setQueueOpen}
-        accounts={visible}
-        upstreamId={groupId}
-        onSuccess={handleLoginSuccess}
-        adminApiEnabled={adminApiEnabled}
-      />
-      <MoveAccountDialog
-        account={moveTarget}
-        open={moveTarget !== null}
-        onOpenChange={(open) => { if (!open) setMoveTarget(null); }}
-        groups={groups}
-        fromGroupId={groupId}
-        onMoved={reloadAll}
-      />
-      <UpstreamFormDialog
-        open={groupDialogOpen}
-        onOpenChange={setGroupDialogOpen}
-        editing={null}
-        defaultUpstream={groups.find((g) => g.is_default) ?? null}
-        simple
-        onSaved={(item) => {
-          // 新分组建好就切过去看它（`groupId` 进主数据的 deps，一改自动重取）；
-          // 分组清单要单独刷，否则新建的分组不会出现在切换条上。
-          if (item && item.id != null) setGroupId(item.id);
-          void groupList.reload();
-        }}
-      />
-      <AccountNoteDialog
-        account={noteTarget}
-        open={noteTarget !== null}
-        onOpenChange={(open) => { if (!open) setNoteTarget(null); }}
-        onSaved={reloadAll}
-        upstreamId={groupId}
-      />
-      <AccountCoolingDialog
-        account={coolingTarget}
-        open={coolingTarget !== null}
-        onOpenChange={(open) => { if (!open) setCoolingTarget(null); }}
-        onSuccess={reloadAll}
-        upstreamId={groupId}
-      />
-      <AccountModelLimitsDialog
-        account={modelLimitTarget}
-        open={modelLimitTarget !== null}
-        onOpenChange={(open) => { if (!open) setModelLimitTarget(null); }}
-      />
+      {addOpen && (
+        <AddAccountDialog open={addOpen} onOpenChange={setAddOpen}
+                          onSuccess={handleLoginSuccess} upstreamId={groupId} />
+      )}
+      {queueOpen && (
+        <ReloginQueueDialog
+          open={queueOpen}
+          onOpenChange={setQueueOpen}
+          accounts={visible}
+          upstreamId={groupId}
+          onSuccess={handleLoginSuccess}
+          adminApiEnabled={adminApiEnabled}
+        />
+      )}
+      {moveTarget !== null && (
+        <MoveAccountDialog
+          account={moveTarget}
+          open
+          onOpenChange={(open) => { if (!open) setMoveTarget(null); }}
+          groups={groups}
+          fromGroupId={groupId}
+          onMoved={reloadAll}
+        />
+      )}
+      {groupDialogOpen && (
+        <UpstreamFormDialog
+          open={groupDialogOpen}
+          onOpenChange={setGroupDialogOpen}
+          editing={null}
+          defaultUpstream={groups.find((g) => g.is_default) ?? null}
+          simple
+          onSaved={(item) => {
+            // 新分组建好就切过去看它（`groupId` 进主数据的 deps，一改自动重取）；
+            // 分组清单要单独刷，否则新建的分组不会出现在切换条上。
+            if (item && item.id != null) setGroupId(item.id);
+            void groupList.reload();
+          }}
+        />
+      )}
+      {noteTarget !== null && (
+        <AccountNoteDialog
+          account={noteTarget}
+          open
+          onOpenChange={(open) => { if (!open) setNoteTarget(null); }}
+          onSaved={reloadAll}
+          upstreamId={groupId}
+        />
+      )}
+      {coolingTarget !== null && (
+        <AccountCoolingDialog
+          account={coolingTarget}
+          open
+          onOpenChange={(open) => { if (!open) setCoolingTarget(null); }}
+          onSuccess={reloadAll}
+          upstreamId={groupId}
+        />
+      )}
+      {modelLimitTarget !== null && (
+        <AccountModelLimitsDialog
+          account={modelLimitTarget}
+          open
+          onOpenChange={(open) => { if (!open) setModelLimitTarget(null); }}
+        />
+      )}
       {probeOpen && (
         <ModelProbeDialog
           open={probeOpen}

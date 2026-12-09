@@ -731,10 +731,10 @@
     "updated": "Upstream saved",
     "nameUrlRequired": "Name and upstream URL are both required",
     "fieldDir": "Account directory",
-    "fieldDirPlaceholder": "/opt/workbuddy2api-g2/auths",
+    "fieldDirPlaceholder": "/opt/qoder2api/accounts",
     "fieldDirHint": "The auths directory (absolute path) of this group's upstream instance. The accounts page lists, adds and moves accounts there; leave empty to use this group for key forwarding only.",
     "fieldContainer": "Container name (optional)",
-    "fieldContainerPlaceholder": "workbuddy2api-g2",
+    "fieldContainerPlaceholder": "qoder2api",
     "fieldContainerHint": "Fill it in to restart this group from the panel; otherwise account file changes are picked up by the upstream's hot reload (~5s).",
     "formGroupHint": "One group = one upstream endpoint (its own address / api_key / account directory). A name is enough to create one: the other fields come pre-filled with defaults, change them as needed."
   },

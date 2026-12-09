@@ -1,3 +1,4 @@
+import dynamic from 'next/dynamic';
 import {useState, useEffect, useRef, useCallback} from 'react';
 import {FloatingDock} from '@/components/ui/floating-dock';
 import packageJson from '../../../package.json';
@@ -40,7 +41,11 @@ import {
 } from '@/components/animate-ui/radix/dialog';
 import {Avatar, AvatarFallback} from '@/components/ui/avatar';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
-import {AddAccountDialog} from '@/components/common/accounts/AddAccountDialog';
+
+const AddAccountDialog = dynamic(
+  () => import('@/components/common/accounts/AddAccountDialog').then((m) => m.AddAccountDialog),
+  {ssr: false},
+);
 
 const IconOptions = {
   className: 'h-4 w-4',
@@ -954,13 +959,15 @@ export function ManagementBar() {
         />
       </div>
 
-      <AddAccountDialog
-        open={addOpen}
-        onOpenChange={setAddOpen}
-        onSuccess={() => {
-          /* 账号页会在打开时自行刷新 */
-        }}
-      />
+      {addOpen && (
+        <AddAccountDialog
+          open={addOpen}
+          onOpenChange={setAddOpen}
+          onSuccess={() => {
+            /* 账号页会在打开时自行刷新 */
+          }}
+        />
+      )}
     </>
   );
 }

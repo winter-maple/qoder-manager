@@ -93,7 +93,7 @@ curl -sS -X POST 'http://HOST/diag/queue' \
 
 官方模型清单里没有 `maxOutputTokens`，但上游对超限请求会回 `400 invalid_parameter_error: Range of max_tokens should be [1, 131072]`。网关把这行错误当成**学习信号**：
 
-- 解析出 `N` 后按 `(区域, 模型)` 记住并落盘到 `usage/max-output-limits.json`（7 天 TTL）；
+- 解析出 `N` 后按 `(区域, 模型)` 记住并落盘到 `logs/usage/max-output-limits.json`（7 天 TTL）；
 - 之后的请求若 `max_tokens`（含 `/v1/responses` 的 `max_output_tokens`）超过 `N`，**自动压到 `N`** 并打一条 WARN，不再让客户端吃 400；
 - `/v1/models` 会补上 `max_output_tokens` / `max_completion_tokens`，客户端可以自己先算。
 
@@ -236,17 +236,17 @@ SIGTERM 相同的收尾路径：`server_close()` → atexit（pid 文件清理�
 
 | 端点 | 说明 | 数据来源 |
 |---|---|---|
-| `GET /pricing` | 参考价目表（USD / 1M tokens）+ 未定价模型清单 | `qoder_pricing.DEFAULT_PRICES` + `usage/pricing-overrides.json` |
+| `GET /pricing` | 参考价目表（USD / 1M tokens）+ 未定价模型清单 | `qoder_pricing.DEFAULT_PRICES` + `logs/usage/pricing-overrides.json` |
 | `GET /accounts/credits/grants` | 积分包 / 获取记录（面额、剩余、已用） | 最近一次积分快照（**不发上游请求**） |
 | `GET /accounts/credits/usage` | 官方积分消耗：累计 / 单日峰值 / 近 365 天逐日消耗 | 上游 `credits-summary` + `credits-heatmap`（0.4.3 客户端接口），每账号缓存 5 分钟；`?uid=` / `?realm=` 可过滤 |
-| `GET /usage/remaining` | 每账号剩余积分 + 近 24h 消耗 + 预计可用天数 | `usage.jsonl` + 账号积分 |
-| `GET /accounts/activity` | 签到 / 领取动作流水（30 天保留） | `usage/activity.jsonl` |
+| `GET /usage/remaining` | 每账号剩余积分 + 近 24h 消耗 + 预计可用天数 | `logs/usage/usage.jsonl` + 账号积分 |
+| `GET /accounts/activity` | 签到 / 领取动作流水（30 天保留） | `logs/usage/activity.jsonl` |
 
 ### 费用估算口径
 
 - 输入按「缓存命中 / 未命中」两档、输出单独一档，单位 USD / 1M tokens；
 - 只用于「这些 token 放在 OpenRouter 上大概值多少钱」的参考，**不能用于结算**；
-- 未收录模型**不计价**（面板显示 `—`，绝不猜数字），可在 `usage/pricing-overrides.json` 覆盖：
+- 未收录模型**不计价**（面板显示 `—`，绝不猜数字），可在 `logs/usage/pricing-overrides.json` 覆盖：
 
 ```json
 {"dfmodel": {"in": 0.28, "cached": 0.028, "out": 0.42},
@@ -255,6 +255,21 @@ SIGTERM 相同的收尾路径：`server_close()` → atexit（pid 文件清理�
 
 ### 动作流水
 
-`POST /accounts/checkin` 与「领取全部福利」会往 `usage/activity.jsonl` 追加一行（时间 / 动作 / 账号 / 结果 / 积分 / 说明），
+`POST /accounts/checkin` 与「领取全部福利」会往 `logs/usage/activity.jsonl` 追加一行（时间 / 动作 / 账号 / 结果 / 积分 / 说明），
 文件超过 5MB 自动轮转为 `.1`，读接口只返回最近 30 天。
+
+## 面板扩展接口（`v1.1.x`）
+
+均要求面板管理员会话（写操作附带同源 CSRF 校验）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET / PUT | `/api/settings/webhooks` | 读取 / 保存多通道告警配置（飞书 / 企微 / 钉钉 / Telegram / Discord / Bark / 通用 JSON）及投递记录 |
+| POST | `/api/settings/webhooks/test` | 测试单条 Webhook 通道投递（带每 IP 频率限制） |
+| GET / PUT | `/api/settings/routing` | 读取 / 保存路由策略（`round-robin` / `expiring-first` 临期积分优先与窗口天数） |
+| POST | `/api/settings/routing/preview` | 按区域与模型预览候选账号优先级排序（支持未保存草稿预览） |
+| GET | `/api/system/check-update` | 检测 GitHub 最新 Release（`?force=1` 绕过缓存，受同源校验保护） |
+| GET / DELETE | `/api/system/update-status` | 查询 / 清除热更新任务状态与日志 |
+| POST | `/api/system/update` | 发起桌面安装包静默升级或源码/便携包事务热更新 |
+| GET | `/api/logs` | 请求流水查询，附带 `agent_summary` 与每条记录的 `trace`（协议、首字/生成耗时、重试换号轮次、工具调用与思考过程） |
 

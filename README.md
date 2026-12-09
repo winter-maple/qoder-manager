@@ -22,10 +22,10 @@
 
 ## 核心特性
 
-- **现代化暗黑控制台（Next.js 15 + React 19）**：提供仪表盘、账号池、API 密钥、模型目录、用量统计、请求流水、实时流式测试台（Playground）与定时任务，支持 5 种语言切换（简中 / 繁中 / English / 日本語 / 한국어）与 `Ctrl+K` 命令面板；前端静态导出后由 Python 网关直接托管，无需常驻 Node 进程。
-- **Windows 原生桌面客户端（`qoder2api.exe`）**：基于系统 Edge WebView2 + 系统托盘的轻量原生壳，支持单实例防重开、托盘驻留、开机自启与一键切换直连 / 系统代理网络模式；Release 页直接提供开箱即用的便携 ZIP 包，源码编译也仅依赖系统内置 `.NET Framework 4.x`。
+- **现代化暗黑控制台（Next.js 15 + React 19）**：提供仪表盘、账号池、API 密钥、模型目录、用量统计、请求流水（含 Agent 调试追踪、工具调用与思考过程分面过滤）、实时流式测试台（Playground）与定时任务，支持 5 种语言切换（简中 / 繁中 / English / 日本語 / 한국어）与 `Ctrl+K` 命令面板；前端静态导出后由 Python 网关直接托管，无需常驻 Node 进程。
+- **Windows 原生桌面客户端与一键热更新（`qoder2api.exe`）**：基于系统 Edge WebView2 + 系统托盘的轻量原生壳，支持单实例防重开、托盘驻留、开机自启、一键切换直连 / 系统代理网络模式，以及在「设置 → 系统更新」内一键静默校验升级并自动重启；Release 页同时提供免装 Python 的单文件安装包与轻量便携 ZIP。
 - **三种主流 API 协议**：原生支持 OpenAI Chat Completions（`/v1/chat/completions`）、Responses API（`/v1/responses`，适配 Codex CLI）、Anthropic Messages（`/v1/messages`，适配 Claude Code），完整覆盖流式思考、多模态图片与工具调用。
-- **双区多账号池与智能路由**：国内版（CN）/ 国际版（INTL）独立账号池、出口代理与官方动态模型目录，按模型自动选区；支持账号轮询、会话亲和、故障冷却换号，以及 OAuth 授权、PAT 导入与本机官方客户端凭证扫描。
+- **双区多账号池、临期优先路由与多通道 Webhook 告警**：国内版（CN）/ 国际版（INTL）独立账号池、出口代理与官方动态模型目录，按模型自动选区；支持轮询、会话亲和、临期积分优先（`expiring-first`）路由与故障/满槽自动换号，并内置飞书 / 企业微信 / 钉钉 / Telegram / Discord / Bark / 通用 JSON 告警推送。
 - **精准积分构成与临期提醒**：主余额仅统计通用可用积分（套餐内 + 资源包 + 共享池），限时活动赠送的 SOTA / QBot 专属积分包以 `+N 专属` 徽章和到期倒计时独立呈现，账目一目了然。
 - **严格的 API 密钥与模型闸门**：支持为单个 API Key 绑定区域（国内版 / 国际版 / 不限）与模型白名单（含别名与通配符），`/v1/models` 返回列表与实际推理拦截完全一致，并支持全局模型禁用即时生效。
 - **官方客户端对齐与每日自动签到**：协议签名与设备身份对齐 `qodercli 1.1.107`；内置按每日 `10:00（UTC+8）` 换轮的自动签到与 Token 保活调度器，准确区分实领、本轮已签与暂无活动。
@@ -53,7 +53,7 @@ docker compose exec qoder-proxy python qoder_proxy.py --set-panel-password
 
 ### 方式三：从源码构建运行（Windows / Linux / macOS）
 
-需要 **Python 3.9+** 与 **Node.js 20+**（仅前端静态构建期需要）：
+需要 **Python 3.9+** 与 **Node.js 22.6+**（仅前端静态构建与前端单测需要）：
 
 ```bash
 git clone https://github.com/winter-maple/qoder2api.git

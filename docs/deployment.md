@@ -162,8 +162,8 @@ docker run -d --name qoder-proxy --restart unless-stopped \
 | `accounts/machine_identity.json` | 缓存的机器身份 |
 | `accounts/models-cache-<区域>.json` | 上次成功获取的官方模型清单，7 天内有效。上游暂时不可用时用它兜底 |
 | `accounts/scheduler/state.json` | 调度器状态 |
-| `usage/usage.jsonl` | 请求流水 |
-| `usage/usage-summary.json` | 用量汇总 |
+| `logs/usage/usage.jsonl` | 请求流水（按体积自动轮转） |
+| `logs/usage/usage-summary.json` | 用量汇总 |
 
 两个目录的位置可以分别用 `--accounts-dir`（或 `ACCOUNTS_DIR`）和 `--usage-dir`（或 `QD_PROXY_USAGE_DIR`）修改。
 

@@ -704,10 +704,10 @@
     "updated": "已儲存上游",
     "nameUrlRequired": "名稱與上游位址都不能為空",
     "fieldDir": "帳號目錄",
-    "fieldDirPlaceholder": "/opt/workbuddy2api-g2/auths",
+    "fieldDirPlaceholder": "/opt/qoder2api/accounts",
     "fieldDirHint": "該分組上游實例的 auths 目錄（絕對路徑）。帳號頁按它列號 / 加號 / 移動帳號；留空 = 該分組只用於密鑰轉發、不管帳號。",
     "fieldContainer": "容器名稱（可選）",
-    "fieldContainerPlaceholder": "workbuddy2api-g2",
+    "fieldContainerPlaceholder": "qoder2api",
     "fieldContainerHint": "填了就能從面板「重啟」該分組；留空時帳號檔案的增刪改由上游熱載入自動收錄（約 5 秒）。",
     "formGroupHint": "一個分組 = 一套上游接入點（自己的位址 / api_key / 帳號目錄）。只填名稱也能建：其餘欄位會帶出預設值，按需修改。"
   },

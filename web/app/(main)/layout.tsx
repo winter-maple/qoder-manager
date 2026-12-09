@@ -1,14 +1,19 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import {memo, useEffect} from 'react';
 import {useRouter} from 'next/navigation';
 import {ManagementBar} from '@/components/common/layout/ManagementBar';
 import {CommandPalette} from '@/components/common/layout/CommandPalette';
-import {WhatsNewDialog} from '@/components/common/layout/WhatsNewDialog';
 import {LanguageToggle} from '@/components/common/layout/LanguageToggle';
 import {RealmToggle} from '@/components/common/layout/RealmToggle';
 import {RealmProvider} from '@/lib/realm-context';
 import {useAuth} from '@/lib/auth-context';
+
+const WhatsNewDialog = dynamic(
+  () => import('@/components/common/layout/WhatsNewDialog').then((m) => m.WhatsNewDialog),
+  {ssr: false},
+);
 
 const MemoizedManagementBar = memo(ManagementBar);
 

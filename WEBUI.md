@@ -8,15 +8,15 @@
 - **双区账号池与精确积分构成**：支持国内版（`qoder.com.cn`）与国际版（`qoder.com`）自动探测切换，支持 OAuth 授权 / PAT 导入 / 本机桌面端凭据扫描；主余额仅统计通用可用积分（套餐内 + 资源包 + 可用共享池），SOTA / QBot 等限时活动专属积分包以 `+N 专属` 徽章与临期倒计时独立展示。
 - **完整用量、日志与测试台**：
   - 实时并发 / RPM / 3 分钟滑动序列监控；
-  - `usage.jsonl` 请求流水（记录客户端 IP、User-Agent、渠道分类、首字耗时、输出速率 `t/s` 与 OpenRouter USD 等值参考价）；
+  - `logs/usage/usage.jsonl` 请求流水（记录客户端 IP、User-Agent、渠道分类、首字耗时、输出速率 `t/s`、Agent 工具调用/思考追踪与 OpenRouter USD 等值参考价，支持自动按体积轮转与增量解析）；
   - 底部 Dock 一键直达在线流式对话测试台（`/playground`）；
-  - 签到 / 调度任务、API Key 管理、模型目录、全局封禁与 OpenRouter 参考价目覆盖（`usage/pricing-overrides.json`）。
+  - 签到 / 调度任务、API Key 管理、模型目录、全局封禁、Webhook 多通道告警、临期优先路由、一键系统更新与 OpenRouter 参考价目覆盖（`logs/usage/pricing-overrides.json`）。
 
 ## 快速开始
 
 ### 1. 构建新版 WebUI 静态资源（首次或修改前端后执行）
 
-需要 Node.js 20+：
+需要 Node.js 22.6+：
 
 ```bash
 cd web

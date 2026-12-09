@@ -1,19 +1,8 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import {useCallback, useState} from 'react';
 import {Activity, TrendingUp, KeyRound, Cpu, Wrench, RotateCcw, Coins, AlertTriangle, Server, CalendarDays, UserRound} from 'lucide-react';
-import {
-  Area,
-  Bar,
-  CartesianGrid,
-  Cell,
-  ComposedChart,
-  Line,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {statsApi, errText, type StatsRange} from '@/lib/api';
@@ -38,12 +27,20 @@ import {
 import {fmtCompact, fmtNumber, fmtCredit, fmtMoney } from '@/lib/format';
 import {PageHeader} from '@/components/common/layout/PageHeader';
 import {StatCard} from '@/components/common/layout/StatCard';
-import {RealtimeStatsStrip} from '@/components/common/layout/RealtimeStatsStrip';
 import Link from 'next/link';
 import {EmptyState} from '@/components/common/layout/EmptyState';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
+
+const RealtimeStatsStrip = dynamic(
+  () => import('@/components/common/layout/RealtimeStatsStrip').then((m) => m.RealtimeStatsStrip),
+  {ssr: false, loading: () => <SkeletonBar className="h-[112px] w-full rounded-[20px]" />},
+);
+const StatsTrendChart = dynamic(
+  () => import('@/components/common/stats/StatsTrendChart').then((m) => m.StatsTrendChart),
+  {ssr: false, loading: () => <SkeletonBar className="h-[260px] w-full rounded-xl" />},
+);
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
 import {Button} from '@/components/ui/button';
@@ -513,124 +510,7 @@ export default function StatsPage() {
         </div>
         <div className="h-[260px] w-full">
           {chartData.length ? (
-            <ResponsiveContainer width="100%" height="100%">
-              {/* 用 ComposedChart 而不是 BarChart：BarChart 会忽略非 Bar 子组件，
-                  失败曲线（Line）根本不会被渲染 —— 实测踩过，图上一条线都没有。 */}
-              <ComposedChart data={chartData} margin={{top: 4, right: 8, bottom: 0, left: -8}} barCategoryGap="20%">
-                <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-                <XAxis
-                  dataKey="label"
-                  tickLine={false}
-                  axisLine={false}
-                  fontSize={11}
-                  stroke="var(--muted-foreground)"
-                  /* 24 个小时（或 90 天）标签全画出来会糊成一片，按 spec 抽稀。 */
-                  interval={Math.max(0, spec.tickEvery - 1)}
-                />
-                <YAxis yAxisId="tok" tickLine={false} axisLine={false} fontSize={11}
-                       stroke="var(--muted-foreground)" tickFormatter={(v) => fmtCompact(Number(v))} />
-                {/* 成功 / 失败是「次数」，与 token 差好几个数量级；放右轴才看得见。 */}
-                <YAxis yAxisId="cnt" orientation="right" tickLine={false} axisLine={false}
-                       fontSize={11} stroke="var(--muted-foreground)" allowDecimals={false}
-                       width={40} />
-                {/* 积分（issue #427）：与 token 也不同量级，单独一根更靠外的右轴，
-                    不和次数挤在一根上。hidden 只保留轴线占位，避免三根轴互相覆盖。 */}
-                <YAxis yAxisId="cr" orientation="right" hide />
-                <Tooltip
-                  cursor={{fill: 'var(--accent)'}}
-                  contentStyle={{
-                    background: 'var(--popover)',
-                    border: '1px solid var(--border)',
-                    borderRadius: 12,
-                    fontSize: 12,
-                  }}
-                  formatter={(value, name) => {
-                    const label = String(name);
-                    if (label === 'tokens') return [fmtNumber(Number(value)), 'Token'];
-                    if (label === 'failed') {
-                      return [fmtNumber(Number(value)), t('dashboard.failedRequests')];
-                    }
-                    if (label === 'success') {
-                      return [fmtNumber(Number(value)), t('stats.successRequests')];
-                    }
-                    if (label === 'credit') {
-                      return [fmtCredit(Number(value)), t('stats.creditSeries')];
-                    }
-                    return [fmtNumber(Number(value)), t('metric.requests')];
-                  }}
-                />
-                {spec.shape === 'bar' ? (
-                  <Bar
-                    yAxisId="tok"
-                    dataKey="tokens"
-                    name="tokens"
-                    fill="var(--chart-1)"
-                    radius={[4, 4, 0, 0]}
-                    /* 限制柱宽：只有一两天数据时，柱子不会被拉伸占满整个图表 */
-                    maxBarSize={48}
-                  >
-                    {/* 当前小时单独上色：一眼看出「现在走到哪一格」，
-                        右边的空档也就自然读成「今天还没到那些时候」。 */}
-                    {chartData.map((p) => (
-                      <Cell
-                        key={p.full}
-                        fill={p.isNow ? 'var(--chart-2)' : 'var(--chart-1)'}
-                      />
-                    ))}
-                  </Bar>
-                ) : (
-                  /* 30 / 90 天用面积：柱子细得看不清起伏，而面积图的形状对
-                     「总量趋势」更直观（尖峰一眼可见）。 */
-                  <Area
-                    yAxisId="tok"
-                    type="monotone"
-                    dataKey="tokens"
-                    name="tokens"
-                    stroke="var(--chart-1)"
-                    fill="var(--chart-1)"
-                    fillOpacity={0.18}
-                    strokeWidth={2}
-                  />
-                )}
-                {/* 成功数（issue #369 第 3 点）：与失败同一根右轴，量级可比；
-                    左轴 token 不会被次数压扁。 */}
-                <Line
-                  yAxisId="cnt"
-                  type="monotone"
-                  dataKey="success"
-                  name="success"
-                  stroke="var(--chart-2)"
-                  strokeWidth={1.5}
-                  dot={false}
-                />
-                {/* 积分消耗（issue #427）：与签到收入图不同，这条是**实际扣费**按
-                    时段聚合，走独立的右轴。虚线是为了与成功/失败两条次数线区分开——
-                    三者都可能贴 0，样式不给区分就分不清谁是谁。 */}
-                <Line
-                  yAxisId="cr"
-                  type="monotone"
-                  dataKey="credit"
-                  name="credit"
-                  stroke="var(--chart-4)"
-                  strokeWidth={1.5}
-                  strokeDasharray="5 3"
-                  dot={false}
-                />
-                {/* 失败数用一条线叠在同一张图上：它与 token 柱不同量级，做成柱子
-                    会把柱形压扁。线只作「那天出过事」的信号，具体数值看悬停。
-                    没有失败时贴着 0，不干扰读数。 */}
-                <Line
-                  yAxisId="cnt"
-                  type="monotone"
-                  dataKey="failed"
-                  name="failed"
-                  stroke="var(--destructive)"
-                  strokeWidth={1.5}
-                  strokeDasharray="4 3"
-                  dot={false}
-                />
-              </ComposedChart>
-            </ResponsiveContainer>
+            <StatsTrendChart data={chartData} spec={spec} />
           ) : (
             <div className="grid h-full place-items-center text-xs text-muted-foreground">{t('stats.noUsageData')}</div>
           )}
