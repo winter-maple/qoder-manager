@@ -530,12 +530,27 @@ class UpstreamHTTPPool(object):
             send_hdrs = dict(hdrs)
             if abs_target and proxy_auth:
                 send_hdrs.update(proxy_auth)
+            req_sent = False
+            t_req = time.monotonic()
             try:
                 conn.request(method, req_target, body=body, headers=send_hdrs)
+                req_sent = True
                 resp = conn.getresponse()
             except _STALE_CLOSE_EXC as exc:
                 self._discard(conn)
-                if reused and attempt == 0:
+                # On a reused idle keep-alive socket:
+                # - Before request finishes sending (not req_sent): safe to retry on fresh conn.
+                # - Idempotent methods: safe to retry.
+                # - Non-idempotent POST after request was sent: only retry instant empty EOF
+                #   (RemoteDisconnected / BadStatusLine within 1.5s, i.e., peer closed idle socket
+                #   before reading); never silently replay after delayed processing/reset.
+                _instant_idle_eof = (
+                    isinstance(exc, (http.client.RemoteDisconnected, http.client.BadStatusLine))
+                    and (time.monotonic() - t_req) < 1.5
+                )
+                if reused and attempt == 0 and (
+                    not req_sent or method in _IDEMPOTENT_METHODS or _instant_idle_eof
+                ):
                     with self._lock:
                         self._stats["stale_retries"] += 1
                     continue

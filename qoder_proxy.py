@@ -1041,8 +1041,16 @@ def _apply_agent_trace_fields(row, session_trace):
             cleaned.append(entry)
         if cleaned:
             row["attempts"] = cleaned
-            if len(cleaned) > 1:
-                row["account_switches"] = len(cleaned) - 1
+            switches = 0
+            prev_uid = None
+            for entry in cleaned:
+                cur_uid = entry.get("uid") or ""
+                if cur_uid:
+                    if prev_uid is not None and cur_uid != prev_uid:
+                        switches += 1
+                    prev_uid = cur_uid
+            if switches > 0:
+                row["account_switches"] = switches
     tc_cnt = session_trace.get("tool_call_count")
     if isinstance(tc_cnt, int) and tc_cnt > 0:
         row["tool_call_count"] = tc_cnt
@@ -1257,6 +1265,46 @@ try:
         0.0, float(os.environ.get("QD_USAGE_SUMMARY_INTERVAL", "30") or "30"))
 except (TypeError, ValueError):
     _USAGE_SUMMARY_FLUSH_INTERVAL = 30.0
+try:
+    _USAGE_ROTATE_BYTES = max(
+        0, int(float(os.environ.get("QD_USAGE_ROTATE_MB", "20") or "20") * 1024 * 1024))
+except (TypeError, ValueError):
+    _USAGE_ROTATE_BYTES = 20 * 1024 * 1024
+try:
+    _USAGE_ROTATE_KEEP = max(1, min(36, int(os.environ.get("QD_USAGE_ROTATE_KEEP", "6") or "6")))
+except (TypeError, ValueError):
+    _USAGE_ROTATE_KEEP = 6
+
+
+def _maybe_rotate_usage_log(usage_dir, log_path):
+    """Rotate usage.jsonl when it reaches _USAGE_ROTATE_BYTES (called under _USAGE_IO_LOCK)."""
+    if _USAGE_ROTATE_BYTES <= 0:
+        return
+    try:
+        if not log_path.is_file() or log_path.stat().st_size < _USAGE_ROTATE_BYTES:
+            return
+        stem = log_path.stem or "usage"
+        suffix = log_path.suffix or ".jsonl"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        target = usage_dir / ("%s.%s%s" % (stem, stamp, suffix))
+        seq = 1
+        while target.exists() and seq < 100:
+            target = usage_dir / ("%s.%s-%d%s" % (stem, stamp, seq, suffix))
+            seq += 1
+        os.replace(str(log_path), str(target))
+        archives = sorted(
+            p for p in usage_dir.glob("%s.*%s" % (stem, suffix))
+            if p.is_file() and p.name != log_path.name
+        )
+        excess = len(archives) - _USAGE_ROTATE_KEEP
+        if excess > 0:
+            for old in archives[:excess]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def _mark_usage_summary_dirty():
@@ -1342,6 +1390,7 @@ def _persist_usage(row, summary, fail_label):
             raise ValueError("usage path escapes base directory")
         line = json.dumps(row, ensure_ascii=False) + "\n"
         with _USAGE_IO_LOCK:
+            _maybe_rotate_usage_log(usage_dir, log_path)
             with open(log_path, "a", encoding="utf-8") as fh:
                 fh.write(line)
             if (summary is not None and _USAGE_SUMMARY_FLUSH_INTERVAL > 0
@@ -3241,6 +3290,15 @@ def prefix_session_cache():
 def assign_prefix_session(body, account, model_key, client_session_key=None,
                           usage_ctx=None, fallback_session_id=None):
     """Choose a cache-affine ID only within the selected upstream account."""
+    # Cache keepalive must reuse the exact recorded upstream session_id rather
+    # than hashing modified keepalive parameters (max_tokens=1, empty tenant_scope).
+    pinned_ka = str((usage_ctx or {}).get("_keepalive_session_id") or "").strip()
+    if pinned_ka:
+        body["session_id"] = pinned_ka
+        if usage_ctx is not None:
+            usage_ctx["session_affinity"] = "keepalive-pinned"
+            usage_ctx["upstream_session_id"] = pinned_ka
+        return
     # Always reset: a preceding failed account may already have acquired an ID.
     # issue #128：没有前缀缓存命中时用**会话级** id 兜底，保证同一对话的
     # session_id 稳定（上游用量归组用），而不是每请求一个新 uuid。
@@ -9037,7 +9095,7 @@ RECOVERY_STATS = {"leak": 0, "dsml": 0}
 _RISK_LOCK = threading.Lock()
 
 
-def note_risk(kind, detail=""):
+def note_risk(kind, detail="", account=None):
     """记一次风控/排队信号（queue/rate/rejected/version_gate）。"""
     try:
         with _RISK_LOCK:
@@ -9053,14 +9111,28 @@ def note_risk(kind, detail=""):
     if kind in ("rejected", "rate", "version_gate", "quota", "queue"):
         try:
             _sev = "error" if kind in ("rejected", "version_gate") else "warning"
+            acct_uid = ""
+            acct_label = ""
+            if account is not None:
+                if isinstance(account, str):
+                    acct_uid = account.strip()
+                    acct_label = acct_uid[:8]
+                else:
+                    acct_uid = str(getattr(account, "uid", "") or "").strip()
+                    nick = str(getattr(account, "nickname", "") or "").strip()
+                    acct_label = ("%s (%s)" % (nick, acct_uid[:8])) if (nick and acct_uid) else (nick or acct_uid[:8])
+            subj = ("risk:%s:%s" % (kind, acct_uid)) if acct_uid else ("risk:%s" % kind)
+            det = {"kind": kind, "detail": str(detail or "")[:160]}
+            if acct_label:
+                det["account"] = acct_label
             qoder_webhooks.emit(
                 ACCOUNTS_DIR,
                 "account_risk",
                 "触发上游风控/限流信号 (%s)" % kind,
                 str(detail or "检测到上游异常信号")[:300],
-                subject="risk:%s" % kind,
+                subject=subj,
                 severity=_sev,
-                details={"kind": kind, "detail": str(detail or "")[:160]},
+                details=det,
             )
         except Exception:
             pass
@@ -9799,7 +9871,7 @@ def _note_quota_cooldown(account, status, detail, where, model=None):
             getattr(account, "realm", ""), model or "?", str(detail)[:80]),
         cooldown=300 if model_scoped else cd,
         **({"model": model} if model_scoped else {})) or 0)
-    note_risk("rejected", detail)
+    note_risk("rejected", detail, account=account)
     if kind == "exhausted":
         what = ("quota/plan rejected (112), positive balance snapshot - model cooling 5min"
                 if model_scoped else "quota/plan rejected (112) - cooling 30min")
@@ -9832,7 +9904,7 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
     _is_queue71 = ("10605" in detail or "isQueued" in detail)
     if _is_queue71 and status_int in (401, 403) \
             and not qoder_accounts.session_dead(detail):
-        note_risk("queue", detail)
+        note_risk("queue", detail, account=account)
         log("account %s queued via envelope (HTTP %s) - not penalising the "
             "account (issue #71)" % (account.uid[:8], status_int),
             level="WARN", tag="chat")
@@ -9867,7 +9939,7 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
         dead = qoder_accounts.session_dead(detail)
         # 10605 排队冷却为模型级或账号级
         is_queue = "10605" in detail or "isQueued" in detail
-        note_risk("queue" if is_queue else "rejected", detail)
+        note_risk("queue" if is_queue else "rejected", detail, account=account)
         cd = 300 if dead else 60
         actual = account.note_error("envelope HTTP %s: %s"
                                     % (status_int, detail[:80]),
@@ -10583,6 +10655,45 @@ def _team_note_client(account):
         pass
 
 
+def _abort_upstream(resp):
+    """Best-effort abort of a blocking upstream response (pooled or raw urllib HTTPResponse)."""
+    if resp is None:
+        return
+    abort_fn = getattr(resp, "abort", None)
+    if callable(abort_fn):
+        try:
+            abort_fn()
+            return
+        except Exception:
+            pass
+    # Raw urllib / http.client HTTPResponse (QD_HTTP_POOL=off or VPC host):
+    # shut down and close the underlying raw socket so a blocked _reader thread exits promptly.
+    for attr_chain in (("fp", "raw", "_sock"), ("fp", "_sock"), ("_sock",), ("sock",)):
+        cur = resp
+        for attr in attr_chain:
+            cur = getattr(cur, attr, None)
+            if cur is None:
+                break
+        if cur is not None:
+            try:
+                if hasattr(cur, "shutdown"):
+                    cur.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                if hasattr(cur, "close"):
+                    cur.close()
+                return
+            except Exception:
+                pass
+    closer = getattr(resp, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:
+            pass
+
+
 class _TeamLeaseResp(object):
     """把响应包一层：流式迭代与读阻塞期间周期心跳续租，关闭/退出时释放租约（issue #56）。"""
 
@@ -10621,6 +10732,10 @@ class _TeamLeaseResp(object):
     def __exit__(self, *exc):
         self.close()
         return False
+
+    def abort(self):
+        """主动中断底层读阻塞（不提前释放租约，留给 close() 在读线程退出后释放）。"""
+        _abort_upstream(self._resp)
 
     def close(self):
         if self._closed:
@@ -10811,10 +10926,18 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
     usage_ctx.update(requested_model=model, upstream_model_key=model_key,
                      resolved_model=None)
 
-    # issue #86：钉死账号时用它构造请求体（身份类字段必须与被测号一致）
-    representative = (only_account if only_account is not None
-                      else (POOL.pick(realm=realm, **({"allowed_uids": allowed_uids}
-                           if allowed_uids is not None else {})) if POOL else None))
+    # issue #86：钉死账号时用它构造请求体（身份类字段必须与被测号一致）；
+    # 否则用无副作用的 representative()，避免提前推进 POOL._cursor / 权重导致偶数池饿死。
+    if only_account is not None:
+        representative = only_account
+    elif POOL is not None:
+        _rep_kw = {"allowed_uids": allowed_uids} if allowed_uids is not None else {}
+        if callable(getattr(POOL, "representative", None)):
+            representative = POOL.representative(realm=realm, **_rep_kw)
+        else:
+            representative = POOL.pick(realm=realm, **_rep_kw)
+    else:
+        representative = None
     body_obj = build_qoder_body(payload, representative, model_key, realm=realm,
                                   conversation=_conv)
     if usage_ctx is not None:
@@ -10863,6 +10986,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
     route_round_size = min(total, route_account_cap) if route_account_cap else total
     route_iteration_budget = (max(1, route_round_size)+2)*(1+route_round_retries) if route_policy_active else total+2
     last_error = None
+    last_guard_exc = None
     last_429 = None
     last_429_detail = ""
     last_queue_wait = 0        # 队列 403（10605）解析出的 retryAfterSeconds
@@ -10977,7 +11101,22 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         raw_url = hosts[host_i] + CHAT_PATH
 
         # issue #56：团队账号的并发闸门 + 最小间隔（非团队账号直接返回 None）
-        _team_lease = _team_acquire(account, model)
+        # 触顶时记录尝试并继续尝试池内其它可用账号，避免多号池因单号满槽直接 429。
+        try:
+            _team_lease = _team_acquire(account, model)
+        except qoder_traffic_guard.TrafficGuardRejected as exc:
+            _trace_attempt("concurrency_limit", status=429,
+                           reason=str(getattr(exc, "detail", "") or exc)[:80],
+                           host_url=raw_url)
+            if session_key and POOL and only_account is None:
+                POOL.affinity.unbind(session_key)
+            if (last_guard_exc is None
+                    or getattr(exc, "retry_after", 9999) < getattr(last_guard_exc, "retry_after", 9999)):
+                last_guard_exc = exc
+            log("account %s hit local concurrency guard (%s) - trying next account"
+                % (account.uid[:8], str(getattr(exc, "detail", "") or exc)[:80]),
+                level="WARN", tag="chat")
+            continue
         if _team_lease is None:
             _team_lease = _pop_pending_soft_lease(account)
         # 租约心跳从拿到槽位即启动，覆盖建流、重试等待与首字前的全过程（避免长耗时建流被 600s 误回收）。
@@ -11110,7 +11249,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                         log("upstream first-token timeout on '%s' model '%s' - "
                             "rotating to another account instead of retrying"
                             % (account.uid[:8], model), level="WARN", tag="chat")
-                        note_risk("timeout", detail)
+                        note_risk("timeout", detail, account=account)
                         break
                     if _is_transient_upstream(exc.code, detail) \
                             and tries < TRANSIENT_MAX_RETRIES:
@@ -11213,7 +11352,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 raise exc
             if exc.code == 429:
                 _trace_attempt("rate_429", status=429, reason=detail[:80], host_url=raw_url, retry_n=tries)
-                note_risk("rate", detail)
+                note_risk("rate", detail, account=account)
                 _ADAPTIVE_THROTTLE.note_rate()
                 account.note_error("HTTP 429 (model throttled)", model=model,
                                    cooldown=60)
@@ -11231,7 +11370,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                 continue
             if exc.code in (401, 403):
                 _is_queue_http = bool(_queue_wait_seconds(detail))
-                note_risk("queue" if _is_queue_http else "rejected", detail)
+                note_risk("queue" if _is_queue_http else "rejected", detail, account=account)
                 if _is_queue_http:
                     _trace_attempt("queued_10605", status=exc.code, reason=detail[:80], host_url=raw_url, retry_n=tries)
                     # issue #69 现场：上游排队超过预算后仍返回 **HTTP 403 + 10605**。
@@ -11366,6 +11505,8 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                               wait=last_queue_wait
                               or retry_after_seconds(model, realm))
         raise last_error
+    if last_guard_exc is not None:
+        raise last_guard_exc
     throttled, wait = realm_model_throttled(realm, model)
     if throttled:
         raise RateLimited(None, "usage exceeds frequency limit", wait=wait)
@@ -13348,6 +13489,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         realm_used = getattr(self, "realm_used", "") or ""
         if realm_used:
             # #26：流式响应同样标注实际出口 + 原因
@@ -13471,6 +13614,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(str(_k), str(_v))
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         realm_used = getattr(self, "realm_used", "") or ""
         if realm_used:
             # #26：本次**实际出口**（自动路由后可能与请求开始时不同）
@@ -13567,6 +13712,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(429)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Retry-After", str(wait))
         self._send_cors_headers()
         self.end_headers()
@@ -13585,6 +13732,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Disposition",
                          'attachment; filename="%s"' % safe)
         self.send_header("Cache-Control", "no-store")
@@ -13981,6 +14130,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._error(500, "vm status failed: %s" % exc)
         if path == "/health":
+            client_ip = (self.client_address or [""])[0]
+            if (NETWORK_AUTH_REQUIRED
+                    and not _is_loopback(client_ip)
+                    and not self._key_ok()
+                    and not self._panel_ok()):
+                return self._json(200, {
+                    "ok": True,
+                    "service": "qoder-proxy",
+                    "api_key_required": auth_required(),
+                })
             rep = current_account()
             info = {
                 "ok": True,
@@ -14872,7 +15031,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(401, "panel password required",
                                "invalid_request_error")
         if path == "/panel/password":
-            current = qoder_settings.verified_panel_password_binding(ACCOUNTS_DIR, payload.get("current"))
+            client_ip = self.client_address[0]
+            now = time.time()
+            allowed, wait_sec = _reserve_login_slot(client_ip, now)
+            if not allowed:
+                return self._error(429,
+                                   "too many password attempts, please wait %ds"
+                                   % max(1, wait_sec),
+                                   "rate_limit_error",
+                                   retry_after=max(1, wait_sec))
+            current = ""
+            completed = False
+            try:
+                current = qoder_settings.verified_panel_password_binding(
+                    ACCOUNTS_DIR, payload.get("current"))
+                completed = True
+            finally:
+                _finish_login_slot(client_ip, bool(current), now, record_failure=completed)
             if not current or not PANEL.valid(self._panel_token(), current):
                 # issue #41：原密码错是**业务校验失败**，不是会话失效。
                 # 401 会让前端弹回登录遮罩（用户看到「登录 UI」而不是原因）；
@@ -15822,8 +15997,9 @@ class Handler(BaseHTTPRequestHandler):
         # account 预置在 try 之外：下面所有 except 里的 record_error 都会引用它，
         # 而选号成功前它就是 None。必须在任何可能抛异常的语句之前。
         account = None
+        usage_ctx = {"tenant_scope": self._key_id_for_usage(), "_key_entry": getattr(self, "key_entry", None),
+                     "protocol": "anthropic"}
         try:
-            usage_ctx = {"tenant_scope": self._key_id_for_usage(), "_key_entry": getattr(self, "key_entry", None)}
             blocked = self._model_precheck(chat_req.get("model"), req_realm)
             if blocked:
                 return self._error(400, blocked, "invalid_request_error")
@@ -15838,7 +16014,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             return self._rate_limited(exc)
         except qoder_traffic_guard.TrafficGuardRejected as exc:
             return self._error(429, "本地并发保护已达上限，请稍后重试: %s" % exc.detail,
@@ -15885,7 +16062,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             _msg, _etype = friendly_upstream_error(_code, exc.detail)
             # issue #99：即使走到兜底分支，也把上游建议的重试间隔透传出去
             return self._error(_code, _msg, _etype,
@@ -15901,7 +16079,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             msg, etype = friendly_upstream_error(exc.code, detail)
             return self._error(exc.code, msg, etype)
         except Exception as exc:
@@ -15910,7 +16089,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             if message.startswith("no usable account"):
                 return self._error(503, message
                                    + " - add or enable one at the dashboard (/)")
@@ -15925,13 +16105,12 @@ class Handler(BaseHTTPRequestHandler):
                     #       iter_inner_sse(...), allowed_names=...))
                     # allowed_names 必须来自**转换后的 chat_req**；用 Anthropic
                     # 原始 payload 会取不到工具名 -> 回读守卫失效 -> #9/#11 泄漏回归。
-                    _an_abort = getattr(upstream, "abort", None)
                     inner = iter(sse_with_heartbeat(
                         recover_leaked_tool_calls(
                             iter_inner_sse(upstream, holder=holder),
                             allowed_names=_tool_names_from_payload(chat_req), audit=usage_ctx),
                         self._sse_write,
-                        **({"on_cancel": _an_abort} if callable(_an_abort) else {})))
+                        on_cancel=lambda: _abort_upstream(upstream)))
                     first_line = _peek_or_none(inner)
                     if first_line is None:
                         # issue #178：上游一条数据行都没有。必须在事件生成器启动前判断：
@@ -15939,7 +16118,8 @@ class Handler(BaseHTTPRequestHandler):
                         record_error(model, 502, "empty upstream stream",
                                      elapsed_ms=int((time.time() - t_start) * 1000), stream=True,
                                      account=account.uid if account else None,
-                                     key_id=self._key_id_for_usage())
+                                     key_id=self._key_id_for_usage(),
+                                     session_trace=usage_ctx)
                         self._sse_write(qoder_anthropic.anthropic_error_frame(EMPTY_UPSTREAM_STREAM_MESSAGE))
                         self._sse_end()
                         return
@@ -15954,7 +16134,8 @@ class Handler(BaseHTTPRequestHandler):
                     record_error(model, 499, "client disconnected while writing SSE",
                                  elapsed_ms=int((time.time() - t_start) * 1000),
                                  stream=True, account=account.uid if account else None,
-                                 key_id=self._key_id_for_usage())
+                                 key_id=self._key_id_for_usage(),
+                                 session_trace=usage_ctx)
                     return
                 except UpstreamStatus as exc:
                     # Anthropic 侧不重开（见 docstring）：直接给终态 error 事件。
@@ -15964,7 +16145,8 @@ class Handler(BaseHTTPRequestHandler):
                     record_error(model, exc.status, exc.detail,
                                  elapsed_ms=wall, stream=True,
                                  account=account.uid if account else None,
-                                 key_id=self._key_id_for_usage())
+                                 key_id=self._key_id_for_usage(),
+                                 session_trace=usage_ctx)
                     msg, _ = friendly_upstream_error(_to_int_status(exc.status),
                                                      exc.detail)
                     log("anthropic upstream status %s: %s"
@@ -15972,7 +16154,6 @@ class Handler(BaseHTTPRequestHandler):
                     self._sse_write(qoder_anthropic.anthropic_error_frame(msg))
                     self._sse_end()
                     return
-                self._sse_end()
                 wall = int((time.time() - t_start) * 1000)
                 usage_ctx["protocol"] = "anthropic"
                 record_usage(model, holder.get("usage"), stream=True,
@@ -15985,6 +16166,7 @@ class Handler(BaseHTTPRequestHandler):
                              key_id=self._key_id_for_usage(),
                              realm_reason=usage_ctx.get("realm_reason", ""),
                              session_trace=usage_ctx)
+                self._sse_end()
                 return
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
@@ -16008,7 +16190,8 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              stream=want_stream,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 msg, etype = friendly_upstream_error(429, exc.detail)
                 return self._error(429, msg, etype,
                                    retry_after=getattr(exc, "wait", None))
@@ -16017,14 +16200,16 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              stream=want_stream,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 return self._error(502, "upstream stream error: %s" % exc)
             if _is_empty_upstream(holder):
                 # issue #178：上游一条 chunk 都没有，不能按“成功但没有内容”返回
                 record_error(model, 502, "empty upstream stream",
                              elapsed_ms=int((time.time() - t_start) * 1000), stream=False,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
             _capture_chat_obj_trace(chat_obj, usage_ctx)
@@ -16301,6 +16486,15 @@ class Handler(BaseHTTPRequestHandler):
                 resp, account, _ = open_upstream(
                     req, target_realm=realm, usage_ctx=usage_ctx,
                     session_key=session_key, **({"only_account": resume.account} if resume else {}))
+            except qoder_traffic_guard.TrafficGuardRejected as exc:
+                if web_output and web_output.started:
+                    return fail(429, "本地并发保护已达上限，请稍后重试", "rate_limit_error")
+                _ra = max(1, int(getattr(exc, "retry_after", 2) or 2))
+                if web_request:
+                    return self._json(429, qoder_anthropic_web.error_body(429, "local concurrency limit reached"),
+                                      extra_headers={"Retry-After": _ra})
+                return self._error(429, "本地并发保护已达上限，请稍后重试: %s" % exc.detail,
+                                   "rate_limit_error", retry_after=_ra)
             except RateLimited as exc:
                 if web_output and web_output.started:
                     return fail(429, "upstream rate limit reached")
@@ -16506,9 +16700,10 @@ class Handler(BaseHTTPRequestHandler):
         # 而选号成功前它就是 None。放在 try 内、open_upstream 之前也行 —— 只要
         # 在**任何可能抛异常的语句之前**（_request_realm 也不保证不抛）。
         account = None
+        usage_ctx = {"tenant_scope": self._key_id_for_usage(), "_key_entry": getattr(self, "key_entry", None),
+                     "protocol": "openai_responses"}          # P1-3：推理档位审计出参（下传给 open_upstream）
         try:
             req_realm = self._request_realm()
-            usage_ctx = {"tenant_scope": self._key_id_for_usage(), "_key_entry": getattr(self, "key_entry", None)}          # P1-3：推理档位审计出参（下传给 open_upstream）
             blocked = self._model_precheck(chat_req.get("model"), req_realm)
             if blocked:
                 return self._error(400, blocked, "invalid_request_error")
@@ -16558,7 +16753,8 @@ class Handler(BaseHTTPRequestHandler):
             record_error(model, 429, exc.detail[:200],
                          elapsed_ms=int(t * 1000), stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             return self._rate_limited(exc)
         except UpstreamStatus as exc:
             # issue #59：PayloadTooLarge(413) 等**上游未收到**的错误走这里——
@@ -16568,7 +16764,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             _msg, _etype = friendly_upstream_error(_code, exc.detail)
             return self._error(_code, _msg, _etype)
         except urllib.error.HTTPError as exc:
@@ -16584,7 +16781,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             msg, etype = friendly_upstream_error(exc.code, detail)
             return self._error(exc.code, msg, etype)
         except Exception as exc:
@@ -16593,7 +16791,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             if message.startswith("no usable account"):
                 return self._error(503, message
                                    + " - add or enable one at the dashboard (/)")
@@ -16625,14 +16824,13 @@ class Handler(BaseHTTPRequestHandler):
                             # issue #87：Responses 与 chat 走**同一条**回读链
                             # （此前只有 chat/Anthropic 有，Codex 侧泄漏型工具
                             # 调用只能等流末才被解析出来）。
-                            _resp_abort = getattr(cur, "abort", None)
                             inner = iter(_count_src(
                                 sse_with_heartbeat(
                                     recover_leaked_tool_calls(
                                         iter_inner_sse(cur, holder=holder),
                                         allowed_names=_tool_names_from_payload(chat_req), audit=usage_ctx),
                                     self._sse_write,
-                                    **({"on_cancel": _resp_abort} if callable(_resp_abort) else {}))))
+                                    on_cancel=lambda _c=cur: _abort_upstream(_c))))
                             first_line = _peek_or_none(inner)
                             if first_line is None:
                                 # issue #178：上游一条数据行都没有。必须在事件生成器启动前判断：
@@ -16640,7 +16838,8 @@ class Handler(BaseHTTPRequestHandler):
                                 record_error(model, 502, "empty upstream stream",
                                              elapsed_ms=int((time.time() - t_start) * 1000), stream=True,
                                              account=account.uid if account else None,
-                                             key_id=self._key_id_for_usage())
+                                             key_id=self._key_id_for_usage(),
+                                             session_trace=usage_ctx)
                                 self._sse_write(_responses_failed_frame(holder, 502, EMPTY_UPSTREAM_STREAM_MESSAGE))
                                 self._sse_end()
                                 return
@@ -16654,7 +16853,8 @@ class Handler(BaseHTTPRequestHandler):
                             record_error(model, 499, "client disconnected while writing SSE",
                                          elapsed_ms=int((time.time() - t_start) * 1000),
                                          stream=True, account=account.uid if account else None,
-                                         key_id=self._key_id_for_usage())
+                                         key_id=self._key_id_for_usage(),
+                                         session_trace=usage_ctx)
                             return
                         except UpstreamStatus as exc:
                             _handle_envelope_account_cooldown(account, exc, model=model, session_key=session_key)
@@ -16749,7 +16949,8 @@ class Handler(BaseHTTPRequestHandler):
                                  elapsed_ms=int((time.time() - t_start) * 1000),
                                  stream=True,
                                  account=account.uid if account else None,
-                                 key_id=self._key_id_for_usage())
+                                 key_id=self._key_id_for_usage(),
+                                 session_trace=usage_ctx)
                     try:
                         self._sse_write(_responses_completed_quiet(holder, model))
                     except Exception:
@@ -16764,7 +16965,8 @@ class Handler(BaseHTTPRequestHandler):
                                  elapsed_ms=int((time.time() - t_start) * 1000),
                                  stream=True,
                                  account=account.uid if account else None,
-                                 key_id=self._key_id_for_usage())
+                                 key_id=self._key_id_for_usage(),
+                                 session_trace=usage_ctx)
                     msg, _etype = friendly_upstream_error(_to_int_status(_pst),
                                                           pump_exc.detail)
                     log("responses upstream status %s: %s"
@@ -16779,7 +16981,6 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                     self._sse_end()
                     return
-                self._sse_end()
                 wall = int((time.time() - t_start) * 1000)
                 usage_ctx["protocol"] = "openai_responses"
                 record_usage(model, holder.get("usage"), stream=True,
@@ -16792,6 +16993,7 @@ class Handler(BaseHTTPRequestHandler):
                              key_id=self._key_id_for_usage(),
                              realm_reason=usage_ctx.get("realm_reason", ""),
                              session_trace=usage_ctx)
+                self._sse_end()
                 return
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
@@ -16815,7 +17017,8 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              stream=want_stream,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 msg, etype = friendly_upstream_error(429, exc.detail)
                 return self._error(429, msg, etype,
                                    retry_after=getattr(exc, "wait", None))
@@ -16824,14 +17027,16 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              stream=want_stream,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 return self._error(502, "upstream stream error: %s" % exc)
             if _is_empty_upstream(holder):
                 # issue #178：上游一条 chunk 都没有，不能按“成功但没有内容”返回
                 record_error(model, 502, "empty upstream stream",
                              elapsed_ms=int((time.time() - t_start) * 1000), stream=False,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
             _capture_chat_obj_trace(chat_obj, usage_ctx)
@@ -16992,12 +17197,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(403, "update is loopback-only "
                                         "(set QD_UPDATE_ALLOW_REMOTE=1 to allow)",
                                    "invalid_request_error")
+            if qoder_updater.detect_install_mode(APP_ROOT) == "windows_installer":
+                return self._error(409,
+                                   "Windows 安装版请通过 POST /api/system/update 执行事务化安装包升级",
+                                   "invalid_request_error")
+            if getattr(qoder_wb_compat, "_UPDATE_JOB", {}).get("running") or qoder_updater.state().get("running"):
+                return self._error(409, "another update is already running", "invalid_request_error")
             try:
                 res = apply_update_now()
             except Exception as exc:
                 return self._error(500, "update failed: %s" % exc)
             if not res.get("ok"):
                 return self._json(200, res)
+            if res.get("noop"):
+                return self._json(200, dict(res, restarting=False))
             restarted = qoder_updater.schedule_restart(_LAUNCH_ARGV, delay=1.5)
             log("update: %s -> %s (%d files, backup=%s), restarting=%s"
                 % (res.get("from"), res.get("to"), len(res.get("files") or []),
@@ -17180,9 +17393,10 @@ class Handler(BaseHTTPRequestHandler):
         # account 预置在 try 之外：下面所有 except 里的 record_error 都会引用它，
         # 而选号成功前它就是 None。必须在任何可能抛异常的语句之前。
         account = None
+        usage_ctx = {"tenant_scope": self._key_id_for_usage(), "_key_entry": getattr(self, "key_entry", None),
+                     "protocol": "openai_chat"}          # P1-3：推理档位审计出参（下传给 open_upstream）
         try:
             req_realm = self._request_realm()
-            usage_ctx = {"tenant_scope": self._key_id_for_usage(), "_key_entry": getattr(self, "key_entry", None)}          # P1-3：推理档位审计出参（下传给 open_upstream）
             blocked = self._model_precheck(model, req_realm)
             if blocked:
                 return self._error(400, blocked, "invalid_request_error")
@@ -17232,7 +17446,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             return self._rate_limited(exc)
         except UpstreamStatus as exc:
             # issue #59：PayloadTooLarge(413) 等**上游未收到**的错误走这里——
@@ -17242,7 +17457,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             _msg, _etype = friendly_upstream_error(_code, exc.detail)
             return self._error(_code, _msg, _etype)
         except urllib.error.HTTPError as exc:
@@ -17258,7 +17474,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             msg, etype = friendly_upstream_error(exc.code, detail)
             return self._error(exc.code, msg, etype)
         except Exception as exc:
@@ -17267,7 +17484,8 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          stream=want_stream,
                          account=account.uid if account else None,
-                         key_id=self._key_id_for_usage())
+                         key_id=self._key_id_for_usage(),
+                         session_trace=usage_ctx)
             if message.startswith("no usable account"):
                 return self._error(503, message
                                    + " - add or enable one at the dashboard (/)")
@@ -17310,13 +17528,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     while True:
                         try:
-                            _chat_abort = getattr(cur, "abort", None)
                             for line in sse_with_heartbeat(
                                     recover_leaked_tool_calls(
                                         iter_inner_sse(cur, holder=holder, chat_display=True),
                                         allowed_names=_tool_names_from_payload(payload), audit=usage_ctx),
                                     _heartbeat,
-                                    **({"on_cancel": _chat_abort} if callable(_chat_abort) else {})):
+                                    on_cancel=lambda _c=cur: _abort_upstream(_c)):
                                 if first_ms is None:
                                     first_ms = int((time.time() - t_start) * 1000)
                                 _commit()
@@ -17328,7 +17545,8 @@ class Handler(BaseHTTPRequestHandler):
                             record_error(model, 499, "client disconnected while writing SSE",
                                          elapsed_ms=int((time.time() - t_start) * 1000),
                                          stream=True, account=account.uid if account else None,
-                                         key_id=self._key_id_for_usage())
+                                         key_id=self._key_id_for_usage(),
+                                         session_trace=usage_ctx)
                             return
                         except UpstreamStatus as exc:
                             _handle_envelope_account_cooldown(account, exc, model=model, session_key=session_key)
@@ -17368,7 +17586,8 @@ class Handler(BaseHTTPRequestHandler):
                                     record_error(model, 499, "client disconnected while waiting in queue",
                                                  elapsed_ms=int((time.time() - t_start) * 1000),
                                                  stream=True, account=account.uid if account else None,
-                                                 key_id=self._key_id_for_usage())
+                                                 key_id=self._key_id_for_usage(),
+                                                 session_trace=usage_ctx)
                                     return
                                 try:
                                     cur2, account, _ = open_upstream(
@@ -17424,7 +17643,8 @@ class Handler(BaseHTTPRequestHandler):
                         record_error(model, 503, exc.detail,
                                      elapsed_ms=int((time.time() - t_start) * 1000), stream=True,
                                      account=account.uid if account else None,
-                                     key_id=self._key_id_for_usage())
+                                     key_id=self._key_id_for_usage(),
+                                     session_trace=usage_ctx)
                         _msg, _et = friendly_upstream_error(503, exc.detail)
                         return self._error(503, _msg, _et, retry_after=int(fast_wait))
                     # issue #100：同上——RateLimited 没有 .status
@@ -17433,7 +17653,8 @@ class Handler(BaseHTTPRequestHandler):
                     record_error(model, _cst, exc.detail,
                                  elapsed_ms=wall, stream=True,
                                  account=account.uid if account else None,
-                                 key_id=self._key_id_for_usage())
+                                 key_id=self._key_id_for_usage(),
+                                 session_trace=usage_ctx)
                     msg, etype = friendly_upstream_error(
                         _to_int_status(_cst), exc.detail)
                     if not committed:
@@ -17457,7 +17678,8 @@ class Handler(BaseHTTPRequestHandler):
                     record_error(model, 502, "empty upstream stream",
                                  elapsed_ms=int((time.time() - t_start) * 1000),
                                  stream=True, account=account.uid if account else None,
-                                 key_id=self._key_id_for_usage())
+                                 key_id=self._key_id_for_usage(),
+                                 session_trace=usage_ctx)
                     if not committed:
                         return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
                     err = json.dumps({"error": {
@@ -17468,7 +17690,6 @@ class Handler(BaseHTTPRequestHandler):
                     self._sse_end()
                     return
                 self._sse_write(b"data: [DONE]\n\n")
-                self._sse_end()
                 wall = int((time.time() - t_start) * 1000)
                 usage_ctx["protocol"] = "openai_chat"
                 record_usage(model, holder.get("usage"), stream=True,
@@ -17481,6 +17702,7 @@ class Handler(BaseHTTPRequestHandler):
                              key_id=self._key_id_for_usage(),
                              realm_reason=usage_ctx.get("realm_reason", ""),
                              session_trace=usage_ctx)
+                self._sse_end()
                 return
             try:
                 result, account = aggregate_with_envelope_retry(
@@ -17494,7 +17716,8 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              stream=want_stream,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 msg, etype = friendly_upstream_error(429, exc.detail)
                 return self._error(429, msg, etype,
                                    retry_after=getattr(exc, "wait", None))
@@ -17503,7 +17726,8 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              stream=want_stream,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 code = exc.status if str(exc.status).isdigit() else 502
                 try:
                     code = int(code)
@@ -17519,14 +17743,16 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              stream=want_stream,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 return self._error(502, "upstream stream error: %s" % exc)
             if _is_empty_upstream(holder):
                 # issue #178：上游一条 chunk 都没有，不能按“成功但没有内容”返回
                 record_error(model, 502, "empty upstream stream",
                              elapsed_ms=int((time.time() - t_start) * 1000), stream=False,
                              account=account.uid if account else None,
-                             key_id=self._key_id_for_usage())
+                             key_id=self._key_id_for_usage(),
+                             session_trace=usage_ctx)
                 return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
             _capture_chat_obj_trace(result, usage_ctx)
@@ -17595,7 +17821,7 @@ def _keepalive_send(entry):
     payload = dict(entry["payload"])
     payload["stream"] = False
     payload["max_tokens"] = 1
-    usage_ctx = {}
+    usage_ctx = {"_keepalive_session_id": entry["session_id"]}
     resp, used, _enc = open_upstream_for_ready_account(
         payload, acc, session_key=entry["session_id"],
         target_realm=entry["realm"] or None, usage_ctx=usage_ctx)

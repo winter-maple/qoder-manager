@@ -27,6 +27,8 @@ export function useDebounced<T>(
   onSettle?: () => void,
 ): [T, (v: T) => void] {
   const [settled, setSettled] = useState(value);
+  const settledRef = useRef(value);
+  settledRef.current = settled;
 
   /**
    * 回调每次渲染都是新函数，不能进 effect 依赖（那会让计时器每帧重排，
@@ -38,8 +40,18 @@ export function useDebounced<T>(
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    // 初始挂载或 applyNow 刚同步落定时，value 已等于 settledRef.current，
+    // 不应再排一次 400ms 计时器去误触发 onSettle（如把已翻页的页码强行拉回第 1 页）。
+    if (Object.is(value, settledRef.current)) {
+      if (timer.current) {
+        clearTimeout(timer.current);
+        timer.current = null;
+      }
+      return;
+    }
     timer.current = setTimeout(() => {
       timer.current = null;
+      settledRef.current = value;
       // 顺序有意如此：先做「落定时的附带动作」（如复位页码），再落定值。
       // 两者在同一次回调里，React 合批成一次渲染，取数只会跑一次。
       settle.current?.();
@@ -56,6 +68,7 @@ export function useDebounced<T>(
       clearTimeout(timer.current);
       timer.current = null;
     }
+    settledRef.current = v;
     settle.current?.();
     setSettled(v);
   }, []);

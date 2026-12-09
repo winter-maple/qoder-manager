@@ -247,7 +247,7 @@ ALLOW_LINE_PATTERNS = [
     re.compile(r"其他\s*:"),
     re.compile(r"s\s*===\s*'免费'"),
     re.compile(r"rawLabel\s*===\s*'(已封禁|限时免费)'"),
-    re.compile(r"^(安全|新增|修复|改进|说明|计划中)\s*:"),
+    re.compile(r"^(安全|安全加固|新增|新功能|修复|修复与优化|改进|说明|计划中)\s*:"),
     re.compile(r"#免责声明"),
 ]
 

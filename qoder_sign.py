@@ -434,16 +434,23 @@ def dpapi_unprotect(data: bytes) -> bytes:
                     ctypes.POINTER(DATA_BLOB), ctypes.c_void_p,
                     wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
     fun.restype = wintypes.BOOL
-    in_blob = DATA_BLOB(len(data),
-                        (ctypes.c_byte * len(data)).from_buffer_copy(data))
+    in_buf = (ctypes.c_byte * len(data)).from_buffer_copy(data)
+    in_blob = DATA_BLOB(len(data), in_buf)
     out_blob = DATA_BLOB()
-    if not fun(ctypes.byref(in_blob), None, None, None, None, 0,
-               ctypes.byref(out_blob)):
-        raise OSError("CryptUnprotectData failed: %d" % ctypes.get_last_error())
+    # CRYPTPROTECT_UI_FORBIDDEN = 0x01
     try:
-        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        if not fun(ctypes.byref(in_blob), None, None, None, None, 0x01,
+                   ctypes.byref(out_blob)):
+            raise OSError("CryptUnprotectData failed: %d" % ctypes.get_last_error())
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            if out_blob.pbData and out_blob.cbData:
+                ctypes.memset(out_blob.pbData, 0, out_blob.cbData)
+            ctypes.WinDLL("kernel32").LocalFree(out_blob.pbData)
     finally:
-        ctypes.WinDLL("kernel32").LocalFree(out_blob.pbData)
+        if len(data):
+            ctypes.memset(in_buf, 0, len(data))
 
 
 DPAPI_SECRET_PREFIX = "dpapi:v1:"
@@ -471,13 +478,19 @@ def dpapi_protect(data: bytes) -> bytes:
     in_blob = DATA_BLOB(len(raw), buf)
     out_blob = DATA_BLOB()
     # CRYPTPROTECT_UI_FORBIDDEN = 0x01
-    if not fun(ctypes.byref(in_blob), "qoder2api-hub", None, None, None, 0x01,
-               ctypes.byref(out_blob)):
-        raise OSError("CryptProtectData failed: %d" % ctypes.get_last_error())
     try:
-        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        if not fun(ctypes.byref(in_blob), "qoder2api-hub", None, None, None, 0x01,
+                   ctypes.byref(out_blob)):
+            raise OSError("CryptProtectData failed: %d" % ctypes.get_last_error())
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            if out_blob.pbData and out_blob.cbData:
+                ctypes.memset(out_blob.pbData, 0, out_blob.cbData)
+            ctypes.WinDLL("kernel32").LocalFree(out_blob.pbData)
     finally:
-        ctypes.WinDLL("kernel32").LocalFree(out_blob.pbData)
+        if buf is not None and len(raw):
+            ctypes.memset(buf, 0, len(raw))
 
 
 def protect_secret_str(value: str) -> str:

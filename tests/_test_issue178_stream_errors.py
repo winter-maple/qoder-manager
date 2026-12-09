@@ -39,6 +39,12 @@ class Handler(P.Handler):
     def log_message(self, *args):
         pass
 
+    def do_POST(self):
+        try:
+            return super().do_POST()
+        finally:
+            state["done"].set()
+
 
 class Resp:
     def __init__(self, mode):
@@ -65,7 +71,7 @@ class Resp:
         self.close()
 
 
-state = {"mode": "ok", "calls": 0, "response": None}
+state = {"mode": "ok", "calls": 0, "response": None, "done": threading.Event()}
 
 
 def open_fake(*args, **kwargs):
@@ -82,6 +88,7 @@ def post(server, endpoint, stream):
         payload.update(input="fixture", tools=[{"type": "function", "name": "get_time", "parameters": {"type": "object"}}])
     elif endpoint == ANTHROPIC:
         payload.update(max_tokens=64, tools=[{"name": "get_time", "input_schema": {"type": "object"}}])
+    state["done"].clear()
     conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)
     try:
         conn.request("POST", endpoint, json.dumps(payload),
@@ -90,6 +97,7 @@ def post(server, endpoint, stream):
         return response.status, dict(response.getheaders()), response.read().decode("utf-8", "replace")
     finally:
         conn.close()
+        state["done"].wait(5)
 
 
 def events(body):

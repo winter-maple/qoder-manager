@@ -282,7 +282,12 @@ export default function AccountsPage() {
   /** 账号池；`undefined` = 还没取到（首屏加载中，或它自己失败了） */
   const accounts: Account[] | undefined = values.pool?.accounts;
   const upstream: UpstreamStatus | null = poolStatus.values.upstream ?? null;
-  const groups: UpstreamEndpoint[] = groupList.values.groups?.items || [];
+  const groups: UpstreamEndpoint[] = useMemo(
+    () => groupList.values.groups?.items || [],
+    [groupList.values.groups?.items],
+  );
+  const reloadPoolStatus = poolStatus.reload;
+  const reloadGroupList = groupList.reload;
   /**
    * 当前分组的元信息：manageable = 该分组配了本地账号目录（可加 / 移 / 删账号）。
    * 与账号池同一次响应，所以直接从它派生，不再单独存一份（少一处会不同步的状态）。
@@ -303,16 +308,31 @@ export default function AccountsPage() {
    * 移分组…），它们要能区分「写失败」与「写成功但列表没刷上」，后者绝不能报成前者。
    */
   const reloadAll = useCallback(async () => {
-    const [a, b, c] = await Promise.all([reload(), poolStatus.reload(), groupList.reload()]);
+    const [a, b, c] = await Promise.all([reload(), reloadPoolStatus(), reloadGroupList()]);
     return a && b && c;
-  }, [reload, poolStatus.reload, groupList.reload]);
+  }, [reload, reloadPoolStatus, reloadGroupList]);
+
+  /** 刷新所有账号的实时积分（直接向腾讯查询，非上游缓存值） */
+  const [creditsBusy, setCreditsBusy] = useState(false);
+  const creditsReqIdRef = useRef(0);
+  const creditsScopeRef = useRef(`${groupId ?? ''}:${realm}`);
+  creditsScopeRef.current = `${groupId ?? ''}:${realm}`;
+  const creditsMountedRef = useRef(true);
+  useEffect(() => {
+    creditsMountedRef.current = true;
+    return () => {
+      creditsMountedRef.current = false;
+    };
+  }, []);
 
   // 打开页面时自动拉一次实时积分：上游 /status 的 credits 可能滞后数小时，
   // 首次进入应展示真实余额。服务端有 TTL 缓存，重复进入不会频繁请求。
   useEffect(() => {
     let alive = true;
-    // 换分组就换了一套账号，上一组的实时积分/缓存元信息不再适用，先清掉；
-    // 否则同一个 uid 在两组的账目会串味。
+    // 换分组/区域就换了一套账号，上一组的实时积分/缓存元信息与进行中刷新不再适用，先清掉；
+    // 否则同一个 uid 在两组的账目会串味，且 creditsBusy 不会因为切区被永久卡死。
+    creditsReqIdRef.current += 1;
+    setCreditsBusy(false);
     setLiveCredits({});
     setCreditsMeta({});
     setCreditsFailed(false);
@@ -328,6 +348,7 @@ export default function AccountsPage() {
           ),
         );
         setCreditsMeta(r.meta ?? {});
+        setCreditsFailed(false);
       } catch {
         // 这次没取到**不是**致命的：上游 /status 自带快照值，界面会照常显示并标注
         // 「上游快照」。但不能像原来那样裸吞——用户会以为快照就是当前余额。
@@ -349,24 +370,13 @@ export default function AccountsPage() {
   // 心跳同时刷**上游状态**（poolStatus）：只刷账号池的话，页头那组「可用 / 冷却」
   // 会停在进页面那一刻；账号行内的冷却来自 pool 的合并结果，本来就会刷。
   const heartbeatReload = useCallback(
-    () => { void reload(); void poolStatus.reload(); },
-    [reload, poolStatus.reload]);
+    () => { void reload(); void reloadPoolStatus(); },
+    [reload, reloadPoolStatus]);
   useHeartbeat(heartbeatReload, 30000);
-
-  /** 刷新所有账号的实时积分（直接向腾讯查询，非上游缓存值） */
-  const [creditsBusy, setCreditsBusy] = useState(false);
-  const creditsScopeRef = useRef(`${groupId ?? ''}:${realm}`);
-  creditsScopeRef.current = `${groupId ?? ''}:${realm}`;
-  const creditsMountedRef = useRef(true);
-  useEffect(() => {
-    creditsMountedRef.current = true;
-    return () => {
-      creditsMountedRef.current = false;
-    };
-  }, []);
 
   const refreshCredits = useCallback(async () => {
     const reqScope = creditsScopeRef.current;
+    const reqId = ++creditsReqIdRef.current;
     setCreditsBusy(true);
     try {
       const r = await accountApi.refreshCredits(true, groupId, undefined, realm);
@@ -378,20 +388,23 @@ export default function AccountsPage() {
       );
       setCreditsMeta(r.meta ?? {});
       if (r.failed.length === 0) {
+        setCreditsFailed(false);
         notify.ok(t('accounts.creditsRefreshed'), t('accounts.creditsRefreshedDetail', {ok: r.succeeded, total: r.total}));
       } else {
+        if (r.succeeded > 0) setCreditsFailed(false);
         notify.warn(t('accounts.creditsPartial'), t('accounts.creditsPartialDetail', {ok: r.succeeded, total: r.total}));
       }
     } catch (e) {
       if (creditsMountedRef.current && creditsScopeRef.current === reqScope) notify.err(errText(e));
     } finally {
-      if (creditsMountedRef.current && creditsScopeRef.current === reqScope) setCreditsBusy(false);
+      if (creditsMountedRef.current && creditsReqIdRef.current === reqId) setCreditsBusy(false);
     }
   }, [groupId, realm, t]);
 
   /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
   const refreshOneCredits = useCallback(async (file: string) => {
     const reqScope = creditsScopeRef.current;
+    const reqId = ++creditsReqIdRef.current;
     setCreditsBusy(true);
     try {
       const r = await accountApi.refreshCredits(true, groupId, file);
@@ -402,6 +415,7 @@ export default function AccountsPage() {
       setLiveCredits((prev) => ({...prev, ...num}));
       setCreditsMeta((prev) => ({...prev, ...(r.meta ?? {})}));
       if (r.failed.length === 0) {
+        setCreditsFailed(false);
         notify.ok(t('accounts.creditsRefreshed'), t('accounts.creditsRefreshedDetail',
           {ok: r.succeeded, total: r.total}));
       } else {
@@ -411,7 +425,7 @@ export default function AccountsPage() {
     } catch (e) {
       if (creditsMountedRef.current && creditsScopeRef.current === reqScope) notify.err(errText(e));
     } finally {
-      if (creditsMountedRef.current && creditsScopeRef.current === reqScope) setCreditsBusy(false);
+      if (creditsMountedRef.current && creditsReqIdRef.current === reqId) setCreditsBusy(false);
     }
   }, [groupId, t]);
 

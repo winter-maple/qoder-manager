@@ -95,6 +95,17 @@ export function SystemUpdateCard({
   const mountedRef = useRef(true);
   const pollTimerRef = useRef<number | null>(null);
   const reconnectAttemptsRef = useRef(0);
+  const wasRunningRef = useRef(false);
+  const statusRef = useRef<UpdateStatus | null>(null);
+  const startingRef = useRef(false);
+  const currentVersionRef = useRef(currentVersion);
+  const onVersionRefreshedRef = useRef(onVersionRefreshed);
+  const pollStatusRef = useRef<() => Promise<void>>(async () => {});
+
+  statusRef.current = status;
+  startingRef.current = starting;
+  currentVersionRef.current = currentVersion;
+  onVersionRefreshedRef.current = onVersionRefreshed;
 
   const clearTimer = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -116,6 +127,7 @@ export function SystemUpdateCard({
     if (!mountedRef.current) return;
     setReconnecting(true);
     reconnectAttemptsRef.current = 0;
+    const baseVersion = currentVersionRef.current;
 
     const tick = async () => {
       if (!mountedRef.current) return;
@@ -126,11 +138,30 @@ export function SystemUpdateCard({
         const nextStatus = await systemApi.updateStatus().catch(() => null);
         if (!mountedRef.current) return;
         if (nextStatus) setStatus(nextStatus);
-        if (ver.manager && (!expectedVersion || ver.manager !== currentVersion || !nextStatus?.running)) {
+
+        const versionChanged = Boolean(
+          ver.manager && (
+            (expectedVersion && ver.manager === expectedVersion)
+            || (baseVersion && ver.manager !== baseVersion)
+          ),
+        );
+
+        if (nextStatus && !nextStatus.running) {
+          if (nextStatus.ok === false || nextStatus.step === 'failed' || nextStatus.rolled_back) {
+            setReconnecting(false);
+            notify.err(nextStatus.error || t('settings.sysUpdateStepFailed'));
+            return;
+          }
+          if (nextStatus.ok === true || versionChanged) {
+            setReconnecting(false);
+            notify.ok(t('settings.sysUpdateReconnected', {v: ver.manager || expectedVersion}));
+            onVersionRefreshedRef.current();
+            return;
+          }
+        } else if (nextStatus === null && versionChanged) {
           setReconnecting(false);
           notify.ok(t('settings.sysUpdateReconnected', {v: ver.manager}));
-          onVersionRefreshed();
-          void onCheckUpdate();
+          onVersionRefreshedRef.current();
           return;
         }
       } catch {
@@ -139,6 +170,7 @@ export function SystemUpdateCard({
       if (reconnectAttemptsRef.current >= 60) {
         if (mountedRef.current) {
           setReconnecting(false);
+          setStatus((prev) => (prev ? {...prev, running: false, restarting: false} : prev));
           notify.warn(t('settings.sysUpdateReconnectTimeout'));
         }
         return;
@@ -147,7 +179,7 @@ export function SystemUpdateCard({
     };
 
     pollTimerRef.current = window.setTimeout(() => void tick(), 1800);
-  }, [clearTimer, currentVersion, onCheckUpdate, onVersionRefreshed, t]);
+  }, [clearTimer, t]);
 
   const pollStatus = useCallback(async () => {
     if (!mountedRef.current) return;
@@ -156,37 +188,45 @@ export function SystemUpdateCard({
       if (!mountedRef.current) return;
       setStatus(st);
       if (st.restarting || st.step === 'launching_installer' || st.step === 'restarting') {
+        wasRunningRef.current = true;
         scheduleReconnect(st.to_version || '');
         return;
       }
       if (st.running) {
+        wasRunningRef.current = true;
         clearTimer();
-        pollTimerRef.current = window.setTimeout(() => void pollStatus(), 1200);
-      } else if (st.ok === true && st.to_version) {
-        onVersionRefreshed();
+        pollTimerRef.current = window.setTimeout(() => void pollStatusRef.current(), 1200);
+      } else {
+        if (wasRunningRef.current && st.ok === true && st.to_version) {
+          onVersionRefreshedRef.current();
+        }
+        wasRunningRef.current = false;
       }
     } catch {
       if (!mountedRef.current) return;
-      if (status?.running || starting) {
-        scheduleReconnect(status?.to_version || '');
+      if (statusRef.current?.running || startingRef.current) {
+        scheduleReconnect(statusRef.current?.to_version || '');
       }
     }
-  }, [clearTimer, onVersionRefreshed, scheduleReconnect, starting, status?.running, status?.to_version]);
+  }, [clearTimer, scheduleReconnect]);
+
+  pollStatusRef.current = pollStatus;
 
   useEffect(() => {
-    void pollStatus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    void pollStatusRef.current();
   }, []);
 
   async function handleStartUpdate() {
+    startingRef.current = true;
     setStarting(true);
     try {
       await systemApi.startUpdate('manager', 'release');
       notify.info(t('settings.sysUpdateStarted'));
-      await pollStatus();
+      await pollStatusRef.current();
     } catch (e) {
       notify.err(errText(e));
     } finally {
+      startingRef.current = false;
       if (mountedRef.current) setStarting(false);
     }
   }
@@ -207,10 +247,11 @@ export function SystemUpdateCard({
   const installMode = mgr?.install_mode || status?.install_mode || 'source';
   const hasUpdate = Boolean(mgr?.has_update);
   const canApply = Boolean(hasUpdate && mgr?.can_apply);
-  const blocked = (mgr?.blocked_reasons || [])
-    .filter((r) => r !== 'up_to_date')
+  const blockedRaw = (mgr?.blocked_reasons || []).filter((r) => r !== 'up_to_date');
+  const blocked = blockedRaw
     .map(blockedReasonKey)
     .filter(Boolean);
+  const showBlockedBanner = !canApply && blocked.length > 0 && (hasUpdate || blockedRaw.includes('lookup_failed'));
   const busy = starting || Boolean(status?.running) || reconnecting;
   const showBanner = Boolean(status && (status.running || status.ok !== null || status.logs.length > 0)) || reconnecting;
 
@@ -278,7 +319,7 @@ export function SystemUpdateCard({
         </div>
       </div>
 
-      {hasUpdate && !canApply && blocked.length > 0 && (
+      {showBlockedBanner && (
         <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
           <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <div className="space-y-0.5">

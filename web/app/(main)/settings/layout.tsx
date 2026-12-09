@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useState} from 'react';
+import {useCallback, useEffect, useState} from 'react';
 import {
   Activity,
   Bell,
@@ -289,7 +289,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     }
   }
 
-  async function handleCheckUpdate() {
+  const handleCheckUpdate = useCallback(async () => {
     setCheckingUpdate(true);
     try {
       const res = await systemApi.checkUpdate(true);
@@ -309,7 +309,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     } finally {
       setCheckingUpdate(false);
     }
-  }
+  }, [cfg.version, t]);
 
   const navItems: SectionTabItem[] = SETTINGS_TABS.map((tab) => ({
     href: settingsTabHref(tab),

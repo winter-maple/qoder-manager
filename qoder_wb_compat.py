@@ -323,7 +323,15 @@ def track_inflight():
 
 _USAGE_CACHE_LOCK = threading.Lock()
 _USAGE_BUILD_LOCK = threading.Lock()
-_USAGE_CACHE = {"path": "", "mtime": 0.0, "size": -1, "realm": "", "rows": [], "acct_counts": None}
+_USAGE_CACHE = {
+    "path": "", "mtime": 0.0, "size": -1, "offset": 0, "head_sig": b"",
+    "next_id": 1, "realm": "", "overrides_sig": None,
+    "archives_sig": (), "archive_rows": [], "live_rows": [],
+    "rows": [], "acct_counts": None,
+}
+_WEBHOOK_TEST_RATE_LOCK = threading.Lock()
+_WEBHOOK_TEST_RATE_HITS = {}
+_WEBHOOK_TEST_MAX_PER_MIN = 8
 _ACCOUNT_ORDER_LOCK = threading.Lock()
 
 
@@ -563,21 +571,270 @@ def _resolve_model_display(name, dmap):
     return dmap.get(s.lower(), s)
 
 
-def _load_usage_rows(px):
-    path = getattr(px, "USAGE_LOG", "")
-    if not path or not os.path.isfile(path):
-        return []
+def _count_attempt_switches(attempts):
+    """Count real account transitions across attempt records (ignores same-account retries)."""
+    switches = 0
+    prev_uid = None
+    for item in (attempts or []):
+        if not isinstance(item, dict):
+            continue
+        cur_uid = str(item.get("uid") or "").strip()
+        if cur_uid:
+            if prev_uid is not None and cur_uid != prev_uid:
+                switches += 1
+            prev_uid = cur_uid
+    return switches
+
+
+def _parse_usage_row(raw, idx, cur_realm, qoder_pricing, overrides, display_map, px):
+    if not isinstance(raw, dict):
+        return None
+    ts = raw.get("at") or raw.get("ts") or 0
     try:
-        st = os.stat(path)
-        mtime, size = st.st_mtime, st.st_size
+        ts = float(ts)
+    except (TypeError, ValueError):
+        ts = 0.0
+    if ts <= 0:
+        return None
+    is_err = bool(raw.get("error"))
+    status = raw.get("status")
+    try:
+        status = int(status) if status is not None else (500 if is_err else 200)
+    except (TypeError, ValueError):
+        status = 500 if is_err else 200
+
+    prompt_tok = max(0, _safe_int(raw.get("prompt_tokens"), 0))
+    comp_tok = max(0, _safe_int(raw.get("completion_tokens"), 0))
+    total_tok_raw = raw.get("total_tokens")
+    total_tok = max(0, _safe_int(total_tok_raw, prompt_tok + comp_tok)) if total_tok_raw is not None else (prompt_tok + comp_tok)
+    cached_raw = raw.get("cached_tokens")
+    cached_reported = raw.get("cached_reported")
+    if cached_reported is False and (cached_raw is None or _safe_int(cached_raw, 0) == 0):
+        cached_tok = None
+    elif cached_raw is not None:
+        c_parsed = _safe_int(cached_raw, -1)
+        cached_tok = c_parsed if c_parsed >= 0 else None
+    else:
+        cached_tok = None
+    if cached_tok is not None and prompt_tok > 0:
+        miss_tok = max(0, prompt_tok - cached_tok)
+    elif cached_tok is not None:
+        miss_tok = 0
+    else:
+        miss_tok = None
+
+    raw_req = str(raw.get("requested_model") or raw.get("model") or "").strip()
+    raw_res = str(raw.get("resolved_model") or "").strip()
+    raw_up = str(raw.get("upstream_model_key") or "").strip()
+    raw_act = str(raw.get("model") or "").strip()
+
+    req_model = _resolve_model_display(raw_req, display_map)
+    target_raw = ""
+    if raw_up and raw_up.lower() != "auto":
+        target_raw = raw_up
+    elif raw_res and raw_res.lower() != "auto":
+        target_raw = raw_res
+    elif raw_act and raw_act.lower() != "auto":
+        target_raw = raw_act
+    target_disp = _resolve_model_display(target_raw, display_map) if target_raw else ""
+    mapped = (
+        target_disp
+        if (target_disp and target_disp.lower() != "auto" and target_disp.lower() != req_model.lower())
+        else None
+    )
+
+    cost = None
+    if not is_err and (prompt_tok > 0 or comp_tok > 0):
+        price_cands = []
+        if raw_up and raw_up.lower() != "auto":
+            price_cands.append(raw_up)
+        for cand in (target_raw, mapped, raw_res, raw_req, req_model):
+            if cand and cand not in price_cands:
+                price_cands.append(cand)
+        for cand in price_cands:
+            cost = _estimate_row_cost_usd(
+                qoder_pricing, overrides,
+                cand, prompt_tok, cached_tok or 0, comp_tok,
+            )
+            if cost is not None:
+                break
+
+    effort = raw.get("reasoning_effort_requested") or raw.get("reasoning_effort") or None
+    if effort == "":
+        effort = None
+
+    elapsed_ms = raw.get("elapsed_ms")
+    try:
+        elapsed_ms = int(elapsed_ms) if elapsed_ms is not None else 0
+    except (TypeError, ValueError):
+        elapsed_ms = 0
+
+    ttft_ms = raw.get("ttft_ms")
+    try:
+        ttft_ms = int(ttft_ms) if ttft_ms is not None else None
+    except (TypeError, ValueError):
+        ttft_ms = None
+
+    gen_ms = raw.get("gen_ms")
+    try:
+        gen_ms = int(gen_ms) if gen_ms is not None else None
+    except (TypeError, ValueError):
+        gen_ms = None
+
+    tps = raw.get("tokens_per_sec")
+    try:
+        tps = float(tps) if tps is not None else None
+    except (TypeError, ValueError):
+        tps = None
+
+    credit_val = None
+    if raw.get("credit") is not None:
+        credit_parsed = _safe_float(raw.get("credit"), None)
+        if credit_parsed is not None and not (math.isnan(credit_parsed) or math.isinf(credit_parsed)):
+            credit_val = credit_parsed
+
+    ua = raw.get("ua") or None
+    row_realm_raw = raw.get("realm")
+    if not row_realm_raw:
+        try:
+            row_realm_raw = px.exclusive_realm(raw_up or raw_req or raw_act)
+        except Exception:
+            row_realm_raw = ""
+    raw_attempts = raw.get("attempts")
+    attempts = raw_attempts if isinstance(raw_attempts, list) else []
+    acc_switches = _safe_int(raw.get("account_switches"), _count_attempt_switches(attempts))
+    raw_tnames = raw.get("tool_names")
+    tool_names = [str(n) for n in raw_tnames if n] if isinstance(raw_tnames, list) else []
+    tool_call_cnt = _safe_int(
+        raw.get("tool_call_count"),
+        (len(tool_names) or 1) if raw.get("output_has_tool_call") else 0,
+    )
+    out_reason_chars = _safe_int(raw.get("output_reasoning_chars"), 0)
+    out_content_chars = _safe_int(raw.get("output_content_chars"), 0)
+    reason_tok = _safe_int(raw.get("reasoning_tokens"), 0)
+    return {
+        "id": idx,
+        "ts": ts,
+        "day": _local_day(ts),
+        "hour": _local_hour(ts),
+        "realm": to_ui_realm(row_realm_raw or cur_realm),
+        "error": is_err,
+        "status": status,
+        "message": str(raw.get("message") or "") if is_err else None,
+        "model": req_model or None,
+        "mapped_model": str(mapped) if mapped else None,
+        "effort": str(effort) if effort else None,
+        "stream": bool(raw.get("stream")),
+        "prompt_tokens": prompt_tok,
+        "completion_tokens": comp_tok,
+        "total_tokens": total_tok,
+        "cache_hit_tokens": cached_tok,
+        "cache_miss_tokens": miss_tok,
+        "latency_ms": elapsed_ms,
+        "first_token_ms": ttft_ms,
+        "gen_ms": gen_ms,
+        "tokens_per_sec": tps,
+        "cost": cost,
+        "credit": credit_val,
+        "account_uid": str(raw.get("account") or ""),
+        "key_id_raw": str(raw.get("key_id") or ""),
+        "ip": str(raw.get("client_ip") or raw.get("ip") or ""),
+        "ua": ua,
+        "channel": _classify_channel(ua),
+        "protocol": str(raw.get("protocol") or ""),
+        "route_strategy": str(raw.get("route_strategy") or ""),
+        "route_rule": str(raw.get("route_rule") or ""),
+        "session_affinity": str(raw.get("session_affinity") or ""),
+        "realm_reason": str(raw.get("realm_reason") or ""),
+        "attempts": attempts,
+        "account_switches": max(0, acc_switches),
+        "tool_call_count": max(0, tool_call_cnt),
+        "tool_names": tool_names,
+        "output_has_tool_call": bool(raw.get("output_has_tool_call") or tool_call_cnt > 0),
+        "output_content_chars": max(0, out_content_chars),
+        "output_reasoning_chars": max(0, out_reason_chars),
+        "reasoning_tokens": max(0, reason_tok),
+        "output_finish_reason": str(raw.get("output_finish_reason") or ""),
+    }
+
+
+def _usage_archive_files(log_path):
+    """Discover rotated usage.*.jsonl archives next to usage.jsonl (oldest first)."""
+    parent = os.path.dirname(os.path.abspath(log_path))
+    base = os.path.basename(log_path)
+    stem, suffix = os.path.splitext(base)
+    if not stem or not suffix or not os.path.isdir(parent):
+        return []
+    prefix = stem + "."
+    found = []
+    try:
+        for name in sorted(os.listdir(parent)):
+            if name != base and name.startswith(prefix) and name.endswith(suffix):
+                full = os.path.join(parent, name)
+                try:
+                    st = os.stat(full)
+                    if os.path.isfile(full):
+                        found.append((full, name, st.st_size, st.st_mtime))
+                except OSError:
+                    pass
     except OSError:
         return []
+    return found
+
+
+def _parse_jsonl_range(file_path, start_offset, start_id, cur_realm, qoder_pricing, overrides, display_map, px):
+    """Read complete lines starting at byte offset start_offset; returns (rows, new_offset, next_id, head_sig)."""
+    parsed = []
+    next_id = start_id
+    head_sig = b""
+    new_offset = start_offset
+    with open(file_path, "rb") as fh:
+        head_sig = fh.read(256)
+        fh.seek(start_offset)
+        pos = start_offset
+        for raw_bytes in fh:
+            if not raw_bytes.endswith(b"\n"):
+                # Trailing partial write in progress: do not advance past incomplete line
+                break
+            pos += len(raw_bytes)
+            line = raw_bytes.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                raw = json.loads(line)
+            except Exception:
+                continue
+            row = _parse_usage_row(raw, next_id, cur_realm, qoder_pricing, overrides, display_map, px)
+            next_id += 1
+            if row is not None:
+                parsed.append(row)
+        new_offset = pos
+    return parsed, new_offset, next_id, head_sig
+
+
+def _load_usage_rows(px):
+    path = getattr(px, "USAGE_LOG", "")
+    has_live = bool(path and os.path.isfile(path))
+    archives = _usage_archive_files(path) if path else []
+    if not has_live and not archives:
+        return []
+    mtime, size = 0.0, 0
+    if has_live:
+        try:
+            st = os.stat(path)
+            mtime, size = st.st_mtime, st.st_size
+        except OSError:
+            if not archives:
+                return []
+            has_live = False
     cur_realm = getattr(px, "CURRENT_REALM", "cn") or "cn"
+    archives_sig = tuple((name, sz, mt) for _, name, sz, mt in archives)
     with _USAGE_CACHE_LOCK:
         if (_USAGE_CACHE["path"] == path
                 and _USAGE_CACHE["mtime"] == mtime
                 and _USAGE_CACHE["size"] == size
-                and _USAGE_CACHE.get("realm") == cur_realm):
+                and _USAGE_CACHE.get("realm") == cur_realm
+                and _USAGE_CACHE.get("archives_sig") == archives_sig):
             return _USAGE_CACHE["rows"]
 
     with _USAGE_BUILD_LOCK:
@@ -585,200 +842,89 @@ def _load_usage_rows(px):
             if (_USAGE_CACHE["path"] == path
                     and _USAGE_CACHE["mtime"] == mtime
                     and _USAGE_CACHE["size"] == size
-                    and _USAGE_CACHE.get("realm") == cur_realm):
+                    and _USAGE_CACHE.get("realm") == cur_realm
+                    and _USAGE_CACHE.get("archives_sig") == archives_sig):
                 return _USAGE_CACHE["rows"]
+            cached_snap = {
+                "path": _USAGE_CACHE["path"],
+                "size": _USAGE_CACHE["size"],
+                "offset": _USAGE_CACHE.get("offset", 0),
+                "head_sig": _USAGE_CACHE.get("head_sig", b""),
+                "next_id": _USAGE_CACHE.get("next_id", 1),
+                "realm": _USAGE_CACHE.get("realm", ""),
+                "overrides_sig": _USAGE_CACHE.get("overrides_sig"),
+                "archives_sig": _USAGE_CACHE.get("archives_sig", ()),
+                "archive_rows": _USAGE_CACHE.get("archive_rows", []),
+                "live_rows": _USAGE_CACHE.get("live_rows", []),
+            }
 
         qoder_pricing = px.qoder_pricing
         overrides = qoder_pricing.load_overrides(px.USAGE_DIR)
+        overrides_sig = json.dumps(overrides, sort_keys=True, ensure_ascii=False)
         display_map = _model_display_map(px)
-        rows = []
+
+        can_incremental = (
+            has_live
+            and cached_snap["path"] == path
+            and cached_snap["realm"] == cur_realm
+            and cached_snap["size"] >= 0
+            and cached_snap["offset"] > 0
+            and size >= cached_snap["offset"]
+            and cached_snap["overrides_sig"] == overrides_sig
+            and cached_snap["archives_sig"] == archives_sig
+        )
+        if can_incremental:
+            try:
+                with open(path, "rb") as fh:
+                    cur_head = fh.read(256)
+                if not cur_head.startswith(cached_snap["head_sig"]) or not cached_snap["head_sig"]:
+                    can_incremental = False
+            except OSError:
+                can_incremental = False
+
         try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                for idx, raw_line in enumerate(fh, 1):
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    try:
-                        raw = json.loads(line)
-                    except Exception:
-                        continue
-                    if not isinstance(raw, dict):
-                        continue
-                    ts = raw.get("at") or raw.get("ts") or 0
-                    try:
-                        ts = float(ts)
-                    except (TypeError, ValueError):
-                        ts = 0.0
-                    if ts <= 0:
-                        continue
-                    is_err = bool(raw.get("error"))
-                    status = raw.get("status")
-                    try:
-                        status = int(status) if status is not None else (500 if is_err else 200)
-                    except (TypeError, ValueError):
-                        status = 500 if is_err else 200
-
-                    prompt_tok = max(0, _safe_int(raw.get("prompt_tokens"), 0))
-                    comp_tok = max(0, _safe_int(raw.get("completion_tokens"), 0))
-                    total_tok_raw = raw.get("total_tokens")
-                    total_tok = max(0, _safe_int(total_tok_raw, prompt_tok + comp_tok)) if total_tok_raw is not None else (prompt_tok + comp_tok)
-                    cached_raw = raw.get("cached_tokens")
-                    cached_reported = raw.get("cached_reported")
-                    if cached_reported is False and (cached_raw is None or _safe_int(cached_raw, 0) == 0):
-                        cached_tok = None
-                    elif cached_raw is not None:
-                        c_parsed = _safe_int(cached_raw, -1)
-                        cached_tok = c_parsed if c_parsed >= 0 else None
-                    else:
-                        cached_tok = None
-                    if cached_tok is not None and prompt_tok > 0:
-                        miss_tok = max(0, prompt_tok - cached_tok)
-                    elif cached_tok is not None:
-                        miss_tok = 0
-                    else:
-                        miss_tok = None
-
-                    raw_req = str(raw.get("requested_model") or raw.get("model") or "").strip()
-                    raw_res = str(raw.get("resolved_model") or "").strip()
-                    raw_up = str(raw.get("upstream_model_key") or "").strip()
-                    raw_act = str(raw.get("model") or "").strip()
-
-                    req_model = _resolve_model_display(raw_req, display_map)
-                    target_raw = ""
-                    if raw_up and raw_up.lower() != "auto":
-                        target_raw = raw_up
-                    elif raw_res and raw_res.lower() != "auto":
-                        target_raw = raw_res
-                    elif raw_act and raw_act.lower() != "auto":
-                        target_raw = raw_act
-                    target_disp = _resolve_model_display(target_raw, display_map) if target_raw else ""
-                    mapped = (
-                        target_disp
-                        if (target_disp and target_disp.lower() != "auto" and target_disp.lower() != req_model.lower())
-                        else None
+            if can_incremental:
+                new_rows, new_offset, next_id, head_sig = _parse_jsonl_range(
+                    path, cached_snap["offset"], cached_snap["next_id"],
+                    cur_realm, qoder_pricing, overrides, display_map, px,
+                )
+                archive_rows = cached_snap["archive_rows"]
+                live_rows = (cached_snap["live_rows"] + new_rows) if new_rows else cached_snap["live_rows"]
+                rows = (archive_rows + live_rows) if archive_rows else live_rows
+            else:
+                archive_rows = []
+                next_id = 1
+                if (cached_snap["path"] == path
+                        and cached_snap["realm"] == cur_realm
+                        and cached_snap["size"] >= 0
+                        and cached_snap["overrides_sig"] == overrides_sig
+                        and cached_snap["archives_sig"] == archives_sig
+                        and cached_snap["archive_rows"]):
+                    archive_rows = cached_snap["archive_rows"]
+                    next_id = (archive_rows[-1]["id"] + 1) if archive_rows else 1
+                else:
+                    for arch_path, _, _, _ in archives:
+                        a_rows, _, next_id, _ = _parse_jsonl_range(
+                            arch_path, 0, next_id, cur_realm, qoder_pricing, overrides, display_map, px,
+                        )
+                        archive_rows.extend(a_rows)
+                if has_live:
+                    live_rows, new_offset, next_id, head_sig = _parse_jsonl_range(
+                        path, 0, next_id, cur_realm, qoder_pricing, overrides, display_map, px,
                     )
-
-                    cost = None
-                    if not is_err and (prompt_tok > 0 or comp_tok > 0):
-                        # When upstream_model_key is "auto", prefer the resolved/mapped model before "auto".
-                        price_cands = []
-                        if raw_up and raw_up.lower() != "auto":
-                            price_cands.append(raw_up)
-                        for cand in (target_raw, mapped, raw_res, raw_req, req_model):
-                            if cand and cand not in price_cands:
-                                price_cands.append(cand)
-                        for cand in price_cands:
-                            cost = _estimate_row_cost_usd(
-                                qoder_pricing, overrides,
-                                cand, prompt_tok, cached_tok or 0, comp_tok,
-                            )
-                            if cost is not None:
-                                break
-
-                    effort = raw.get("reasoning_effort_requested") or raw.get("reasoning_effort") or None
-                    if effort == "":
-                        effort = None
-
-                    elapsed_ms = raw.get("elapsed_ms")
-                    try:
-                        elapsed_ms = int(elapsed_ms) if elapsed_ms is not None else 0
-                    except (TypeError, ValueError):
-                        elapsed_ms = 0
-
-                    ttft_ms = raw.get("ttft_ms")
-                    try:
-                        ttft_ms = int(ttft_ms) if ttft_ms is not None else None
-                    except (TypeError, ValueError):
-                        ttft_ms = None
-
-                    gen_ms = raw.get("gen_ms")
-                    try:
-                        gen_ms = int(gen_ms) if gen_ms is not None else None
-                    except (TypeError, ValueError):
-                        gen_ms = None
-
-                    tps = raw.get("tokens_per_sec")
-                    try:
-                        tps = float(tps) if tps is not None else None
-                    except (TypeError, ValueError):
-                        tps = None
-
-                    credit_val = None
-                    if raw.get("credit") is not None:
-                        credit_parsed = _safe_float(raw.get("credit"), None)
-                        if credit_parsed is not None and not (math.isnan(credit_parsed) or math.isinf(credit_parsed)):
-                            credit_val = credit_parsed
-
-                    ua = raw.get("ua") or None
-                    row_realm_raw = raw.get("realm")
-                    if not row_realm_raw:
-                        try:
-                            row_realm_raw = px.exclusive_realm(raw_up or raw_req or raw_act)
-                        except Exception:
-                            row_realm_raw = ""
-                    raw_attempts = raw.get("attempts")
-                    attempts = raw_attempts if isinstance(raw_attempts, list) else []
-                    acc_switches = _safe_int(raw.get("account_switches"), max(0, len(attempts) - 1))
-                    raw_tnames = raw.get("tool_names")
-                    tool_names = [str(n) for n in raw_tnames if n] if isinstance(raw_tnames, list) else []
-                    tool_call_cnt = _safe_int(
-                        raw.get("tool_call_count"),
-                        (len(tool_names) or 1) if raw.get("output_has_tool_call") else 0,
-                    )
-                    out_reason_chars = _safe_int(raw.get("output_reasoning_chars"), 0)
-                    out_content_chars = _safe_int(raw.get("output_content_chars"), 0)
-                    reason_tok = _safe_int(raw.get("reasoning_tokens"), 0)
-                    rows.append({
-                        "id": idx,
-                        "ts": ts,
-                        "day": _local_day(ts),
-                        "hour": _local_hour(ts),
-                        "realm": to_ui_realm(row_realm_raw or cur_realm),
-                        "error": is_err,
-                        "status": status,
-                        "message": str(raw.get("message") or "") if is_err else None,
-                        "model": req_model or None,
-                        "mapped_model": str(mapped) if mapped else None,
-                        "effort": str(effort) if effort else None,
-                        "stream": bool(raw.get("stream")),
-                        "prompt_tokens": prompt_tok,
-                        "completion_tokens": comp_tok,
-                        "total_tokens": total_tok,
-                        "cache_hit_tokens": cached_tok,
-                        "cache_miss_tokens": miss_tok,
-                        "latency_ms": elapsed_ms,
-                        "first_token_ms": ttft_ms,
-                        "gen_ms": gen_ms,
-                        "tokens_per_sec": tps,
-                        "cost": cost,
-                        "credit": credit_val,
-                        "account_uid": str(raw.get("account") or ""),
-                        "key_id_raw": str(raw.get("key_id") or ""),
-                        "ip": str(raw.get("client_ip") or raw.get("ip") or ""),
-                        "ua": ua,
-                        "channel": _classify_channel(ua),
-                        "protocol": str(raw.get("protocol") or ""),
-                        "route_strategy": str(raw.get("route_strategy") or ""),
-                        "route_rule": str(raw.get("route_rule") or ""),
-                        "session_affinity": str(raw.get("session_affinity") or ""),
-                        "realm_reason": str(raw.get("realm_reason") or ""),
-                        "attempts": attempts,
-                        "account_switches": max(0, acc_switches),
-                        "tool_call_count": max(0, tool_call_cnt),
-                        "tool_names": tool_names,
-                        "output_has_tool_call": bool(raw.get("output_has_tool_call") or tool_call_cnt > 0),
-                        "output_content_chars": max(0, out_content_chars),
-                        "output_reasoning_chars": max(0, out_reason_chars),
-                        "reasoning_tokens": max(0, reason_tok),
-                        "output_finish_reason": str(raw.get("output_finish_reason") or ""),
-                    })
+                else:
+                    live_rows, new_offset, head_sig = [], 0, b""
+                rows = (archive_rows + live_rows) if archive_rows else live_rows
         except OSError:
             return []
 
         with _USAGE_CACHE_LOCK:
             _USAGE_CACHE.update({
-                "path": path, "mtime": mtime, "size": size, "realm": cur_realm,
-                "rows": rows, "acct_counts": None,
+                "path": path, "mtime": mtime, "size": size,
+                "offset": new_offset, "head_sig": head_sig, "next_id": next_id,
+                "realm": cur_realm, "overrides_sig": overrides_sig,
+                "archives_sig": archives_sig, "archive_rows": archive_rows,
+                "live_rows": live_rows, "rows": rows, "acct_counts": None,
             })
         return rows
 
@@ -927,6 +1073,8 @@ def serve_static(px, handler, path):
     handler.send_response(200)
     handler.send_header("Content-Type", mime)
     handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("X-Frame-Options", "DENY")
     if "/_next/static/" in clean:
         handler.send_header("Cache-Control", "public, max-age=31536000, immutable")
     elif target.endswith(".html"):
@@ -1186,7 +1334,7 @@ def _account_ready_readonly(acc, now=None):
     t = time.time() if now is None else float(now)
     if not bool(getattr(acc, "enabled", True)):
         return False
-    has_token = bool(getattr(acc, "access_token", "") or getattr(acc, "personal_token", ""))
+    has_token = bool(getattr(acc, "access_token", ""))
     if not has_token or getattr(acc, "proxy_error", ""):
         return False
     for attr in ("cooldown_until", "balance_until", "breaker_until"):
@@ -2875,7 +3023,65 @@ def _format_update_logs(raw_logs):
     return out
 
 
+def _sync_installer_exit(px):
+    """Reconcile in-memory _UPDATE_JOB when an async Windows installer exits or times out."""
+    status_file = _update_status_file(px)
+    with _UPDATE_JOB_LOCK:
+        if not (_UPDATE_JOB["touched"] and _UPDATE_JOB["running"]
+                and _UPDATE_JOB["mode"] == "windows_installer"
+                and _UPDATE_JOB["step"] == "launching_installer"):
+            return
+        started_at = _UPDATE_JOB.get("started_at")
+    read_fn = getattr(px.qoder_updater, "read_persisted_status", None)
+    persisted = read_fn(status_file) if callable(read_fn) else None
+    if isinstance(persisted, dict) and persisted.get("running") is False:
+        with _UPDATE_JOB_LOCK:
+            if _UPDATE_JOB["running"] and _UPDATE_JOB["step"] == "launching_installer":
+                _UPDATE_JOB["running"] = False
+                _UPDATE_JOB["restarting"] = False
+                _UPDATE_JOB["ok"] = bool(persisted.get("ok"))
+                _UPDATE_JOB["step"] = str(persisted.get("step") or ("done" if persisted.get("ok") else "failed"))
+                _UPDATE_JOB["error"] = str(persisted.get("error") or "")[:300]
+                _UPDATE_JOB["rolled_back"] = bool(persisted.get("rolled_back"))
+                fin = persisted.get("finished_at") or int(time.time())
+                _UPDATE_JOB["finished_at"] = fin
+                if isinstance(started_at, (int, float)):
+                    _UPDATE_JOB["duration"] = max(0, int(fin - started_at))
+                if persisted.get("logs"):
+                    _UPDATE_JOB["logs"] = _format_update_logs(persisted.get("logs"))
+        return
+    proc = getattr(px.qoder_updater, "_STATE", {}).get("installer_proc")
+    rc = None
+    if proc is not None and callable(getattr(proc, "poll", None)):
+        try:
+            rc = proc.poll()
+        except Exception:
+            rc = None
+    timed_out = isinstance(started_at, (int, float)) and (time.time() - float(started_at)) > 300
+    if rc is not None or timed_out:
+        with _UPDATE_JOB_LOCK:
+            if _UPDATE_JOB["running"] and _UPDATE_JOB["step"] == "launching_installer":
+                _UPDATE_JOB["running"] = False
+                _UPDATE_JOB["restarting"] = False
+                fin = int(time.time())
+                _UPDATE_JOB["finished_at"] = fin
+                if isinstance(started_at, (int, float)):
+                    _UPDATE_JOB["duration"] = max(0, int(fin - started_at))
+                if rc == 0:
+                    _UPDATE_JOB["ok"] = True
+                    _UPDATE_JOB["step"] = "done"
+                else:
+                    _UPDATE_JOB["ok"] = False
+                    _UPDATE_JOB["step"] = "failed"
+                    _UPDATE_JOB["error"] = (
+                        "installer status timed out" if timed_out
+                        else ("installer exited with code %s before restarting gateway" % rc)
+                    )
+                    _UPDATE_JOB["logs"].append({"ts": fin, "level": "error", "text": _UPDATE_JOB["error"]})
+
+
 def _build_update_status_payload(px):
+    _sync_installer_exit(px)
     mode = _update_detect_mode(px)
     in_container = bool(mode == "docker" or px.env_report().get("container"))
     status_file = _update_status_file(px)
@@ -3005,13 +3211,15 @@ def _run_system_update_job(px, install_mode, target_tag=None):
     started = time.time()
     try:
         if install_mode == "windows_installer":
-            res = px.qoder_updater.apply_windows_installer_update(
-                px.APP_ROOT,
-                tag=target_tag,
-                progress=_progress,
-                status_file=status_file,
-                register_uninstall=True,
-            )
+            with px._UPDATE_LOCK:
+                res = px.qoder_updater.apply_windows_installer_update(
+                    px.APP_ROOT,
+                    tag=target_tag,
+                    progress=_progress,
+                    status_file=status_file,
+                    register_uninstall=True,
+                )
+            proc = res.get("_proc")
             ok = bool(res.get("ok"))
             noop = bool(res.get("noop"))
             restarting = bool(ok and not noop and res.get("restarting"))
@@ -3053,6 +3261,23 @@ def _run_system_update_job(px, install_mode, target_tag=None):
                     "rolled_back": bool(res.get("rolled_back")),
                     "logs": [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]],
                 })
+            elif restarting and proc is not None:
+                def _watch_installer():
+                    # Wait briefly so client observes launching_installer and early validation errors
+                    # don't kill a live gateway; if installer stays alive waiting on --wait-pid,
+                    # shut down the gateway gracefully instead of waiting for Process.Kill().
+                    for _ in range(15):
+                        time.sleep(0.1)
+                        if proc.poll() is not None:
+                            _sync_installer_exit(px)
+                            return
+                    sched_fn = getattr(px, "schedule_shutdown", None)
+                    if callable(sched_fn) and getattr(px, "_ACTIVE_SERVER", None) is not None:
+                        try:
+                            sched_fn(delay=0.2)
+                        except Exception:
+                            pass
+                threading.Thread(target=_watch_installer, name="qd-installer-watch", daemon=True).start()
             return
 
         # Source / portable tarball hot-update + gateway restart
@@ -4923,7 +5148,7 @@ def _handle_api_inner(px, handler, method, path, query):
                 busy_acc += 1
             is_healthy = _account_ready_readonly(a, now=now_ts)
             guarded = _is_account_guarded(px, a, tg_mode)
-            if guarded and eff_limit > 0 and inf >= eff_limit:
+            if is_healthy and guarded and eff_limit > 0 and inf >= eff_limit:
                 full_acc += 1
             if is_healthy:
                 if guarded:
@@ -5360,6 +5585,21 @@ def _handle_api_inner(px, handler, method, path, query):
 
     if path == "/api/settings/webhooks/test" and method == "POST":
         import qoder_webhooks
+        client_ip = (getattr(handler, "client_address", None) or ["local"])[0]
+        now_m = time.monotonic()
+        with _WEBHOOK_TEST_RATE_LOCK:
+            hits = [t for t in _WEBHOOK_TEST_RATE_HITS.get(client_ip, []) if now_m - t < 60.0]
+            if len(hits) >= _WEBHOOK_TEST_MAX_PER_MIN:
+                retry_sec = max(1, int(60.0 - (now_m - hits[0]) + 0.9))
+                _WEBHOOK_TEST_RATE_HITS[client_ip] = hits
+                handler._json(429, {"detail": "Webhook 测试请求过于频繁，请 %d 秒后重试" % retry_sec},
+                              extra_headers={"Retry-After": str(retry_sec), "Cache-Control": "no-store"})
+                return True
+            hits.append(now_m)
+            _WEBHOOK_TEST_RATE_HITS[client_ip] = hits
+            if len(_WEBHOOK_TEST_RATE_HITS) > 256:
+                for k in [k for k, v in _WEBHOOK_TEST_RATE_HITS.items() if not v or now_m - v[-1] >= 60.0]:
+                    _WEBHOOK_TEST_RATE_HITS.pop(k, None)
         body = _read_json_body(handler, allow_empty=True) or {}
         stored = px.qoder_settings.webhooks_config(px.ACCOUNTS_DIR)
         target = None
@@ -5457,11 +5697,17 @@ def _handle_api_inner(px, handler, method, path, query):
                     expected_revision=body.get("revision"),
                 )
                 # Keep global limits.expiring_window_days synchronized with policy
+                # without clobbering per-realm overrides or hijacking round-robin.
                 if pol_in is not None and "expiring_window_days" in (saved.get("policy") or {}):
+                    saved_strat = str((saved.get("policy") or {}).get("strategy") or "round-robin")
                     win_val = int(saved["policy"]["expiring_window_days"] or 0)
-                    px.qoder_settings.set_limit(px.ACCOUNTS_DIR, "expiring_window_days", "global", win_val)
-                    if px.POOL is not None and hasattr(px.POOL, "apply_quota_limits"):
-                        px.POOL.apply_quota_limits(limits={"expiring_window_days": win_val})
+                    eff_global_win = win_val if saved_strat == "expiring-first" else 0
+                    px.qoder_settings.set_limit(px.ACCOUNTS_DIR, "expiring_window_days", "global", eff_global_win)
+                    if px.POOL is not None:
+                        if hasattr(px.POOL, "apply_settings") and hasattr(px.qoder_settings, "limits_data"):
+                            px.POOL.apply_settings(limits_data=px.qoder_settings.limits_data(px.ACCOUNTS_DIR))
+                        elif hasattr(px.POOL, "apply_quota_limits"):
+                            px.POOL.apply_quota_limits(limits={"expiring_window_days": eff_global_win})
             except ValueError as exc:
                 _detail_error(handler, 400, str(exc))
                 return True
@@ -5539,6 +5785,7 @@ def _handle_api_inner(px, handler, method, path, query):
         return True
 
     if path == "/api/system/update-status" and method == "DELETE":
+        _sync_installer_exit(px)
         with _UPDATE_JOB_LOCK:
             if _UPDATE_JOB["running"]:
                 _detail_error(handler, 409, "update is currently running")
@@ -5550,6 +5797,10 @@ def _handle_api_inner(px, handler, method, path, query):
                 "pid": None, "error": "", "restarting": False,
                 "rolled_back": False, "touched": False,
             })
+        try:
+            px.qoder_updater._STATE["installer_proc"] = None
+        except Exception:
+            pass
         clear_fn = getattr(px.qoder_updater, "clear_persisted_status", None)
         if callable(clear_fn):
             clear_fn(_update_status_file(px))
@@ -5581,6 +5832,7 @@ def _handle_api_inner(px, handler, method, path, query):
             except Exception as exc:
                 _detail_error(handler, 400, str(exc))
                 return True
+        _sync_installer_exit(px)
         with _UPDATE_JOB_LOCK:
             if _UPDATE_JOB["running"] or px.qoder_updater.state().get("running"):
                 _detail_error(handler, 409, "another update is already running")
@@ -5613,6 +5865,11 @@ def _handle_api_inner(px, handler, method, path, query):
 
     if path == "/api/system/check-update" and method == "GET":
         force = str((query.get("force") or ["false"])[0]).lower() in ("1", "true", "yes")
+        if force:
+            _checker = getattr(px, "_same_origin_request_ok", None)
+            if callable(_checker) and not _checker(getattr(handler, "headers", None)):
+                _detail_error(handler, 403, "跨站请求已被拦截（CSRF 保护）")
+                return True
         now = time.time()
         cached_hit = False
         info = None
@@ -5718,27 +5975,53 @@ def _handle_playground_chat(px, handler):
     fp = px.prompt_fingerprint(payload.get("messages"))
     account = None
     with track_inflight():
+        usage_ctx = {"tenant_scope": "panel-playground", "_key_entry": None,
+                     "effort_requested": req_effort, "reasoning_intent": intent,
+                     "protocol": "openai_chat"}
         try:
-            usage_ctx = {"tenant_scope": "panel-playground", "_key_entry": None,
-                         "effort_requested": req_effort, "reasoning_intent": intent}
             blocked = handler._model_precheck(model, qr)
             if blocked:
                 _detail_error(handler, 400, blocked)
                 return True
             upstream, account, _ = px.open_upstream(
                 payload, session_key=session_key, target_realm=qr, usage_ctx=usage_ctx)
+        except px.qoder_traffic_guard.TrafficGuardRejected as exc:
+            ra = max(1, int(getattr(exc, "retry_after", 2) or 2))
+            detail = "本地并发保护已达上限，请稍后重试: %s" % exc.detail
+            px.record_error(model, 429, detail[:300],
+                            elapsed_ms=int((time.time() - t_start) * 1000),
+                            stream=True, account=account.uid if account else None,
+                            key_id="panel-playground", session_trace=usage_ctx)
+            handler._json(429, {"detail": detail}, extra_headers={"Retry-After": str(ra), "Cache-Control": "no-store"})
+            return True
+        except px.RateLimited as exc:
+            ra = max(1, int(getattr(exc, "wait", 60) or 60))
+            detail = str(getattr(exc, "detail", "") or exc)[:300]
+            px.record_error(model, 429, detail,
+                            elapsed_ms=int((time.time() - t_start) * 1000),
+                            stream=True, account=account.uid if account else None,
+                            key_id="panel-playground", session_trace=usage_ctx)
+            handler._json(429, {"detail": detail}, extra_headers={"Retry-After": str(ra), "Cache-Control": "no-store"})
+            return True
         except Exception as exc:
             px.record_error(model, 502, str(exc)[:300],
                             elapsed_ms=int((time.time() - t_start) * 1000),
                             stream=True, account=account.uid if account else None,
-                            key_id="panel-playground")
+                            key_id="panel-playground", session_trace=usage_ctx)
             _detail_error(handler, 502, str(exc))
             return True
 
         with upstream:
             holder = {"usage": None}
             first_ms = None
-            raw_iter = iter(px.iter_inner_sse(upstream, holder=holder, chat_display=True))
+            _inner_sse = px.iter_inner_sse(upstream, holder=holder, chat_display=True)
+            _recover_fn = getattr(px, "recover_leaked_tool_calls", None)
+            if callable(_recover_fn):
+                _tool_names_fn = getattr(px, "_tool_names_from_payload", None)
+                _allowed = _tool_names_fn(payload) if callable(_tool_names_fn) else None
+                raw_iter = iter(_recover_fn(_inner_sse, allowed_names=_allowed, audit=usage_ctx))
+            else:
+                raw_iter = iter(_inner_sse)
             # Pull first chunk BEFORE committing HTTP 200 SSE headers so upstream
             # envelope errors (429 / 10605 queue / 403 / 503) return a real HTTP error JSON.
             try:
@@ -5749,7 +6032,7 @@ def _handle_playground_chat(px, handler):
                 px.record_error(model, st_code, detail,
                                 elapsed_ms=int((time.time() - t_start) * 1000),
                                 stream=True, account=account.uid if account else None,
-                                key_id="panel-playground")
+                                key_id="panel-playground", session_trace=usage_ctx)
                 _detail_error(handler, st_code, detail)
                 return True
 
@@ -5761,13 +6044,18 @@ def _handle_playground_chat(px, handler):
 
             handler._sse_begin()
             stream_ok = True
+            _abort_fn = getattr(px, "_abort_upstream", None)
             try:
-                for chunk in px.sse_with_heartbeat(_chained_chunks(), handler._sse_write):
+                for chunk in px.sse_with_heartbeat(
+                    _chained_chunks(), handler._sse_write,
+                    **({"on_cancel": lambda: _abort_fn(upstream)} if callable(_abort_fn) else {}),
+                ):
                     if first_ms is None:
                         first_ms = int((time.time() - t_start) * 1000)
                     handler._sse_write(chunk)
                 handler._sse_write(b"data: [DONE]\n\n")
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                stream_ok = False
                 return True
             except Exception as exc:
                 stream_ok = False
@@ -5776,24 +6064,23 @@ def _handle_playground_chat(px, handler):
                 px.record_error(model, st_code, detail,
                                 elapsed_ms=int((time.time() - t_start) * 1000),
                                 stream=True, account=account.uid if account else None,
-                                key_id="panel-playground")
+                                key_id="panel-playground", session_trace=usage_ctx)
                 err_chunk = {"choices": [{"index": 0, "delta": {"content": "\n[Error: %s]" % detail}, "finish_reason": "stop"}]}
                 handler._sse_write(("data: %s\n\n" % json.dumps(err_chunk, ensure_ascii=False)).encode("utf-8"))
                 handler._sse_write(b"data: [DONE]\n\n")
             finally:
+                wall = int((time.time() - t_start) * 1000)
+                if stream_ok and holder.get("usage"):
+                    gen_ms = max(1, wall - first_ms) if first_ms is not None else wall
+                    px.record_usage(
+                        model, holder["usage"], stream=True, elapsed_ms=wall,
+                        ttft_ms=first_ms, gen_ms=gen_ms, fp=fp,
+                        account=account.uid if account else None,
+                        effort=usage_ctx.get("effort"),
+                        effort_requested=req_effort,
+                        key_id="panel-playground",
+                        realm_reason=usage_ctx.get("realm_reason", ""),
+                        session_trace=usage_ctx,
+                    )
                 handler._sse_end()
-
-            wall = int((time.time() - t_start) * 1000)
-            if stream_ok and holder.get("usage"):
-                gen_ms = max(1, wall - first_ms) if first_ms is not None else wall
-                px.record_usage(
-                    model, holder["usage"], stream=True, elapsed_ms=wall,
-                    ttft_ms=first_ms, gen_ms=gen_ms, fp=fp,
-                    account=account.uid if account else None,
-                    effort=usage_ctx.get("effort"),
-                    effort_requested=req_effort,
-                    key_id="panel-playground",
-                    realm_reason=usage_ctx.get("realm_reason", ""),
-                    session_trace=usage_ctx,
-                )
     return True

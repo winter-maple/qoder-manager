@@ -1,5 +1,6 @@
 'use client';
 
+import Image from 'next/image';
 import {useEffect, useState} from 'react';
 import {useRouter} from 'next/navigation';
 import {motion} from 'motion/react';
@@ -93,9 +94,12 @@ export default function LoginPage() {
         className="w-full max-w-sm"
       >
         <div className="mb-6 flex flex-col items-center gap-3 text-center">
-          <img
+          <Image
             src={withBasePath('/favicon/apple-touch-icon.png?v=qm2')}
             alt="qoder2api"
+            width={44}
+            height={44}
+            unoptimized
             className="h-11 w-11 rounded-2xl shadow-sm"
           />
           <div className="space-y-1">

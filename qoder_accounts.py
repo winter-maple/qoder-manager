@@ -2469,10 +2469,16 @@ class Account(object):
         with _VPC_LOCK:
             _VPC_ACCOUNTS.add(self)
         self.platform = str(data.get("platform") or "CLI")
-        from qoder_sign import unprotect_secret_str
-        self.access_token = unprotect_secret_str(str(data.get("accessToken") or ""))
-        self.refresh_token = unprotect_secret_str(str(data.get("refreshToken") or ""))
-        self.personal_token = unprotect_secret_str(str(data.get("personalToken") or ""))
+        from qoder_sign import DPAPI_SECRET_PREFIX, unprotect_secret_str
+        _raw_at = str(data.get("accessToken") or "")
+        _raw_rt = str(data.get("refreshToken") or "")
+        _raw_pt = str(data.get("personalToken") or "")
+        self._encrypted_on_disk = any(
+            s.startswith(DPAPI_SECRET_PREFIX) for s in (_raw_at, _raw_rt, _raw_pt)
+        )
+        self.access_token = unprotect_secret_str(_raw_at)
+        self.refresh_token = unprotect_secret_str(_raw_rt)
+        self.personal_token = unprotect_secret_str(_raw_pt)
         self.proxy_url, self.proxy_error = validate_proxy_url(data.get("proxyUrl"))
         self.expires_at = normalize_epoch(data.get("expiresAt"))
         self.added_at = data.get("addedAt") or time.time()
@@ -2897,7 +2903,10 @@ class Account(object):
                 return str(path)  # obsolete/deleted account cannot overwrite disk state
             with self._state_lock:
                 payload = self.to_dict()
-            use_enc = encrypt_accounts_enabled() if encrypt is None else bool(encrypt)
+            use_enc = (
+                (encrypt_accounts_enabled() or bool(getattr(self, "_encrypted_on_disk", False)))
+                if encrypt is None else bool(encrypt)
+            )
             if use_enc:
                 from qoder_sign import protect_secret_str
                 for field in ENCRYPTED_ACCOUNT_FIELDS:
@@ -2919,6 +2928,7 @@ class Account(object):
                 except OSError:
                     pass
                 raise
+            self._encrypted_on_disk = bool(use_enc)
             self.path = str(path)
         return self.path
 
@@ -3170,12 +3180,15 @@ class Account(object):
         }
         if not isinstance(cred, dict):
             return empty
-        sources = []
-        if isinstance(cred.get("packages"), list):
-            sources.extend(cred.get("packages"))
-        if isinstance(cred.get("composition"), list):
-            sources.extend(cred.get("composition"))
-        if not sources:
+        # Prefer canonical normalized composition (retains models/available/unlimited/package_code)
+        # to avoid double-counting against legacy packages with different Chinese display names.
+        comp_src = cred.get("composition")
+        pkg_src = cred.get("packages")
+        if isinstance(comp_src, list) and comp_src:
+            sources = list(comp_src)
+        elif isinstance(pkg_src, list) and pkg_src:
+            sources = list(pkg_src)
+        else:
             return empty
 
         now = now if now is not None else time.time()
@@ -3202,27 +3215,32 @@ class Account(object):
             if remain <= 0:
                 continue
 
-            days = pkg.get("days_left")
+            # Always prefer dynamic (expires_at - now) over static snapshot days_left
+            # so packages age accurately between credit refreshes.
+            days = None
             exp_norm = None
-            if days is None:
-                exp = pkg.get("expires_at")
-                if exp is None:
-                    exp = pkg.get("expireAt")
-                if exp is None:
-                    continue
+            exp = pkg.get("expires_at")
+            if exp is None:
+                exp = pkg.get("expireAt")
+            if exp is not None:
                 try:
                     exp_f = float(exp)
                 except (TypeError, ValueError):
+                    exp_f = None
+                if exp_f is not None:
+                    if exp_f >= _EXPIRY_NEVER_EPOCH:
+                        continue
+                    exp_norm = int(round(exp_f))
+                    days = (exp_f - now) / 86400.0
+            if days is None:
+                raw_days = pkg.get("days_left")
+                if raw_days is None:
                     continue
-                if exp_f >= _EXPIRY_NEVER_EPOCH:
+                try:
+                    days = float(raw_days)
+                except (TypeError, ValueError):
                     continue
-                exp_norm = int(round(exp_f))
-                days = (exp_f - now) / 86400.0
-            try:
-                days = float(days)
-            except (TypeError, ValueError):
-                continue
-            if days < 0:
+            if days <= 0:
                 continue
 
             if model is not None:
@@ -4562,7 +4580,8 @@ class Account(object):
                     "used": int(b.get("used") or 0),
                     "size": int(b.get("size") or 0),
                     "kind": b.get("kind") or "pack"}
-            for key in ("expires_at", "days_left", "no_expiry"):
+            for key in ("expires_at", "days_left", "no_expiry", "models",
+                        "available", "unlimited", "package_code", "is_expired"):
                 if b.get(key) is not None:
                     item[key] = b[key]
             packages.append(item)
@@ -6582,6 +6601,13 @@ def normalise_import_row(row, realm=None, group=None):
     token = str(pick("accessToken") or "").strip()
     if not token:
         raise ValueError("no accessToken")
+    refresh_tok = str(pick("refreshToken") or "")
+    personal_tok = str(pick("personalToken") or "")
+    from qoder_sign import DPAPI_SECRET_PREFIX
+    for _fname, _fval in (("accessToken", token), ("refreshToken", refresh_tok),
+                          ("personalToken", personal_tok)):
+        if _fval.startswith(DPAPI_SECRET_PREFIX):
+            raise ValueError("%s cannot use local DPAPI encrypted format on import" % _fname)
     detected = str(realm or pick("realm") or "").strip().lower()
     if detected not in ("cn", "intl"):
         detected = detect_realm_from_domain(pick("domain"))
@@ -6616,8 +6642,8 @@ def normalise_import_row(row, realm=None, group=None):
         "vpcEndpoint": endpoint,
         "platform": str(pick("platform") or "CLI"),
         "accessToken": token,
-        "refreshToken": str(pick("refreshToken") or ""),
-        "personalToken": str(pick("personalToken") or ""),
+        "refreshToken": refresh_tok,
+        "personalToken": personal_tok,
         "expiresAt": exp,
         "source": "import",
         "enabled": True,

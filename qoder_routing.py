@@ -416,6 +416,11 @@ def pick(pool, decision, realm, model, session_key=None, exclude=None):
     strategy = decision.get("strategy", "round-robin")
     if not tiers and strategy == "round-robin":
         options = {"allowed_uids": allowed} if allowed is not None else {}
+        if decision.get("configured") and hasattr(pool, "_rotate_pick"):
+            chosen = pool._rotate_pick(realm=realm, exclude=excluded, model=model, **options)
+            if chosen is not None and affinity and session_key:
+                pool.affinity.bind(session_key, chosen.uid)
+            return chosen
         return pool.pick_for_session(realm=realm, session_key=session_key if affinity else None,
                                      exclude=excluded, model=model, **options)
     rows, tier = candidates(pool, decision, realm, model, excluded)

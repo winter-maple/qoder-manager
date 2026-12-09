@@ -45,8 +45,11 @@ const REPO_PATH = 'github.com/winter-maple/qoder2api';
 /** 分类色点（与「设置 → 更新日志」同一套语义色） */
 const SECTION_DOT: Record<string, string> = {
   安全: 'bg-rose-500',
+  安全加固: 'bg-rose-500',
   新增: 'bg-emerald-500',
+  新功能: 'bg-emerald-500',
   修复: 'bg-amber-500',
+  修复与优化: 'bg-amber-500',
   改进: 'bg-sky-500',
   说明: 'bg-muted-foreground/50',
   计划中: 'bg-violet-500',
@@ -54,8 +57,11 @@ const SECTION_DOT: Record<string, string> = {
 
 const SECTION_LABEL_KEYS: Record<string, string> = {
   安全: 'changelog.sectionSecurity',
+  安全加固: 'changelog.sectionSecurity',
   新增: 'changelog.sectionAdded',
+  新功能: 'changelog.sectionAdded',
   修复: 'changelog.sectionFixed',
+  修复与优化: 'changelog.sectionFixed',
   改进: 'changelog.sectionImproved',
   说明: 'changelog.sectionNotes',
   计划中: 'changelog.sectionPlanned',
@@ -114,7 +120,8 @@ function SectionHeader({title}: {title: string}) {
 }
 
 export function WhatsNewDialog() {
-  const {t} = useI18n();
+  const {t, locale} = useI18n();
+  const boundaryColon = locale.startsWith('zh') || locale === 'ja' ? '：' : ': ';
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<Changelog | null>(null);
@@ -242,7 +249,7 @@ export function WhatsNewDialog() {
             <Megaphone className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
             <p className="min-w-0 flex-1 text-[11px] leading-[1.5] text-amber-800 dark:text-amber-200">
               <span className="font-medium text-amber-700 dark:text-amber-300">
-                {t('whatsNew.boundaryTitle')}：
+                {t('whatsNew.boundaryTitle')}{boundaryColon}
               </span>
               {/* 窄屏只给一句摘要：这段每次内容都一样，390px 宽时展开会吃掉
                   一半正文区，而当次更新内容才是用户真正要看的。 */}

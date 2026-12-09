@@ -110,6 +110,13 @@ def _url_origin(url):
         return ("", "", 0)
 
 
+_SAFE_PATH_SEGMENTS = frozenset({
+    "api", "v1", "v2", "v3", "bot", "hook", "hooks", "webhook", "webhooks",
+    "open-apis", "cgi-bin", "robot", "send", "push", "notify", "slack",
+    "github", "messages", "sendmessage", "sendphoto", "senddocument",
+})
+
+
 def mask_webhook_url(url):
     """脱敏 Webhook URL 中的路径令牌与查询参数值（保留 scheme/host/安全前缀便于辨认）。"""
     raw = str(url or "").strip()
@@ -124,22 +131,20 @@ def mask_webhook_url(url):
             host = "[%s]" % host
         netloc = "%s:%d" % (host, p.port) if p.port else host
 
-        # Redact sensitive path segments (Telegram bot token, Discord/Feishu/WeCom/Bark tokens)
+        # Redact sensitive path segments anywhere in the path (Telegram bot token,
+        # Discord /webhooks/<id>/<token>/slack, Bark /<device_key>/push, Feishu/WeCom tokens)
         segs = p.path.split("/")
-        last_non_empty = -1
-        for idx in range(len(segs) - 1, -1, -1):
-            if segs[idx]:
-                last_non_empty = idx
-                break
         masked_segs = []
-        for idx, seg in enumerate(segs):
+        for seg in segs:
             if not seg:
                 masked_segs.append("")
                 continue
             low = seg.lower()
             if low.startswith("bot") and ":" in seg:
                 masked_segs.append("bot***")
-            elif idx == last_non_empty and (len(seg) >= 12 or re.search(r"[0-9a-fA-F_-]{10,}", seg)):
+            elif low not in _SAFE_PATH_SEGMENTS and (
+                len(seg) >= 12 or re.search(r"[0-9a-fA-F_-]{10,}", seg)
+            ):
                 if len(seg) > 8:
                     masked_segs.append(seg[:4] + "***" + seg[-2:])
                 else:
@@ -150,18 +155,26 @@ def mask_webhook_url(url):
 
         masked_query = ""
         if p.query:
-            pairs = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
-            masked_query = "&".join("%s=***" % k for k, _ in pairs)
+            q_out = []
+            for part in p.query.split("&"):
+                if not part:
+                    continue
+                if "=" in part:
+                    k, _ = part.split("=", 1)
+                    q_out.append("%s=***" % k)
+                else:
+                    q_out.append("***")
+            masked_query = "&".join(q_out)
 
         return urllib.parse.urlunsplit((p.scheme.lower(), netloc, masked_path, masked_query, ""))
     except Exception:
         return "***"
 
 
-def validate_webhook_url(url, allow_private=None, resolve_dns=True):
-    """校验 Webhook URL 并执行 SSRF 防护。
+def validate_webhook_url_candidates(url, allow_private=None, resolve_dns=True, allow_proxy_fakeip=False):
+    """校验 Webhook URL 并执行 SSRF 防护，返回 (normalized_url, pinned_ips_list)。
 
-    返回 (normalized_url, pinned_ip_or_none)。失败时抛出 ValueError。
+    IPv4 候选优先于 IPv6，以便纯 IPv4 宿主机在 AAAA 排前时自动回退。失败抛出 ValueError。
     """
     raw = str(url or "").strip()
     if not raw:
@@ -197,33 +210,61 @@ def validate_webhook_url(url, allow_private=None, resolve_dns=True):
         raise ValueError("Webhook URL 端口超出范围")
 
     if not priv_ok:
+        if qoder_net_policy.is_noncanonical_ip_literal(host):
+            raise ValueError("Webhook 不允许使用非规范 IP 字面量: %s" % host)
         if qoder_net_policy.is_local_hostname(host) or qoder_net_policy.is_loopback_host(host):
             raise ValueError("Webhook 不允许指向本机或内网主机名: %s" % host)
         parsed_ip = qoder_net_policy.parse_ip(host)
         if parsed_ip is not None:
             if not qoder_net_policy.ip_is_public(parsed_ip):
                 raise ValueError("Webhook 不允许指向私网/保留 IP: %s" % host)
-            return (p.geturl(), str(parsed_ip))
+            return (p.geturl(), [str(parsed_ip)])
 
     if not resolve_dns:
-        return (p.geturl(), None)
+        return (p.geturl(), [])
 
     effective_port = port or (443 if scheme == "https" else 80)
     try:
         infos = socket.getaddrinfo(host, effective_port, proto=socket.IPPROTO_TCP)
     except OSError as exc:
+        if allow_proxy_fakeip:
+            # 代理出口场景允许本机无直连 DNS 时交由出口代理解析（前提已通过全部非公网主机名/字面量校验）
+            return (p.geturl(), [])
         raise ValueError("Webhook 主机 DNS 解析失败: %s (%s)" % (host, exc))
     if not infos:
+        if allow_proxy_fakeip:
+            return (p.geturl(), [])
         raise ValueError("Webhook 主机未解析到有效 IP: %s" % host)
 
-    pinned_ip = None
+    v4_ips = []
+    v6_ips = []
+    seen_ips = set()
     for family, _type, _proto, _canon, sockaddr in infos:
         ip_str = sockaddr[0]
         if not priv_ok and not qoder_net_policy.ip_is_public(ip_str):
+            if allow_proxy_fakeip and qoder_net_policy.is_fake_ip(ip_str):
+                # Clash / Mihomo TUN Fake-IP (198.18.0.0/15) 仅用于代理转发，跳过假 IP 但仍严格拦截真实私网/回环 IP
+                continue
             raise ValueError("Webhook 目标解析到非公网地址并已拦截: %s -> %s" % (host, ip_str))
-        if pinned_ip is None:
-            pinned_ip = ip_str
-    return (p.geturl(), pinned_ip)
+        if ip_str in seen_ips:
+            continue
+        seen_ips.add(ip_str)
+        if family == socket.AF_INET:
+            v4_ips.append(ip_str)
+        else:
+            v6_ips.append(ip_str)
+    return (p.geturl(), v4_ips + v6_ips)
+
+
+def validate_webhook_url(url, allow_private=None, resolve_dns=True, allow_proxy_fakeip=False):
+    """校验 Webhook URL 并执行 SSRF 防护。
+
+    返回 (normalized_url, pinned_ip_or_none)。失败时抛出 ValueError。
+    """
+    norm_url, ips = validate_webhook_url_candidates(
+        url, allow_private=allow_private, resolve_dns=resolve_dns, allow_proxy_fakeip=allow_proxy_fakeip,
+    )
+    return (norm_url, ips[0] if ips else None)
 
 
 def normalize_webhooks_config(raw, prev=None, validate_urls=True, resolve_dns=False):
@@ -566,24 +607,62 @@ def _post_pinned(url, headers, body, pinned_ip, timeout=DEFAULT_TIMEOUT_SECS):
     if p.query:
         path = "%s?%s" % (path, p.query)
 
-    if scheme == "https":
-        ctx = ssl.create_default_context()
-        conn = _PinnedHTTPSConnection(pinned_ip, host, port=port, timeout=timeout, context=ctx)
-    else:
-        conn = _PinnedHTTPConnection(pinned_ip, host, port=port, timeout=timeout)
-    try:
-        req_headers = dict(headers)
-        req_headers["Host"] = p.netloc
-        req_headers["Content-Length"] = str(len(body))
-        conn.request("POST", path, body=body, headers=req_headers)
-        resp = conn.getresponse()
-        resp_body = resp.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
-        return resp.status, resp_body
-    finally:
+    candidates = list(pinned_ip) if isinstance(pinned_ip, (list, tuple)) else ([pinned_ip] if pinned_ip else [])
+    if not candidates:
+        raise ValueError("Webhook 未解析到可用连接地址")
+
+    deadline = time.monotonic() + max(1.0, float(timeout or DEFAULT_TIMEOUT_SECS))
+    last_exc = None
+    for idx, ip_cand in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            raise TimeoutError("Webhook delivery timed out")
+        # Leave budget for fallback IPs if multiple addresses exist
+        connect_timeout = remaining if idx == len(candidates) - 1 else min(remaining, max(2.0, remaining / 2.0))
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            conn = _PinnedHTTPSConnection(ip_cand, host, port=port, timeout=connect_timeout, context=ctx)
+        else:
+            conn = _PinnedHTTPConnection(ip_cand, host, port=port, timeout=connect_timeout)
+        sent = False
         try:
-            conn.close()
-        except Exception:
-            pass
+            conn.connect()
+            rem = deadline - time.monotonic()
+            if rem <= 0.05:
+                raise TimeoutError("Webhook delivery timed out")
+            if getattr(conn, "sock", None) is not None:
+                conn.sock.settimeout(rem)
+            req_headers = dict(headers)
+            req_headers["Host"] = p.netloc
+            req_headers["Content-Length"] = str(len(body))
+            conn.request("POST", path, body=body, headers=req_headers)
+            sent = True
+            rem = deadline - time.monotonic()
+            if rem <= 0.05:
+                raise TimeoutError("Webhook delivery timed out")
+            if getattr(conn, "sock", None) is not None:
+                conn.sock.settimeout(rem)
+            resp = conn.getresponse()
+            rem = deadline - time.monotonic()
+            if rem <= 0.05:
+                raise TimeoutError("Webhook delivery timed out")
+            if getattr(conn, "sock", None) is not None:
+                conn.sock.settimeout(rem)
+            resp_body = resp.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
+            return resp.status, resp_body
+        except OSError as exc:
+            last_exc = exc
+            if sent or idx == len(candidates) - 1:
+                raise
+            continue
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if last_exc is not None:
+        raise last_exc
+    raise TimeoutError("Webhook delivery timed out")
 
 
 def _post_via_proxy(url, headers, body, proxies, timeout=DEFAULT_TIMEOUT_SECS):
@@ -622,12 +701,12 @@ def send_one(target, event, title, message, severity="warning", details=None, ti
                 proxies = {}
 
         if proxies:
-            # Still enforce scheme/local/literal-private checks before proxying
-            validate_webhook_url(req_url, resolve_dns=False)
-            status, resp_body = _post_via_proxy(req_url, headers, body, proxies, timeout=timeout)
+            # 即使走代理也必须解析 DNS 拦截指向私网/回环/元数据的域名（仅放行 Clash Fake-IP）
+            safe_url, _ = validate_webhook_url_candidates(req_url, resolve_dns=True, allow_proxy_fakeip=True)
+            status, resp_body = _post_via_proxy(safe_url, headers, body, proxies, timeout=timeout)
         else:
-            safe_url, pinned_ip = validate_webhook_url(req_url, resolve_dns=True)
-            status, resp_body = _post_pinned(safe_url, headers, body, pinned_ip, timeout=timeout)
+            safe_url, pinned_ips = validate_webhook_url_candidates(req_url, resolve_dns=True)
+            status, resp_body = _post_pinned(safe_url, headers, body, pinned_ips, timeout=timeout)
 
         if 200 <= status < 300:
             ok = True
@@ -643,7 +722,17 @@ def send_one(target, event, title, message, severity="warning", details=None, ti
                 except Exception:
                     pass
         else:
-            error = "HTTP %d%s" % (status, (": " + resp_body.strip()[:140]) if resp_body.strip() else "")
+            # 仅返回状态码与已知机器人 JSON 错误码，不回显任意原始响应体（避免 SSRF 响应泄露）
+            err_code = ""
+            if resp_body.strip().startswith("{"):
+                try:
+                    rj = json.loads(resp_body)
+                    c = rj.get("errcode", rj.get("code"))
+                    if c not in (None, "", 0, "0"):
+                        err_code = " (code=%s)" % str(c)[:40]
+                except Exception:
+                    pass
+            error = "HTTP %d%s" % (status, err_code)
     except Exception as exc:
         error = str(exc)[:240]
 
@@ -666,14 +755,20 @@ def send_one(target, event, title, message, severity="warning", details=None, ti
     return rec
 
 
+_WORKER_COUNT = 4
+
+
 def _ensure_worker():
     global _WORKER_STARTED
     with _WORKER_LOCK:
         if _WORKER_STARTED:
             return
         _WORKER_STARTED = True
-        t = threading.Thread(target=_worker_loop, daemon=True, name="qoder-webhook-worker")
-        t.start()
+        for idx in range(_WORKER_COUNT):
+            t = threading.Thread(
+                target=_worker_loop, daemon=True, name="qoder-webhook-worker-%d" % idx,
+            )
+            t.start()
 
 
 def _worker_loop():
@@ -777,11 +872,12 @@ def evaluate_account_credits(
     if not is_unlimited and effective_remain is not None:
         thr = int(cfg.get("low_credit_threshold") or 0)
         if thr > 0:
+            rearm_thr = thr + max(10, int(thr * 0.1))
             with _COOLDOWN_LOCK:
                 already_low = bool(_LOW_CREDIT_ARMED.get(uid, False))
                 if effective_remain <= thr:
                     _LOW_CREDIT_ARMED[uid] = True
-                elif effective_remain > thr:
+                elif effective_remain >= rearm_thr:
                     _LOW_CREDIT_ARMED[uid] = False
             if effective_remain <= thr and not already_low:
                 emit(

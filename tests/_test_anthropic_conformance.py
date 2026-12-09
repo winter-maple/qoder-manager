@@ -83,7 +83,7 @@ def request(hosted, stream, params, *, key=None, panel="", env=None, chunks=None
     with patch.dict(os.environ), patch.object(P.qoder_settings, "anthropic_thinking", return_value=panel), \
             patch.object(P, "resolve_model_key", return_value="fixture"), \
             patch.object(P, "catalog_meta_for", return_value=META), \
-            patch.object(P, "sse_with_heartbeat", side_effect=lambda lines, _: lines), \
+            patch.object(P, "sse_with_heartbeat", side_effect=lambda lines, *_, **__: lines), \
             patch.object(P, "open_upstream", return_value=(upstream, SimpleNamespace(uid="fixture"), None)) as sent, \
             patch.object(P, "record_usage"), patch.object(P, "record_error"):
         os.environ.pop(ENV, None)

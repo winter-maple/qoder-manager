@@ -1055,9 +1055,15 @@ def run_batch_checkin(targets, gap=1.0, inter_gap=1.5, stagger_secs=0,
     else:
         for line in combined:
             _log(line)
+    clean_results = [r for r in results if r is not None]
+    failed_count = sum(1 for r in clean_results if not r.get("ok"))
+    succeeded_count = sum(1 for r in clean_results if r.get("ok"))
     return {"ok": done > 0, "logs": combined, "credit_added": total,
             "accounts_count": len(accounts),
-            "results": [r for r in results if r is not None]}
+            "succeeded": succeeded_count,
+            "failed": failed_count,
+            "failed_count": failed_count,
+            "results": clean_results}
 
 
 def run_batch_pro_claim(targets, gap=1.0, inter_gap=1.5):

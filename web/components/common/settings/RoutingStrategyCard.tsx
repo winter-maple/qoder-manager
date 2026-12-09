@@ -1,9 +1,11 @@
 'use client';
 
-import {useCallback, useEffect, useState} from 'react';
-import {Clock, Eye, Loader2, Save, Shuffle, Sparkles} from 'lucide-react';
+import {useCallback, useEffect, useMemo, useState} from 'react';
+import {AlertTriangle, Clock, Eye, Loader2, RefreshCw, Save, Shuffle, Sparkles} from 'lucide-react';
 import {errText, routingApi} from '@/lib/api';
 import {useI18n} from '@/lib/i18n/provider';
+import {translateBackendMessage} from '@/lib/i18n/tasklog';
+import {useRealm} from '@/lib/realm-context';
 import {notify} from '@/lib/toast';
 import type {
   RoutingExpiringAccount,
@@ -33,7 +35,10 @@ const STRATEGY_ITEMS: {value: RoutingStrategy; labelKey: string}[] = [
 
 export function RoutingStrategyCard() {
   const {t} = useI18n();
+  const {realm} = useRealm();
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [strategy, setStrategy] = useState<RoutingStrategy>('round-robin');
   const [sessionAffinity, setSessionAffinity] = useState(true);
@@ -49,6 +54,7 @@ export function RoutingStrategyCard() {
 
   const loadRouting = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const cfg = await routingApi.config();
       setStrategy(cfg.policy.strategy || 'round-robin');
@@ -60,8 +66,12 @@ export function RoutingStrategyCard() {
       setMaxRetryAccounts(String(cfg.policy.max_retry_accounts ?? 0));
       setRevision(cfg.revision || '');
       setExpiringAccounts(cfg.expiring_accounts || []);
+      setLoaded(true);
     } catch (e) {
-      notify.err(errText(e));
+      const msg = translateBackendMessage(errText(e));
+      setLoaded(false);
+      setLoadError(msg);
+      notify.err(msg);
     } finally {
       setLoading(false);
     }
@@ -70,6 +80,16 @@ export function RoutingStrategyCard() {
   useEffect(() => {
     void loadRouting();
   }, [loadRouting]);
+
+  // Clear realm-specific preview when topbar realm switches so stale cross-realm shares are not shown
+  useEffect(() => {
+    setPreviewRes(null);
+  }, [realm]);
+
+  const scopedExpiringAccounts = useMemo(() => {
+    const targetRealm = realm === 'global' ? 'global' : 'cn';
+    return expiringAccounts.filter((acc) => !acc.realm || acc.realm === targetRealm);
+  }, [expiringAccounts, realm]);
 
   function buildDraftPolicy(): RoutingPolicy {
     return {
@@ -82,6 +102,7 @@ export function RoutingStrategyCard() {
   }
 
   async function handleSave() {
+    if (!loaded) return;
     setSaving(true);
     try {
       const policy = buildDraftPolicy();
@@ -90,7 +111,7 @@ export function RoutingStrategyCard() {
       setExpiringAccounts(saved.expiring_accounts || []);
       notify.ok(t('settings.routingSaved'));
     } catch (e) {
-      notify.err(errText(e));
+      notify.err(translateBackendMessage(errText(e)));
     } finally {
       setSaving(false);
     }
@@ -101,11 +122,12 @@ export function RoutingStrategyCard() {
     try {
       const res = await routingApi.preview({
         model: previewModel.trim() || 'auto',
+        realm,
         draft: {policy: buildDraftPolicy()},
       });
       setPreviewRes(res);
     } catch (e) {
-      notify.err(errText(e));
+      notify.err(translateBackendMessage(errText(e)));
     } finally {
       setPreviewBusy(false);
     }
@@ -129,7 +151,12 @@ export function RoutingStrategyCard() {
           </div>
           <p className="text-xs text-muted-foreground">{t('settings.routingDesc')}</p>
         </div>
-        <Button size="sm" className="rounded-full" disabled={saving || loading} onClick={() => void handleSave()}>
+        <Button
+          size="sm"
+          className="rounded-full"
+          disabled={saving || loading || !loaded}
+          onClick={() => void handleSave()}
+        >
           {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
           {t('settings.routingSave')}
         </Button>
@@ -139,6 +166,17 @@ export function RoutingStrategyCard() {
         <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
           {t('common.loading')}
+        </div>
+      ) : !loaded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-500/25 bg-red-500/5 px-3.5 py-3 text-xs text-red-500">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{loadError || t('state.loadFailed')}</span>
+          </div>
+          <Button size="sm" variant="outline" className="h-7 rounded-full text-xs" onClick={() => void loadRouting()}>
+            <RefreshCw className="h-3 w-3" />
+            {t('state.retry')}
+          </Button>
         </div>
       ) : (
         <>
@@ -213,20 +251,25 @@ export function RoutingStrategyCard() {
             <Switch checked={sessionAffinity} onCheckedChange={setSessionAffinity} />
           </div>
 
-          {/* 检测到临期积分的账号列表 */}
-          {expiringAccounts.length > 0 && (
+          {/* 检测到临期积分的账号列表（按当前区域过滤并标注区域） */}
+          {scopedExpiringAccounts.length > 0 && (
             <div className="space-y-2 rounded-xl bg-background/60 p-3">
               <div className="flex items-center gap-1.5 text-xs font-medium text-amber-500">
                 <Clock className="h-3.5 w-3.5" />
-                {t('settings.routingExpAccountsTitle', {n: expiringAccounts.length})}
+                {t('settings.routingExpAccountsTitle', {n: scopedExpiringAccounts.length})}
               </div>
               <div className="flex flex-wrap gap-2">
-                {expiringAccounts.map((acc) => (
+                {scopedExpiringAccounts.map((acc) => (
                   <div
                     key={acc.uid}
                     className="flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-2.5 py-1.5 text-[11px]"
                   >
                     <span className="font-medium text-foreground">{acc.nickname}</span>
+                    {acc.realm && (
+                      <Badge variant="outline" className="rounded-full text-[10px]">
+                        {acc.realm === 'global' ? 'INTL' : 'CN'}
+                      </Badge>
+                    )}
                     <Badge variant="outline" className="rounded-full text-[10px]">
                       {acc.soonest_days.toFixed(1)}d
                     </Badge>

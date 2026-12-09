@@ -164,7 +164,10 @@ export function AgentTraceDrawerSection({log}: {log: RequestLog}) {
   const total = Math.max(0, log.latency_ms || 0);
   const gen = tr?.gen_ms ?? (ttft != null && total >= ttft ? total - ttft : null);
   const ttftPct = ttft != null && total > 0 ? Math.min(100, Math.round((ttft / total) * 100)) : 0;
-  const genPct = gen != null && total > 0 ? Math.max(0, 100 - ttftPct) : 0;
+  const genPct =
+    gen != null && total > 0
+      ? Math.min(Math.max(0, 100 - ttftPct), Math.max(0, Math.round((gen / total) * 100)))
+      : 0;
 
   const hit = log.cache_hit_tokens ?? 0;
   const miss = log.cache_miss_tokens ?? 0;

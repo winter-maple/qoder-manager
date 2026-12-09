@@ -12,7 +12,9 @@ using System.IO.Compression;
 using System.Management;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -138,6 +140,9 @@ namespace qoder2apiSetup
         public int WaitPid = 0;
         public string LaunchArgs = "";
         public string StatusFile = "";
+        public List<string> SilentLogs = null;
+        public bool DidRollback = false;
+        public bool StatusWritten = false;
 
         public static string DefaultInstallDir()
         {
@@ -501,18 +506,99 @@ namespace qoder2apiSetup
             Thread.Sleep(300);
         }
 
+        private static bool IsUnderUserProfile(string path)
+        {
+            try
+            {
+                string full = Path.GetFullPath(path).TrimEnd('\\') + "\\";
+                string[] safeRoots = new[]
+                {
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+                };
+                foreach (string root in safeRoots)
+                {
+                    if (string.IsNullOrEmpty(root)) continue;
+                    string normRoot = Path.GetFullPath(root).TrimEnd('\\') + "\\";
+                    if (full.StartsWith(normRoot, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void RestrictDirectoryAclToCurrentUser(string path, Action<string> onLog)
+        {
+            if (string.IsNullOrEmpty(path) || !Directory.Exists(path) || IsReparsePoint(path)) return;
+            try
+            {
+                var identity = WindowsIdentity.GetCurrent();
+                if (identity == null || identity.User == null) return;
+                var sec = new DirectorySecurity();
+                sec.SetAccessRuleProtection(true, false);
+                var inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+                sec.AddAccessRule(new FileSystemAccessRule(
+                    identity.User, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+                sec.AddAccessRule(new FileSystemAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                    FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+                sec.AddAccessRule(new FileSystemAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                    FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+                Directory.SetAccessControl(path, sec);
+            }
+            catch (Exception ex)
+            {
+                if (onLog != null)
+                {
+                    onLog("跳过目录权限收紧（非 NTFS 或无权限）：" + path + " (" + ex.Message + ")");
+                }
+            }
+        }
+
+        private static bool IsReparsePoint(string path)
+        {
+            try
+            {
+                return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static void ClearReadOnlyAttributes(string path)
         {
             try
             {
-                foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+                if (IsReparsePoint(path)) return;
+                var stack = new Stack<string>();
+                stack.Push(path);
+                while (stack.Count > 0)
                 {
+                    string cur = stack.Pop();
+                    if (IsReparsePoint(cur)) continue;
                     try
                     {
-                        FileAttributes attrs = File.GetAttributes(file);
-                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                        foreach (string file in Directory.EnumerateFiles(cur))
                         {
-                            File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+                            try
+                            {
+                                FileAttributes attrs = File.GetAttributes(file);
+                                if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
+                                if ((attrs & FileAttributes.ReadOnly) != 0)
+                                {
+                                    File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+                                }
+                            }
+                            catch { }
+                        }
+                        foreach (string sub in Directory.EnumerateDirectories(cur))
+                        {
+                            if (!IsReparsePoint(sub)) stack.Push(sub);
                         }
                     }
                     catch { }
@@ -524,6 +610,12 @@ namespace qoder2apiSetup
         private static void SafeDeleteDir(string path)
         {
             if (!Directory.Exists(path)) return;
+            if (IsReparsePoint(path))
+            {
+                // Never recurse into a junction/symlink target; unlink the reparse point itself only.
+                try { Directory.Delete(path, false); } catch { }
+                return;
+            }
             Exception lastEx = null;
             int[] waits = new[] { 250, 400, 600, 800, 1000 };
             for (int attempt = 0; attempt < waits.Length; attempt++)
@@ -593,28 +685,35 @@ namespace qoder2apiSetup
             }
         }
 
+        private static List<string> ReadPriorLooseManifestEntries(string installDir)
+        {
+            List<string> prevEntries = new List<string>();
+            string manifestPath = Path.Combine(installDir, "install-manifest.txt");
+            if (!File.Exists(manifestPath)) return prevEntries;
+            try
+            {
+                foreach (string rawLine in File.ReadAllLines(manifestPath, Encoding.UTF8))
+                {
+                    string prev = (rawLine ?? "").Trim().Replace('\\', '/').TrimStart('/');
+                    if (string.IsNullOrEmpty(prev)) continue;
+                    if (IsRuntimeSubdirPath(prev)
+                        || prev.StartsWith("accounts/", StringComparison.OrdinalIgnoreCase)
+                        || prev.StartsWith("logs/", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(prev, "uninstall.ps1", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(prev, "Uninstall.cmd", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(prev, "install-manifest.txt", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    prevEntries.Add(prev);
+                }
+            }
+            catch { }
+            return prevEntries;
+        }
+
         private static void WriteInstallManifest(string installDir, ICollection<string> relFiles)
         {
             string manifestPath = Path.Combine(installDir, "install-manifest.txt");
             HashSet<string> entries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (File.Exists(manifestPath))
-            {
-                try
-                {
-                    foreach (string rawLine in File.ReadAllLines(manifestPath, Encoding.UTF8))
-                    {
-                        string prev = (rawLine ?? "").Trim().Replace('/', '\\').TrimStart('\\');
-                        if (string.IsNullOrEmpty(prev)) continue;
-                        if (prev.StartsWith("accounts\\", StringComparison.OrdinalIgnoreCase)
-                            || prev.StartsWith("logs\\", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(prev, "uninstall.ps1", StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        if (File.Exists(Path.Combine(installDir, prev)))
-                            entries.Add(prev);
-                    }
-                }
-                catch { }
-            }
             if (relFiles != null)
             {
                 foreach (string rel in relFiles)
@@ -999,10 +1098,35 @@ if (-not $Silent) {
                     }
                 }
                 sb.Append("]}");
-                string tmp = full + ".tmp";
+                string tmp = full + "." + Process.GetCurrentProcess().Id + ".tmp";
                 File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-                if (File.Exists(full)) File.Delete(full);
-                File.Move(tmp, full);
+                for (int attempt = 0; attempt < 5; attempt++)
+                {
+                    try
+                    {
+                        if (File.Exists(full))
+                        {
+                            File.Replace(tmp, full, null, true);
+                        }
+                        else
+                        {
+                            File.Move(tmp, full);
+                        }
+                        break;
+                    }
+                    catch (IOException)
+                    {
+                        if (attempt == 4)
+                        {
+                            try { File.Copy(tmp, full, true); } catch { }
+                            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                        }
+                        else
+                        {
+                            Thread.Sleep(60);
+                        }
+                    }
+                }
             }
             catch { }
         }
@@ -1142,8 +1266,16 @@ if (-not $Silent) {
                 stoppedProcesses = true;
                 StopTargetProcesses(dir, onLog);
                 Directory.CreateDirectory(dir);
-                Directory.CreateDirectory(Path.Combine(dir, "accounts"));
-                Directory.CreateDirectory(Path.Combine(dir, "logs"));
+                string accountsDir = Path.Combine(dir, "accounts");
+                string logsDir = Path.Combine(dir, "logs");
+                Directory.CreateDirectory(accountsDir);
+                Directory.CreateDirectory(logsDir);
+                if (!IsUnderUserProfile(dir))
+                {
+                    RestrictDirectoryAclToCurrentUser(dir, onLog);
+                }
+                RestrictDirectoryAclToCurrentUser(accountsDir, onLog);
+                RestrictDirectoryAclToCurrentUser(logsDir, onLog);
                 Directory.CreateDirectory(rollbackDir);
 
                 string[] runtimeSubdirs = new[]
@@ -1169,6 +1301,8 @@ if (-not $Silent) {
 
                 onProgress(78, "正在更新核心程序与配置文件…");
                 string targetWithSep = dir + Path.DirectorySeparatorChar;
+                HashSet<string> newLooseSet = new HashSet<string>(stagedLooseFiles, StringComparer.OrdinalIgnoreCase);
+                List<string> priorLooseEntries = ReadPriorLooseManifestEntries(dir);
                 foreach (string normRel in stagedLooseFiles)
                 {
                     string rel = normRel.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
@@ -1203,6 +1337,71 @@ if (-not $Silent) {
                     CopyFileWithRetry(srcFile, dstFile);
                 }
 
+                // Remove obsolete loose files from prior install-manifest.txt (backed up for rollback)
+                foreach (string oldNorm in priorLooseEntries)
+                {
+                    if (newLooseSet.Contains(oldNorm)) continue;
+                    string rel = oldNorm.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+                    string oldFile = Path.GetFullPath(Path.Combine(targetWithSep, rel));
+                    if (!oldFile.StartsWith(targetWithSep, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!File.Exists(oldFile)) continue;
+                    try
+                    {
+                        if ((File.GetAttributes(oldFile) & FileAttributes.ReparsePoint) != 0) continue;
+                    }
+                    catch { continue; }
+                    string bakFile = Path.Combine(rollbackDir, rel);
+                    string bakParent = Path.GetDirectoryName(bakFile);
+                    if (!string.IsNullOrEmpty(bakParent)) Directory.CreateDirectory(bakParent);
+                    File.Copy(oldFile, bakFile, true);
+                    backedUpFiles[rel] = bakFile;
+                    try { File.Delete(oldFile); } catch { }
+                }
+
+                // Best-effort clear stale root __pycache__ so deleted .pyc files don't linger
+                try
+                {
+                    string pycache = Path.Combine(dir, "__pycache__");
+                    if (Directory.Exists(pycache) && !IsReparsePoint(pycache))
+                        SafeDeleteDir(pycache);
+                }
+                catch { }
+
+                // Clean up legacy QoderManager executable / shortcuts / uninstall key from pre-rename installs
+                try
+                {
+                    string legacyExe = Path.Combine(dir, "QoderManager.exe");
+                    if (File.Exists(legacyExe) && !IsReparsePoint(legacyExe))
+                    {
+                        File.Delete(legacyExe);
+                        onLog("已清理旧版遗留文件：QoderManager.exe");
+                    }
+                    string[] legacyLinks = new[]
+                    {
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "Qoder Manager.lnk"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "QoderManager.lnk"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Qoder Manager.lnk"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "QoderManager.lnk"),
+                    };
+                    foreach (string lnk in legacyLinks)
+                    {
+                        if (File.Exists(lnk) && !IsReparsePoint(lnk))
+                        {
+                            try { File.Delete(lnk); } catch { }
+                        }
+                    }
+                    if (opts.RegisterUninstall)
+                    {
+                        try
+                        {
+                            Registry.CurrentUser.DeleteSubKeyTree(
+                                @"Software\Microsoft\Windows\CurrentVersion\Uninstall\QoderManager", false);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+
                 if (!HasExistingPanelPassword(dir) && !string.IsNullOrEmpty(opts.PanelPassword))
                 {
                     onProgress(84, "正在配置初始面板密码…");
@@ -1236,6 +1435,13 @@ if (-not $Silent) {
                     : "已跳过系统卸载注册表写入（--no-register）。");
 
                 onProgress(100, "安装完成！");
+                // Write terminal silent status BEFORE launching the new process so the restarted
+                // gateway reads step=done cleanly with zero sharing-violation race.
+                if (!string.IsNullOrWhiteSpace(opts.StatusFile))
+                {
+                    WriteSilentStatus(opts.StatusFile, true, dir, "", false, opts.SilentLogs);
+                    opts.StatusWritten = true;
+                }
                 if (opts.LaunchAfterInstall && File.Exists(exePath))
                 {
                     onLog("正在启动 qoder2api…");
@@ -1247,7 +1453,7 @@ if (-not $Silent) {
                     Process.Start(launch);
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 if (!committed && (swappedRuntimeDirs.Count > 0 || backedUpFiles.Count > 0 || newlyAddedFiles.Count > 0))
                 {
@@ -1288,9 +1494,15 @@ if (-not $Silent) {
                         {
                             try { SafeDeleteDir(dir); } catch { }
                         }
+                        opts.DidRollback = true;
                         onLog("已回滚原有安装文件。");
                     }
                     catch { }
+                }
+                if (!string.IsNullOrWhiteSpace(opts.StatusFile))
+                {
+                    WriteSilentStatus(opts.StatusFile, false, dir, ex.Message, opts.DidRollback, opts.SilentLogs);
+                    opts.StatusWritten = true;
                 }
                 if (stoppedProcesses && opts.LaunchAfterInstall)
                 {
@@ -2735,9 +2947,10 @@ if (-not $Silent) {
                 List<string> silentLogs = new List<string>();
                 string targetDirForStatus = string.IsNullOrWhiteSpace(dirArg) ? InstallOptions.DefaultInstallDir() : dirArg;
                 try { stdoutWriter = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true }; } catch { }
+                InstallOptions opts = null;
                 try
                 {
-                    InstallOptions opts = new InstallOptions
+                    opts = new InstallOptions
                     {
                         InstallDir = targetDirForStatus,
                         CreateDesktopShortcut = !noShortcuts,
@@ -2746,7 +2959,8 @@ if (-not $Silent) {
                         RegisterUninstall = !noRegister,
                         WaitPid = waitPidArg,
                         LaunchArgs = launchArgsArg,
-                        StatusFile = statusFileArg
+                        StatusFile = statusFileArg,
+                        SilentLogs = silentLogs
                     };
                     if (passwordStdin)
                     {
@@ -2769,13 +2983,15 @@ if (-not $Silent) {
                             try { if (stdoutWriter != null) stdoutWriter.WriteLine(line); } catch { }
                         }
                     );
-                    InstallerCore.WriteSilentStatus(statusFileArg, true, targetDirForStatus, "", false, silentLogs);
+                    if (!opts.StatusWritten)
+                        InstallerCore.WriteSilentStatus(statusFileArg, true, targetDirForStatus, "", false, silentLogs);
                     return 0;
                 }
                 catch (Exception ex)
                 {
                     silentLogs.Add("Install failed: " + ex.Message);
-                    InstallerCore.WriteSilentStatus(statusFileArg, false, targetDirForStatus, ex.Message, true, silentLogs);
+                    if (opts == null || !opts.StatusWritten)
+                        InstallerCore.WriteSilentStatus(statusFileArg, false, targetDirForStatus, ex.Message, opts != null && opts.DidRollback, silentLogs);
                     try
                     {
                         using (StreamWriter ew = new StreamWriter(Console.OpenStandardError(), new UTF8Encoding(false)))

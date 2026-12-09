@@ -12,28 +12,38 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release-windows:
-    name: Build & publish Windows portable ZIP
+    name: Verify & build Windows portable + installer
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      zip_name: ${{ steps.pkg.outputs.zip_name }}
+      update_tar_name: ${{ steps.pkg.outputs.update_tar_name }}
     env:
       PYTHONUTF8: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -113,18 +123,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --experimental-strip-types --test lib/*.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx tsc --noEmit --incremental false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx eslint .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build:export
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "out\index.html")) {
             throw "web/out/index.html was not generated"
           }
 
-      - name: Install pinned pywebview for WebView2 runtime DLLs
+      - name: Run Python regression gate
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           python -m pip install --upgrade pip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install "Pillow>=11.3,<14"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/run_all.py --jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install pinned pywebview for WebView2 runtime DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
           python -m pip install "pywebview==5.4"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -175,7 +198,9 @@ jobs:
             "README.md",
             "WEBUI.md",
             "CHANGELOG.md",
-            "LICENSE"
+            "LICENSE",
+            "SECURITY.md",
+            "THIRD_PARTY_NOTICES.md"
           )) {
             if (Test-Path $helper) {
               Copy-Item $helper -Destination $stageDir -Force
@@ -366,7 +391,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-portable-${{ steps.ver.outputs.tag }}
           path: |
@@ -377,25 +402,37 @@ jobs:
             ${{ steps.pkg.outputs.sha_path }}
             dist/RELEASE_NOTES.md
 
+  publish-release:
+    name: Publish GitHub Release
+    needs: release-windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-portable-${{ needs.release-windows.outputs.tag }}
+          path: dist
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REL_TAG: ${{ steps.ver.outputs.tag }}
-          ZIP_PATH: ${{ steps.pkg.outputs.zip_path }}
-          SETUP_PATH: ${{ steps.pkg.outputs.setup_path }}
-          SETUP_SHA_PATH: ${{ steps.pkg.outputs.setup_sha_path }}
-          UPDATE_TAR_PATH: ${{ steps.pkg.outputs.update_tar_path }}
-          SHA_PATH: ${{ steps.pkg.outputs.sha_path }}
+          REL_TAG: ${{ needs.release-windows.outputs.tag }}
+          ZIP_NAME: ${{ needs.release-windows.outputs.zip_name }}
+          UPDATE_TAR_NAME: ${{ needs.release-windows.outputs.update_tar_name }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $tag = [string]$env:REL_TAG
-          $zipPath = [string]$env:ZIP_PATH
-          $setupPath = [string]$env:SETUP_PATH
-          $setupShaPath = [string]$env:SETUP_SHA_PATH
-          $updateTarPath = [string]$env:UPDATE_TAR_PATH
-          $shaPath = [string]$env:SHA_PATH
-          $notesPath = "dist\RELEASE_NOTES.md"
+          $zipPath = Join-Path "dist" ([string]$env:ZIP_NAME)
+          $setupPath = Join-Path "dist" "qoder2apiSetup.exe"
+          $setupShaPath = Join-Path "dist" "qoder2apiSetup.exe.sha256"
+          $updateTarPath = Join-Path "dist" ([string]$env:UPDATE_TAR_NAME)
+          $shaPath = Join-Path "dist" "SHA256SUMS.txt"
+          $notesPath = Join-Path "dist" "RELEASE_NOTES.md"
+          $env:UPDATE_TAR_PATH = $updateTarPath
 
           $exists = $false
           gh release view $tag *> $null

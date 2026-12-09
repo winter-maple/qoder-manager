@@ -732,7 +732,14 @@ class Scheduler(object):
             if _acc_dir:
                 try:
                     import qoder_webhooks as _qw
-                    _failed_cnt = int(res.get("failed_count") or res.get("failed") or 0)
+                    _res_list = res.get("results") if isinstance(res.get("results"), list) else []
+                    _failed_raw = res.get("failed_count")
+                    if _failed_raw is None:
+                        _failed_raw = res.get("failed")
+                    if _failed_raw is None:
+                        _failed_cnt = sum(1 for item in _res_list if isinstance(item, dict) and not item.get("ok"))
+                    else:
+                        _failed_cnt = int(_failed_raw or 0)
                     _qw.emit(
                         _acc_dir,
                         "checkin_summary",

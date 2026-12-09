@@ -124,14 +124,67 @@ def is_loopback_host(host):
     return bool(ip is not None and ip.is_loopback)
 
 
-def is_local_hostname(host):
-    """判断域名是否属于本地/内网保留后缀（localhost / .localhost / .local）。"""
+_LOCAL_HOSTNAMES = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "host.docker.internal",
+    "gateway.docker.internal",
+})
+
+_LOCAL_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".localdomain",
+    ".internal",
+    ".nip.io",
+    ".sslip.io",
+    ".xip.io",
+    ".localtest.me",
+    ".lvh.me",
+    ".vcap.me",
+)
+
+
+def is_noncanonical_ip_literal(host):
+    """检测非规范 IPv4 字面量（十进制整数 / 十六进制 / 八进制 / 缩略点分如 127.1、0x7f000001）。"""
     h = str(host or "").strip().strip("[]").lower().rstrip(".")
-    return (
-        h in ("localhost", "localhost.localdomain")
-        or h.endswith(".localhost")
-        or h.endswith(".local")
-    )
+    if not h or ":" in h:
+        return False
+    parts = h.split(".")
+    if not (1 <= len(parts) <= 4):
+        return False
+    for part in parts:
+        if not part:
+            return False
+        if part.startswith(("0x", "0X")):
+            if len(part) <= 2:
+                return False
+            try:
+                int(part, 16)
+            except ValueError:
+                return False
+        elif part.isdigit():
+            continue
+        else:
+            return False
+    return parse_ip(h) is None
+
+
+def is_local_hostname(host):
+    """判断域名是否属于本地/内网保留名、单标签内网名或动态回环反射域名。"""
+    h = str(host or "").strip().strip("[]").lower().rstrip(".")
+    if not h:
+        return True
+    if h in _LOCAL_HOSTNAMES:
+        return True
+    if any(h.endswith(suf) for suf in _LOCAL_SUFFIXES):
+        return True
+    if "." not in h and parse_ip(h) is None:
+        return True
+    return False
 
 
 def validate_http_proxy_url(raw, allow_direct=False, default_http_scheme=False, zh_errors=False):

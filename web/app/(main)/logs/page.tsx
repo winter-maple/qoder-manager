@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {notify} from '@/lib/toast';
@@ -252,6 +252,7 @@ export default function LogsPage() {
     lastRealm.current = realm;
     if (page !== 1) setPage(1);
     setAccount('all');
+    if (detail !== null) setDetail(null);
   }
 
   /**
@@ -350,11 +351,15 @@ export default function LogsPage() {
   const accounts: Account[] = accountValues.accounts?.accounts ?? EMPTY_ACCOUNTS;
 
   /** 下拉选项：只列当前版本的账号；昵称重名 / uid8 碰撞时追加 uid8（见 accountFilterOptions） */
-  const accountOptions = accountFilterOptions(
-    accounts,
-    realm,
-    (name, uid8) => t('logs.accountNameWithUid', {name, uid8}),
-    (names, count, uid8) => t('logs.accountCollisionLabel', {names, count, uid8}),
+  const accountOptions = useMemo(
+    () =>
+      accountFilterOptions(
+        accounts,
+        realm,
+        (name, uid8) => t('logs.accountNameWithUid', {name, uid8}),
+        (names, count, uid8) => t('logs.accountCollisionLabel', {names, count, uid8}),
+      ),
+    [accounts, realm, t],
   );
 
   /**
@@ -409,6 +414,12 @@ export default function LogsPage() {
   }, 60000);
 
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const hasLogsData = values.logs !== undefined;
+  useEffect(() => {
+    if (hasLogsData && page > pages) {
+      setPage(pages);
+    }
+  }, [hasLogsData, page, pages]);
 
   /**
    * 回到第 1 页并重取。

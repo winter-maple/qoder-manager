@@ -15,7 +15,9 @@ import {
 } from 'lucide-react';
 import {errText, webhookApi} from '@/lib/api';
 import {useI18n} from '@/lib/i18n/provider';
+import {translateBackendMessage} from '@/lib/i18n/tasklog';
 import {notify} from '@/lib/toast';
+import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import type {
   WebhookChannelType,
   WebhookConfigResponse,
@@ -115,10 +117,21 @@ function toPayload(row: TargetRow): WebhookTargetPayload {
   };
 }
 
+function extractUrlOrigin(raw: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  try {
+    return new URL(s).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
 export function WebhookAlertsPanel() {
   const {t} = useI18n();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [deliveriesBusy, setDeliveriesBusy] = useState(false);
   const [enabled, setEnabled] = useState(false);
   const [cooldownMin, setCooldownMin] = useState('30');
   const [lowCreditThr, setLowCreditThr] = useState('100');
@@ -127,7 +140,7 @@ export function WebhookAlertsPanel() {
   const [targets, setTargets] = useState<TargetRow[]>([]);
   const [allowPrivateEnv, setAllowPrivateEnv] = useState(false);
   const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
-  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testingIds, setTestingIds] = useState<Set<string>>(() => new Set());
   const [testResults, setTestResults] = useState<Record<string, WebhookDelivery>>({});
 
   const applyServerConfig = useCallback((cfg: WebhookConfigResponse) => {
@@ -147,11 +160,23 @@ export function WebhookAlertsPanel() {
       const cfg = await webhookApi.config();
       applyServerConfig(cfg);
     } catch (e) {
-      notify.err(errText(e));
+      notify.err(translateBackendMessage(errText(e)));
     } finally {
       setLoading(false);
     }
   }, [applyServerConfig]);
+
+  const refreshDeliveries = useCallback(async () => {
+    setDeliveriesBusy(true);
+    try {
+      const cfg = await webhookApi.config();
+      setDeliveries(Array.isArray(cfg.deliveries) ? cfg.deliveries : []);
+    } catch (e) {
+      notify.err(translateBackendMessage(errText(e)));
+    } finally {
+      setDeliveriesBusy(false);
+    }
+  }, []);
 
   useEffect(() => {
     void loadConfig();
@@ -201,28 +226,39 @@ export function WebhookAlertsPanel() {
       applyServerConfig(saved);
       notify.ok(t('settings.webhookSaved'));
     } catch (e) {
-      notify.err(errText(e));
+      notify.err(translateBackendMessage(errText(e)));
     } finally {
       setSaving(false);
     }
   }
 
   async function handleTest(row: TargetRow) {
-    setTestingId(row.localId);
+    setTestingIds((prev) => {
+      const next = new Set(prev);
+      next.add(row.localId);
+      return next;
+    });
     try {
       const res = await webhookApi.test({target: toPayload(row)});
       setTestResults((prev) => ({...prev, [row.localId]: res}));
       if (res.ok) {
         notify.ok(t('settings.webhookTestOk', {ms: res.ms}));
       } else {
-        notify.warn(t('settings.webhookTestFail'), res.error || `HTTP ${res.status}`);
+        notify.warn(
+          t('settings.webhookTestFail'),
+          res.error ? translateBackendMessage(res.error) : `HTTP ${res.status}`,
+        );
       }
       const latest = await webhookApi.config().catch(() => null);
       if (latest) setDeliveries(latest.deliveries || []);
     } catch (e) {
-      notify.err(errText(e));
+      notify.err(translateBackendMessage(errText(e)));
     } finally {
-      setTestingId(null);
+      setTestingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(row.localId);
+        return next;
+      });
     }
   }
 
@@ -349,6 +385,13 @@ export function WebhookAlertsPanel() {
             {targets.map((row) => {
               const meta = CHANNEL_OPTIONS.find((c) => c.value === row.type) || CHANNEL_OPTIONS[0];
               const lastTest = testResults[row.localId];
+              const isTesting = testingIds.has(row.localId);
+              const origOrigin = extractUrlOrigin(row.urlMasked);
+              const draftOrigin = extractUrlOrigin(row.url);
+              const originChanged = Boolean(
+                row.url.trim() && origOrigin && draftOrigin && origOrigin !== draftOrigin,
+              );
+              const secretRetained = row.secretSet && !row.clearSecret && !originChanged;
               return (
                 <div key={row.localId} className="space-y-3 rounded-2xl border border-border/60 bg-background/80 p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -386,24 +429,31 @@ export function WebhookAlertsPanel() {
                         size="sm"
                         variant="outline"
                         className="h-7 rounded-full px-2.5 text-xs"
-                        disabled={testingId === row.localId}
+                        disabled={isTesting}
                         onClick={() => void handleTest(row)}
                       >
-                        {testingId === row.localId ? (
+                        {isTesting ? (
                           <Loader2 className="h-3 w-3 animate-spin" />
                         ) : (
                           <Send className="h-3 w-3" />
                         )}
                         {t('settings.webhookTestBtn')}
                       </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="h-7 rounded-full px-2 text-red-500 hover:text-red-500"
-                        onClick={() => removeTarget(row.localId)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                      <ConfirmDialog
+                        title={t('accounts.delete')}
+                        description={row.name.trim() || row.urlMasked || t(meta.labelKey)}
+                        destructive
+                        onConfirm={() => removeTarget(row.localId)}
+                        trigger={
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 rounded-full px-2 text-red-500 hover:text-red-500"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        }
+                      />
                     </div>
                   </div>
 
@@ -445,7 +495,7 @@ export function WebhookAlertsPanel() {
                           <Label className="text-[11px] text-muted-foreground">
                             {t('settings.webhookSecretLabel')}
                           </Label>
-                          {row.secretSet && !row.clearSecret && (
+                          {secretRetained && (
                             <button
                               type="button"
                               className="text-[10px] text-amber-500 hover:underline"
@@ -460,7 +510,7 @@ export function WebhookAlertsPanel() {
                           value={row.secret}
                           onChange={(e) => updateTarget(row.localId, {secret: e.target.value, clearSecret: false})}
                           placeholder={
-                            row.secretSet && !row.clearSecret
+                            secretRetained
                               ? t('settings.webhookSecretKeepPlaceholder')
                               : t('settings.webhookSecretPlaceholder')
                           }
@@ -490,7 +540,7 @@ export function WebhookAlertsPanel() {
                       <span>
                         {lastTest.ok
                           ? t('settings.webhookTestOk', {ms: lastTest.ms})
-                          : `${lastTest.error || `HTTP ${lastTest.status}`} (${lastTest.ms} ms)`}
+                          : `${lastTest.error ? translateBackendMessage(lastTest.error) : `HTTP ${lastTest.status}`} (${lastTest.ms} ms)`}
                       </span>
                     </div>
                   )}
@@ -505,8 +555,14 @@ export function WebhookAlertsPanel() {
       <section className="space-y-3 rounded-[20px] bg-muted p-5">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-sm font-medium">{t('settings.webhookDeliveriesTitle')}</h3>
-          <Button size="sm" variant="ghost" className="h-7 rounded-full text-xs" onClick={() => void loadConfig()}>
-            <RefreshCw className="h-3 w-3" />
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 rounded-full text-xs"
+            disabled={deliveriesBusy}
+            onClick={() => void refreshDeliveries()}
+          >
+            <RefreshCw className={`h-3 w-3 ${deliveriesBusy ? 'animate-spin' : ''}`} />
             {t('common.refresh')}
           </Button>
         </div>
@@ -531,7 +587,9 @@ export function WebhookAlertsPanel() {
                     </Badge>
                     <span className="truncate font-medium">{d.title || d.event}</span>
                     {!d.ok && d.error && (
-                      <span className="truncate font-mono text-[11px] text-red-500">{d.error}</span>
+                      <span className="truncate font-mono text-[11px] text-red-500">
+                        {translateBackendMessage(d.error)}
+                      </span>
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground">

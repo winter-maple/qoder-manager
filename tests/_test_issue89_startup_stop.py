@@ -73,10 +73,11 @@ def _find_usable_bash():
                 if norm in seen or not os.path.isfile(cand):
                     continue
                 seen.add(norm)
-                # Windows System32\bash.exe is the WSL launcher stub: it rejects
-                # native Windows temp paths and emits UTF-16LE errors when no
-                # WSL distro is installed. Prefer Git Bash / MSYS2 bash.
-                if norm.endswith(os.path.normcase(r"\system32\bash.exe")):
+                # Windows System32\bash.exe and WindowsApps\bash.exe are WSL
+                # launcher stubs: they reject native Windows temp paths or emit
+                # UTF-16LE errors. Prefer Git Bash / MSYS2 bash.
+                if (norm.endswith(os.path.normcase(r"\system32\bash.exe"))
+                        or norm.endswith(os.path.normcase(r"\windowsapps\bash.exe"))):
                     continue
                 candidates.append(cand)
         git_exe = shutil.which("git")
@@ -92,17 +93,20 @@ def _find_usable_bash():
         found = shutil.which("bash")
         if found:
             candidates.append(found)
-    for cand in candidates:
-        try:
-            probe = subprocess.run(
-                [cand, "-c", "true"],
-                capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=10,
-            )
-            if probe.returncode == 0:
-                return cand
-        except Exception:
-            continue
+    with tempfile.TemporaryDirectory(prefix="shprobe-") as probe_dir:
+        probe_file = os.path.join(probe_dir, "probe.sh")
+        io.open(probe_file, "w", encoding="utf-8", newline="\n").write("#!/usr/bin/env bash\ntrue\n")
+        for cand in candidates:
+            try:
+                probe = subprocess.run(
+                    [cand, "-n", probe_file],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=10,
+                )
+                if probe.returncode == 0:
+                    return cand
+            except Exception:
+                continue
     return None
 
 
@@ -113,7 +117,7 @@ else:
     with tempfile.TemporaryDirectory(prefix="shsyn-") as _syn_dir:
         for _sh, _name in ((_start, "start"), (_stop, "stop")):
             _f = os.path.join(_syn_dir, _name + ".sh")
-            io.open(_f, "w", encoding="utf-8").write(_sh)
+            io.open(_f, "w", encoding="utf-8", newline="\n").write(_sh)
             _r = subprocess.run(
                 [_bash, "-n", _f],
                 capture_output=True, text=True,

@@ -446,11 +446,13 @@ try:
     P.POOL = _pool
     _acc = _pool.accounts[0]
     _acc.cooldown_until = 0
-    t0 = time.time()
+    _orig_sleep = P.time.sleep
+    _sleeps = []
+    P.time.sleep = lambda s: _sleeps.append(s)
     resp, used, _ = P.open_upstream(
         {"model": "qfmodel", "messages": [{"role": "user", "content": "hi"}],
          "stream": False}, target_realm="cn")
-    took = time.time() - t0
+    took = sum(_sleeps)
     check("418-then-success: open_upstream returns after in-place retry",
           resp is not None and _calls["n"] == 2,
           {"calls": _calls["n"]})
@@ -458,8 +460,9 @@ try:
           _acc.cooldown_until <= time.time(),
           round(_acc.cooldown_until - time.time(), 1))
     check("418-then-success: backoff took ~1s (not instant, not 60s)",
-          0.8 <= took <= 4.0, round(took, 2))
+          0.8 <= took <= 4.0 and len(_sleeps) == 1, {"sleeps": _sleeps})
 finally:
+    P.time.sleep = _orig_sleep
     P.urllib.request.urlopen = _orig_urlopen
 
 # 行为级：持续 418 → 重试耗尽后短冷却（单账号 3s 而非 60s）并抛出原错误
@@ -469,20 +472,21 @@ def _urlopen_always_418(req, timeout=None):
                          _io3.BytesIO(b'{"code":"provider_error","message":"Error in upstream response"}'))
 
 _calls["n"] = 0
+_sleeps2 = []
 try:
+    P.time.sleep = lambda s: _sleeps2.append(s)
     P.urllib.request.urlopen = _urlopen_always_418
     P.POOL = _pool          # 上一块 finally 还原了 None，这里重新挂上临时池
     _acc.cooldown_until = 0
     _acc.last_error = ""
     raised = None
-    t0 = time.time()
     try:
         P.open_upstream({"model": "qfmodel",
                          "messages": [{"role": "user", "content": "hi"}],
                          "stream": False}, target_realm="cn")
     except _ue3.HTTPError as e:
         raised = e
-    took = time.time() - t0
+    took = sum(_sleeps2)
     check("persistent 418: raised after exactly 3 tries",
           raised is not None and raised.code == 418 and _calls["n"] == 3,
           {"calls": _calls["n"], "code": getattr(raised, "code", None)})
@@ -490,8 +494,9 @@ try:
           0 < (_acc.cooldown_until - time.time()) <= 5.5,
           round(_acc.cooldown_until - time.time(), 2))
     check("persistent 418: bounded backoff time (~3s)",
-          2.0 <= took <= 6.0, round(took, 2))
+          2.0 <= took <= 6.0 and _sleeps2 == [1, 2], {"sleeps": _sleeps2})
 finally:
+    P.time.sleep = _orig_sleep
     P.urllib.request.urlopen = _orig_urlopen
     P.POOL = _orig_pool
     import shutil as _sh
@@ -4316,7 +4321,7 @@ try:
     check("#63-B6 expiring：0 关 / no_expiry→None→False / days_left=3→True / 30→False",
           len(_b6) == 4 and all(_x is True for _x in _b6), _b6)
 
-    # ---- B6b 补充（按汤圆的字段契约：days_left 优先 / enterprise 跳过 / remain=0 跳过）----
+    # ---- B6b 补充（动态 expires_at 优先于静态快照 days_left / enterprise 跳过 / remain=0 跳过）----
     _b6x = []
     try:
         _acc6d = _acc63(expiring_window_days=7, credits={"packages": [
@@ -4330,13 +4335,14 @@ try:
             {"name": "p", "remain": 0, "days_left": 1}]})
         _b6x.append(_acc6f.soonest_expiring_days() is None)
         _acc6g = _acc63(expiring_window_days=7, credits={"packages": [
-            {"name": "p", "remain": 5, "days_left": 1,
-             "expires_at": time.time() + 30 * 86400}]})
-        _b6x.append(_acc6g.soonest_expiring_days() == 1)
+            {"name": "p", "remain": 5, "days_left": 10,
+             "expires_at": time.time() + 2 * 86400}]})
+        _sv6g = _acc6g.soonest_expiring_days()
+        _b6x.append(isinstance(_sv6g, (int, float)) and 1.5 <= float(_sv6g) <= 2.5)
     except Exception as _e6:
         _b6x.append("ERR:%s" % type(_e6).__name__)
     check("#63-B6b 补充：expires_at=now+2d → soonest≈2 / package_code=enterprise 跳过 → None"
-          " / remain=0 跳过 → None / **days_left 优先于 expires_at**",
+          " / remain=0 跳过 → None / **动态 expires_at 优先于静态快照 days_left**",
           len(_b6x) == 4 and all(_x is True for _x in _b6x), _b6x)
 finally:
     _sh40.rmtree(_D40, ignore_errors=True)

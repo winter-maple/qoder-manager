@@ -31,7 +31,13 @@ import urllib.request
 REPO = "winter-maple/qoder2api"
 TARBALL_URL = "https://github.com/%s/archive/refs/tags/%s.tar.gz" % (REPO, "%s")
 _ORIG_URLOPEN = urllib.request.urlopen
-_TRUSTED_RELEASE_HOSTS = ("github.com", "api.github.com", "codeload.github.com")
+_TRUSTED_RELEASE_HOSTS = (
+    "github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+)
 
 PROTECTED_TOP = {
     ".git", "accounts", "backups", "python", "_acc", "logs", "usage", "node_modules",
@@ -49,7 +55,7 @@ _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _CHECKSUM_ASSET_NAMES = ("sha256sums", "sha256sums.txt", "checksums.txt")
 
 _LOCK = threading.Lock()
-_STATE = {"running": False, "last": None}
+_STATE = {"running": False, "last": None, "installer_proc": None}
 
 
 def _log(msg, level="INFO"):
@@ -173,7 +179,7 @@ def _validate_release_url(url):
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
         raise RuntimeError("release URL missing hostname")
-    if host not in _TRUSTED_RELEASE_HOSTS and not host.endswith(".githubusercontent.com"):
+    if host not in _TRUSTED_RELEASE_HOSTS:
         raise RuntimeError("release URL host not trusted: %s" % host)
     return parsed.geturl()
 
@@ -308,6 +314,8 @@ def _cleanup_stale_setup_temps(max_age_secs=86400):
                 continue
             full = os.path.join(base, name)
             try:
+                if _is_link_or_reparse(full):
+                    continue
                 if os.path.isdir(full) and (now - os.path.getmtime(full)) > max_age_secs:
                     shutil.rmtree(full, ignore_errors=True)
             except OSError:
@@ -770,15 +778,42 @@ def apply_update(root, tag=None, progress=None, expected_sha256="", allow_unveri
         files = plan_update(release_root, root)
         if not files:
             return {"ok": False, "error": "release contains no updatable files"}
+        # Identify obsolete managed files removed in this release (deleted root qoder_*.py
+        # modules and stale web/out/* files when the release ships web/out/).
+        new_file_set = set(files)
+        obsolete_files = []
+        for name in os.listdir(root):
+            if name.startswith("qoder_") and name.endswith(".py") and name not in new_file_set:
+                full = os.path.join(root, name)
+                if os.path.isfile(full) and not _is_link_or_reparse(full):
+                    obsolete_files.append(name)
+        has_new_web_out = any(p.startswith("web/out/") for p in files)
+        web_out_dir = os.path.join(root, "web", "out")
+        if has_new_web_out and os.path.isdir(web_out_dir) and not _is_link_or_reparse(web_out_dir):
+            for dirpath, dirnames, filenames in os.walk(web_out_dir):
+                dirnames[:] = [d for d in dirnames if not _is_link_or_reparse(os.path.join(dirpath, d))]
+                for fname in filenames:
+                    full = os.path.join(dirpath, fname)
+                    if _is_link_or_reparse(full):
+                        continue
+                    rel_old = os.path.relpath(full, root).replace("\\", "/")
+                    if rel_old not in new_file_set:
+                        obsolete_files.append(rel_old)
+        obsolete_files.sort()
         # Pre-validate all target paths before creating backups or modifying files.
         validated_targets = {}
         for rel_path in files:
             validated_targets[rel_path] = _validate_update_target(root, rel_path)
+        for rel_path in obsolete_files:
+            validated_targets[rel_path] = _validate_update_target(root, rel_path)
+        backups_root = os.path.join(root, "backups")
+        if os.path.lexists(backups_root) and _is_link_or_reparse(backups_root):
+            raise ValueError("refusing backup into symlink/reparse dir: backups")
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        backup = os.path.join(root, "backups",
+        backup = os.path.join(backups_root,
                               "update-%s-%s" % (cur or "unknown", stamp))
-        say("backing up %d files -> %s" % (len(files), backup))
-        for rel_path in files:
+        say("backing up %d files -> %s" % (len(files) + len(obsolete_files), backup))
+        for rel_path in files + obsolete_files:
             src_old = _validate_update_target(root, rel_path)
             if not os.path.isfile(src_old):
                 existed_before[rel_path] = False
@@ -800,13 +835,27 @@ def apply_update(root, tag=None, progress=None, expected_sha256="", allow_unveri
                     created_dirs.append(cur_dir)
             replaced.append(rel_path)
             _atomic_copy(src, dst)
+        for rel_path in obsolete_files:
+            dst = _validate_update_target(root, rel_path)
+            if os.path.isfile(dst) and not _is_link_or_reparse(dst):
+                replaced.append(rel_path)
+                os.unlink(dst)
+        # Best-effort prune empty obsolete directories under web/out/
+        if obsolete_files and has_new_web_out and os.path.isdir(web_out_dir):
+            for dirpath, _dirnames, _filenames in os.walk(web_out_dir, topdown=False):
+                if dirpath == web_out_dir:
+                    continue
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
         new_ver = _read_version(os.path.join(root, "qoder_proxy.py"))
         if _version_tuple(new_ver) != _version_tuple(rel["version"]):
             raise RuntimeError("post-update version mismatch: %s" % new_ver)
         _STATE["last"] = {"at": time.time(), "from": cur, "to": new_ver,
-                          "files": len(files), "backup": backup}
+                          "files": len(files), "removed": len(obsolete_files), "backup": backup}
         return {"ok": True, "from": cur, "to": new_ver, "files": files,
-                "backup": backup}
+                "removed": obsolete_files, "backup": backup}
     except Exception as exc:
         _log("update failed: %s" % exc, level="ERROR")
         rollback_errors = []
@@ -1052,14 +1101,16 @@ def apply_windows_installer_update(
 
         proc = subprocess.Popen(cmd, **_installer_spawn_kwargs(tmp))
         keep_tmp = True
-        _STATE["last"] = {
-            "at": time.time(),
-            "from": cur,
-            "to": rel["version"],
-            "mode": "windows_installer",
-            "installer": installer_name,
-            "pid": getattr(proc, "pid", None),
-        }
+        with _LOCK:
+            _STATE["installer_proc"] = proc
+            _STATE["last"] = {
+                "at": time.time(),
+                "from": cur,
+                "to": rel["version"],
+                "mode": "windows_installer",
+                "installer": installer_name,
+                "pid": getattr(proc, "pid", None),
+            }
         return {
             "ok": True,
             "mode": "windows_installer",
@@ -1068,6 +1119,7 @@ def apply_windows_installer_update(
             "installer": installer_name,
             "restarting": True,
             "pid": getattr(proc, "pid", None),
+            "_proc": proc,
         }
     except Exception as exc:
         _log("windows installer update failed: %s" % exc, level="ERROR")

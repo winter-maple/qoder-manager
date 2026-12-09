@@ -6,25 +6,28 @@
 # tarball 与下载过程都不会进入最终镜像。提取失败不阻断构建：那种情况下网关
 # 退化为 derived 身份（活动列表可能被服务端过滤，见 issue #10），功能仍可用。
 # ---------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM python:3.11-alpine AS umid-builder
+FROM --platform=$BUILDPLATFORM python:3.12-alpine AS umid-builder
 ARG TARGETARCH
 ARG QODERCLI_VERSION=1.1.107
+ARG REQUIRE_UMID=0
 WORKDIR /build
 COPY _install_umid.py ./
 RUN apk add --no-cache ca-certificates && \
     arch="x64"; [ "$TARGETARCH" = "arm64" ] && arch="arm64"; \
-    python _install_umid.py --platform linux --arch "$arch" --version "$QODERCLI_VERSION" --dest /build/umid || \
-    echo "WARN: UMID extraction failed (gateway will fall back to derived identity)"; \
-    mkdir -p /build/umid
+    mkdir -p /build/umid && \
+    if ! python _install_umid.py --platform linux --arch "$arch" --version "$QODERCLI_VERSION" --dest /build/umid; then \
+      if [ "$REQUIRE_UMID" = "1" ]; then echo "ERROR: UMID extraction failed" >&2; exit 1; fi; \
+      echo "WARN: UMID extraction failed (gateway will fall back to derived identity)" >&2; \
+    fi
 
-FROM --platform=$BUILDPLATFORM node:20-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /build/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
 RUN npm run build:export
 
-FROM python:3.11-alpine
+FROM python:3.12-alpine
 
 # Set environment
 # 注：API_KEY 默认为空，只作为 compose / docker run -e 的覆盖入口，不承载任何密钥。
@@ -56,7 +59,7 @@ COPY qoder_proxy.py qoder_accounts.py qoder_catalog.py qoder_fingerprint.py \
      qoder_pricing.py qoder_activity.py qoder_webtools.py qoder_official_web.py qoder_web_response.py qoder_external_web.py qoder_session_cache.py \
      qoder_keepalive.py qoder_images.py qoder_cache.py qoder_admin.py qoder_routing.py qoder_logpaths.py qoder_net_policy.py \
      qoder_identity_guard.py qoder_traffic_guard.py qoder_http_pool.py qoder_wb_compat.py qoder_webhooks.py \
-     baseprompt.json CHANGELOG.md ./
+     baseprompt.json CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md ./
 
 # 官方模型目录快照（运行时优先读取；缺失会回退 qoder_catalog.py 内嵌冻结副本）
 COPY qoder_catalog_intl.json qoder_catalog_cn.json ./
