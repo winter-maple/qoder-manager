@@ -7,6 +7,20 @@
 - **v1.0.0** 起作为 **qoder2api** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.107`；下方保留历史内核演进记录以供追溯。
 
+## v1.1.8 — 后端核心全面模块化：`qoder_proxy.py` 与 `qoder_accounts.py` 拆分为 15 个高内聚领域模块（2026-12-09）
+
+### 改进
+
+- **反代网关核心深度解耦（`qoder_proxy.py`：`18,329 -> 5,533 行`，净减 69.8%）**：
+  - **协议与工具恢复层**：拆出 `qoder_tool_recovery.py`（DeepSeek DSML / 泄漏工具调用回读 / 伪 XML 恢复与流式守卫）与 `qoder_responses.py`（OpenAI `/v1/responses` 与 Chat Completions 双向翻译及 SSE 事件流）。
+  - **数据统计、目录与请求清洗层**：拆出 `qoder_usage_stats.py`（用量日志时间窗口切片、按账号/密钥/日度汇总与看板缓存）、`qoder_models.py`（动态 COSY `model/list` 目录拉取、离线磁盘缓存与错峰价格标注）与 `qoder_request_norm.py`（请求/响应归一化、出站指纹脱敏与思考档位映射）。
+  - **流式传输与路由 Mixin 层**：拆出 `qoder_stream.py`（SSE 信封解包、心跳泵、内层错误可观测性与非流式聚合）、`qoder_web_tools.py`（本地托管 `web_search`/`web_fetch` 引擎与 `WebToolsRoutesMixin`）、`qoder_inference_routes.py`（Anthropic `/v1/messages` 与 OpenAI `/v1/responses` 路由 Mixin）以及 `qoder_admin_routes.py`（设置、面板鉴权、管理运维、排队/签到/额度诊断与账号管理路由 Mixin）；`Handler` 类由 4,380 行缩减至 2,139 行。
+  - **出站构造与上游容错层**：拆出 `qoder_body_builder.py`（Qoder COSY 请求体构造、消息压平、工具结果裁剪与结构化工具历史策略）、`qoder_upstream_policy.py`（错误分类、排队/风控/主机健康探测、信封冷却重试、输出上限学习 `#101` 与上下文档位覆盖 `#106`）以及 `qoder_upstream_client.py`（团队/企业并发租约闸门 `#56`、自适应节流与 `open_upstream` 多号容错客户端）。
+- **账号与身份体系模块化（`qoder_accounts.py`：`6,680 -> 3,928 行`，净减 41.2%）**：
+  - 拆出 `qoder_machine_identity.py`（官方桌面/CLI 原生机器身份、UMID 桥接调用、多数表决与落盘缓存）、`qoder_account_quota.py`（`AccountQuotaMixin` 25 个签到/活动/额度/积分探测方法 + `CreditsRefresher` / `CreditsUsageRefresher`，`Account` 类由 2,531 行精简至 1,263 行）与 `qoder_account_import.py`（本机桌面/CLI 凭证扫描与批量账号导入/导出标准化）。
+- **向后兼容与打包同步**：
+  - 所有拆出模块均在 `qoder_proxy.py` / `qoder_accounts.py` 保留完整门面符号导出、MRO 兼容与运行时 monkeypatch 透传；同步更新 `Dockerfile` `COPY` 清单、`docs/development.md` 模块架构表与回归测试源码指纹，全部 168 个 Python 回归套件（5,195 项检查）全绿通过。
+
 ## v1.1.7 — Web 控制台前端全面组件化收口：设置页、底栏、日志页与仪表板解耦瘦身（2026-12-09）
 
 ### 改进
