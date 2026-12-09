@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py",
+declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py", "qoder_admin_routes.py",
                          "qoder_tasks.py", "qoder_scheduler.py"])
 
 print("[#102] 两个谓词解耦")
@@ -41,7 +41,7 @@ check("public() 暴露给面板",
       _off_ck.public().get("checkinWhenDisabled") is True)
 
 print("[#102] 三条签到路径都改了口径")
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py"))
 _tasks = io.open(os.path.join(ROOT, "qoder_tasks.py"), encoding="utf-8").read()
 _sched = io.open(os.path.join(ROOT, "qoder_scheduler.py"), encoding="utf-8").read()
 check("面板每日签到用 checkin_eligible",

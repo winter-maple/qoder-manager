@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "qoder_tool_recovery.py", "qoder_responses.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_tool_recovery.py", "qoder_responses.py", "qoder_stream.py", "qoder_upstream_policy.py"])
 
 
 def _frame(delta, finish=None):
@@ -73,7 +73,7 @@ check("#72 截断数组也必须 fail-closed", isinstance(_raised3, P.EmptyToolE
 
 _src = "\n".join(
     io.open(os.path.join(ROOT, fn), encoding="utf-8").read()
-    for fn in ("qoder_proxy.py", "qoder_tool_recovery.py", "qoder_responses.py")
+    for fn in ("qoder_proxy.py", "qoder_tool_recovery.py", "qoder_responses.py", "qoder_stream.py", "qoder_upstream_policy.py")
 )
 check("#72 非流式 chat aggregate 同样 fail-closed",
       _src.count("failing the turn closed (issue #72)") >= 3)

@@ -9,13 +9,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "qoder_accounts.py", "qoder_webtools.py",
+declare_suite(__file__, ["qoder_proxy.py", "qoder_admin_routes.py", "qoder_web_tools.py", "qoder_inference_routes.py", "qoder_accounts.py", "qoder_account_import.py", "qoder_webtools.py",
                          "qoder_settings.py"])
 import qoder_settings as ST        # noqa: E402
 import qoder_webtools as WT        # noqa: E402
 
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-_acc_src = io.open(os.path.join(ROOT, "qoder_accounts.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py", "qoder_web_tools.py", "qoder_inference_routes.py"))
+_acc_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_accounts.py", "qoder_account_import.py"))
 
 print("[#131-1] Key 白名单与备注不再被保存链清空")
 _tmp = tempfile.mkdtemp(prefix="i131-")

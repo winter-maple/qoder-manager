@@ -8,9 +8,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "docs/configuration.md"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py", "qoder_upstream_policy.py", "docs/configuration.md"])
 
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py", "qoder_upstream_policy.py"))
 
 print("[#135] 模式开关")
 check("有 QD_TOOL_ECHO_MODE", "QD_TOOL_ECHO_MODE" in _src)

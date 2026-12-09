@@ -8,7 +8,7 @@ import os
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *  # noqa: F401,F403
-declare_suite(__file__, ["_install_umid.py", "qoder_fingerprint.py"])
+declare_suite(__file__, ["_install_umid.py", "qoder_fingerprint.py", "qoder_machine_identity.py"])
 
 P, A = bootstrap()
 
@@ -330,8 +330,10 @@ finally:
     _sh_30.rmtree(_tmp30, ignore_errors=True)
 
 # --- 30.7 与网关的落盘/发现契约 ---
-_acc_src30 = open(os.path.join(ROOT,
-                               "qoder_accounts.py"), encoding="utf-8").read()
+_acc_src30 = "\n".join(
+    open(os.path.join(ROOT, _f), encoding="utf-8").read()
+    for _f in ("qoder_accounts.py", "qoder_machine_identity.py")
+)
 check("落盘契约：安装文件名/目录名与 gateway POSIX 查找路径同源"
       "（runtime-info / umid / QD_UMID_DIR）",
       U30.TARGET_FILENAME == "runtime-info"

@@ -59,7 +59,10 @@ COPY qoder_proxy.py qoder_accounts.py qoder_catalog.py qoder_fingerprint.py \
      qoder_pricing.py qoder_activity.py qoder_webtools.py qoder_official_web.py qoder_web_response.py qoder_external_web.py qoder_session_cache.py \
      qoder_keepalive.py qoder_images.py qoder_cache.py qoder_admin.py qoder_routing.py qoder_logpaths.py qoder_net_policy.py \
      qoder_identity_guard.py qoder_traffic_guard.py qoder_http_pool.py \
-     qoder_tool_recovery.py qoder_responses.py \
+     qoder_tool_recovery.py qoder_responses.py qoder_usage_stats.py qoder_models.py qoder_request_norm.py \
+     qoder_stream.py qoder_web_tools.py qoder_inference_routes.py qoder_admin_routes.py \
+     qoder_body_builder.py qoder_upstream_policy.py qoder_upstream_client.py \
+     qoder_machine_identity.py qoder_account_import.py qoder_account_quota.py \
      qoder_wb_compat.py qoder_wb_accounts.py qoder_wb_telemetry.py qoder_wb_admin.py qoder_webhooks.py \
      baseprompt.json CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md ./
 

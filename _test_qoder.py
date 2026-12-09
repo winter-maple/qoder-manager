@@ -737,8 +737,11 @@ check("log_message silences favicon regardless of status (code present)",
 
 print()
 print("[15] HTTP/1.1 SSE framing — keep-alive friendly (no more reconnect loop)")
-_src15 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "qoder_proxy.py"), encoding="utf-8").read()
+_src15 = "\n".join(
+    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), _f),
+         encoding="utf-8").read()
+    for _f in ("qoder_proxy.py", "qoder_stream.py", "qoder_inference_routes.py")
+)
 check("handler defines chunked SSE helpers",
       all(k in _src15 for k in ("def _sse_begin", "def _sse_write",
                                 "def _sse_end")))
@@ -2532,8 +2535,10 @@ check("不带 only_kinds：积分与券类都领",
       [c["campaign_key"] for c in _r_all["claimed"]])
 
 # --- 25.3 面板/接口接线：账号面板走 only_daily，福利中心走全量 ---
-_src25 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "qoder_proxy.py"), encoding="utf-8").read()
+_src25 = "\n".join(
+    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), _f), encoding="utf-8").read()
+    for _f in ("qoder_proxy.py", "qoder_admin_routes.py", "qoder_upstream_policy.py")
+)
 check("账号面板 /accounts/checkin 只做每日签到，且间隔传 CHECKIN_MIN_GAP 常量本身",
       # 恢复被弱化的精确语义：调用点必须写 CHECKIN_MIN_GAP，常量定义值必须与
       # **运行时** P.CHECKIN_MIN_GAP 一致（引用运行时值，不把 1.0 硬编码进字符串，
@@ -2599,8 +2604,10 @@ for st, detail, want in ((403, "10605", True), (401, "x", True), (429, "x", True
                          (400, "invalid_parameter_error", False), (500, "x", True)):
     got = P.should_retry_envelope(P.UpstreamStatus(st, detail), False, 0)
     check("未吐字节可重开：%s -> %s" % (st, want), got is want, (st, got))
-_src26 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "qoder_proxy.py"), encoding="utf-8").read()
+_src26 = "\n".join(
+    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), _f), encoding="utf-8").read()
+    for _f in ("qoder_proxy.py", "qoder_inference_routes.py")
+)
 check("三处信封捕获点都接入账号冷却",
       _src26.count("_handle_envelope_account_cooldown(") >= 4,
       _src26.count("_handle_envelope_account_cooldown("))
@@ -3206,8 +3213,10 @@ import tempfile as _tf28
 import time as _t28
 import qoder_scheduler as _S28
 
-_src28 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "qoder_proxy.py"), encoding="utf-8").read()
+_src28 = "\n".join(
+    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), _f), encoding="utf-8").read()
+    for _f in ("qoder_inference_routes.py", "qoder_proxy.py")
+)
 
 
 def _arg_src28(src_text, func_name):
@@ -3333,8 +3342,10 @@ check("Scheduler：整点巡回来由不受启动闸门限制（True）",
       _gate_hour28 is True, _gate_hour28)
 
 # --- 28.5 身份来源口径（Lead 裁决：合法值只有 runtime-info / derived） ---
-_acc_src28 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                               "qoder_accounts.py"), encoding="utf-8").read()
+_acc_src28 = "\n".join(
+    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), _f), encoding="utf-8").read()
+    for _f in ("qoder_accounts.py", "qoder_machine_identity.py", "qoder_account_quota.py")
+)
 _acc_code28 = "\n".join(_l for _l in _acc_src28.splitlines()
                           if not _l.lstrip().startswith("#"))
 check("身份来源口径：自愈条件用真实取值 runtime-info，代码里不得再有 == \"native\" 死逻辑"
@@ -3482,8 +3493,10 @@ check("#11 Responses：无正常完成，且回声不泄漏", isinstance(_ev31_e
       and b"response.completed" not in b"".join(_ev31_raw) and _TR31.encode() not in b"".join(_ev31_raw))
 
 # --- 31.3 标记常量契约：写入侧引用常量 + 写出字节逐字节不变 ---
-_src31 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "qoder_proxy.py"), encoding="utf-8").read()
+_src31 = "\n".join(
+    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), _f), encoding="utf-8").read()
+    for _f in ("qoder_proxy.py", "qoder_body_builder.py")
+)
 check("#11 写入侧引用常量（源码里不得再有 [工具结果%s] 裸模板）",
       'TOOL_RESULT_MARKER + name + "]\\n"' in _src31
       and '"[工具结果%s]"' not in _src31,

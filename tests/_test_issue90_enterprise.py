@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py",
+declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py", "qoder_upstream_client.py",
                          "docs/accounts.md"])
 
 print("[#90] 判定口径")
@@ -41,9 +41,9 @@ check("无限池（cap=-1）也算", _pool2.is_team() is True)
 print("[#90] proxy 侧同源")
 check("_is_team_account 委托 Account.is_team",
       "probe = getattr(account, \"is_team\", None)" in
-      io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read())
+      io.open(os.path.join(ROOT, "qoder_upstream_client.py"), encoding="utf-8").read())
 check("proxy 也认 organization_id（兜底路径）",
-      "organization_id" in io.open(os.path.join(ROOT, "qoder_proxy.py"),
+      "organization_id" in io.open(os.path.join(ROOT, "qoder_upstream_client.py"),
                                     encoding="utf-8").read())
 
 print("[#90] 面板与接口")

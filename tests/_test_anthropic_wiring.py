@@ -42,7 +42,7 @@ import os as _os_fp
 import sys as _sys_fp
 _sys_fp.path.insert(0, _os_fp.path.dirname(_os_fp.path.abspath(__file__)))
 from _suite_head import declare_suite
-declare_suite(__file__, ["qoder_proxy.py", "qoder_anthropic.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py", "qoder_body_builder.py", "qoder_anthropic.py"])
 print("[A] x-api-key 鉴权 + 路由接线（HTTP 层）")
 
 
@@ -170,7 +170,7 @@ check("显式 False 覆盖自动判定（证明 flatten 采信下传值，而不
       _body_tool_shape("qwen3.8-flash", False) == "text")
 check("显式 True 覆盖自动判定（DeepSeek 也会走结构化：仅用于验证单点）",
       _body_tool_shape("deepseek-v3", True) == "structured")
-_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py", "qoder_body_builder.py"))
 check("接线点存在：_handle_anthropic 里写入 _qd_structured 且 build_qoder_body 优先读它",
       'chat_req["_qd_structured"] = structured_tool_history_enabled(' in _src
       and 'use_structured = payload.get("_qd_structured")' in _src)

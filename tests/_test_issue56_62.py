@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_anthropic.py", "qoder_proxy.py", "qoder_responses.py", "qoder_accounts.py"])
+declare_suite(__file__, ["qoder_anthropic.py", "qoder_proxy.py", "qoder_upstream_client.py", "qoder_responses.py", "qoder_request_norm.py", "qoder_accounts.py"])
 import qoder_anthropic as AN       # noqa: E402
 
 SUP = ["low", "high", "max"]       # dfmodel 实际支持的三档
@@ -130,7 +130,7 @@ check("#56 响应关闭时释放租约", _fr.closed and not _team.team_leases,
       _team.team_leases)
 check("#56 租约响应透传底层属性", _wrap._resp is _fr)
 
-_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_upstream_client.py"))
 check("#56 open_upstream 里接入了租约", "_team_acquire(account, model)" in _src)
 check("#56 客户端 IP 在请求入口记录", "_CLIENT_CTX.ip = self.client_address[0]" in _src)
 check("#56 开关可关：QD_TEAM_GUARD=off",
@@ -167,6 +167,8 @@ _src63 = (
     open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
     + "\n"
     + open(os.path.join(ROOT, "qoder_responses.py"), encoding="utf-8").read()
+    + "\n"
+    + open(os.path.join(ROOT, "qoder_request_norm.py"), encoding="utf-8").read()
 )
 check("#63 responses 工具转换与 chat 规范化两处都过滤",
       "_log_unsupported_tool(_kind, \"responses-tools\")" in _src63

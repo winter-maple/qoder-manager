@@ -11,7 +11,7 @@ from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_pricing.py", "qoder_activity.py",
-                         "qoder_proxy.py"])
+                         "qoder_proxy.py", "qoder_usage_stats.py", "qoder_admin_routes.py"])
 import qoder_pricing as PR         # noqa: E402
 import qoder_activity as AC        # noqa: E402
 
@@ -63,12 +63,13 @@ check("超过 30 天的记录不再返回", len(AC.recent(_adir)) == 2,
       len(AC.recent(_adir)))
 
 # ---------------------------------------------------------------- 端点与面板
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py"))
 for _p in ("/pricing", "/accounts/credits/grants", "/usage/remaining",
            "/accounts/activity"):
     check("端点存在: %s" % _p, 'if path == "%s":' % _p in _src)
 check("签到路由会写流水", "qoder_activity.record(" in _src)
+_usage_src = io.open(os.path.join(ROOT, "qoder_usage_stats.py"), encoding="utf-8").read()
 check("快照里带 cost_usd / unpriced",
-      '"cost_usd"' in _src and '"unpriced"' in _src)
+      '"cost_usd"' in _usage_src and '"unpriced"' in _usage_src)
 
 finish()

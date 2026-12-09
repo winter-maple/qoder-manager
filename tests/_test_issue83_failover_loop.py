@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py", "qoder_upstream_policy.py"])
 
 _real_ready = P._realm_ready_total
 _real_detect = P.detect_model_realm
@@ -56,7 +56,7 @@ finally:
     P.POOL = _real_pool
 
 # ---------------------------------------------------------- 源码守卫：只切一次
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py", "qoder_upstream_policy.py"))
 check("#83 两个流式循环都有「只切一次」标记", _src.count("_switched71 = False") == 2,
       _src.count("_switched71 = False"))
 check("#83 failover 条件包含 not _switched71",

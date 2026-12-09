@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_upstream_client.py"])
 
 QUEUE_BODY = ('{"code":"403","message":"{\\"code\\":\\"10605\\",\\"message\\":'
               '\\"{\\\\\\"isQueued\\\\\\":true,\\\\\\"modelKey\\\\\\":\\\\\"dfmodel\\\\\\",'
@@ -125,7 +125,7 @@ check("真 TOKEN_EXPIRE 仍然上抛原错误", isinstance(_err2, urllib.error.H
       type(_err2).__name__ if _err2 else None)
 
 # ---------------------------------------------------------------- 请求级排队预算
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_upstream_client.py"))
 check("排队预算按请求计（queue_tries 在账号循环外）",
       _src.count("    queue_tries = 0") >= 1
       and _src.count("        queue_tries = 0") == 0)

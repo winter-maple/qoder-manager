@@ -33,7 +33,7 @@ os.environ.pop("QD_SHUTDOWN_DISABLE", None)
 os.environ.pop("QD_SHUTDOWN_ALLOW_REMOTE", None)
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "docs/api.md",
+declare_suite(__file__, ["qoder_proxy.py", "qoder_admin_routes.py", "docs/api.md",
                          "docs/deployment.md"])
 import qoder_settings as ST        # noqa: E402
 
@@ -206,7 +206,7 @@ srv2.server_close()
 
 # ---------------------------------------------------------------- 3) 源码接线
 print("[3] 源码接线（main 必须登记监听器，前端必须留有入口）")
-src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py"))
 check("main 把 server 登记为 _ACTIVE_SERVER",
       "global _ACTIVE_SERVER" in src and "_ACTIVE_SERVER = server" in src)
 check("关停走独立线程（避免阻塞请求响应）",

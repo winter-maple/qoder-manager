@@ -30,7 +30,7 @@ os.environ["ACCOUNTS_DIR"] = os.path.join(_TMP, "accounts")
 os.environ["QD_PROXY_USAGE_DIR"] = os.path.join(_TMP, "usage")
 os.environ["QD_NATIVE_IDENTITY"] = "0"
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py"])
 
 # ---------------------------------------------------------------- DSH 分类规则
 # 摘自 DeepSeek Harness 0.2.x 打包的 dsh-llm-pi-ai：classifyPiAiError /
@@ -161,7 +161,7 @@ for name, det, want in (("排队", QUEUED, "RATE_LIMIT"), ("额度 112", QUOTA11
               (st, dsh_classify(sdk_message(st, m)), m[-120:]))
 
 print("[#137-5] 流内错误帧与 Responses 失败帧也走同一映射（源码落点）")
-_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py"))
 check("chat 流内错误帧 code 经 _client_error_status",
       '"code": _client_error_status(_cst, etype)' in _src)
 check("Responses 失败帧状态经 _client_error_status",

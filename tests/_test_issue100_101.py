@@ -9,9 +9,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py", "qoder_upstream_policy.py", "qoder_models.py"])
 
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py", "qoder_upstream_policy.py"))
+_models_src = io.open(os.path.join(ROOT, "qoder_models.py"), encoding="utf-8").read()
 
 print("[#100] 异常 -> HTTP 状态（RateLimited 没有 .status）")
 check("RateLimited 映射为 429",
@@ -77,7 +78,7 @@ print("[#101] 其它接点")
 check("record_error 里会学上限",
       "learn_max_output_limit(message, model)" in _src)
 check("/v1/models 会补 max_output_tokens",
-      "max_output_limit(mid, realm)" in _src)
+      "max_output_limit(mid, realm)" in _models_src)
 check("上限缓存有 7 天 TTL",
       "MAX_OUT_LIMIT_TTL = 7 * 86400" in _src)
 

@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_body_builder.py"])
 
 BIG = ("line-%04d: " + "x" * 60 + "\n")
 
@@ -112,7 +112,7 @@ check("#48 keep=0：完全关闭削减且两种形态字节一致", _off_a == _o
       and all(len(b) > 8000 for b in _off_a), [len(b) for b in _off_a])
 
 # ---- 7) 静态：滑动规则不再是默认路径
-_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_body_builder.py"))
 check("#48 _current_turn_start 只在 scope=turn 分支使用",
       '_scope == "turn"' in _src
       and "_protect = set(range(_current_turn_start" in _src)

@@ -11,13 +11,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "qoder_responses.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py", "qoder_upstream_policy.py", "qoder_responses.py"])
 
 # ---------------------------------------------------------------- 排队模式
 print("[87] 排队模式与中文原因")
 check("#87 默认 visible（流内可见）", P.queue_mode() == "visible", P.queue_mode())
 check("#87 QD_QUEUE_WAIT_MODE=fast 可切快速失败",
-      "QD_QUEUE_WAIT_MODE" in open(os.path.join(ROOT, "qoder_proxy.py"),
+      "QD_QUEUE_WAIT_MODE" in open(os.path.join(ROOT, "qoder_upstream_policy.py"),
                                    encoding="utf-8").read())
 _exc = P.UpstreamQueued(30, '{"code":"10605","isQueued":true}', waited=12)
 check("#87 UpstreamQueued 映射为 503（暂时不可用，可重试）", _exc.status == 503)
@@ -64,7 +64,7 @@ check("#87 timeout 带中文原因与预算",
 
 # ---------------------------------------------------------------- Responses 回读
 print("[87] Responses 路径与兼容字段")
-_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py"))
 _i = _src.index("def _handle_responses")
 _resp_block = _src[_i:_i + 20000]
 check("#87 Responses 流式接入回读链（与 chat 一致）",

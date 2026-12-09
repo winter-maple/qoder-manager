@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_accounts.py", "qoder_tasks.py", "qoder_proxy.py"])
+declare_suite(__file__, ["qoder_accounts.py", "qoder_account_quota.py", "qoder_tasks.py", "qoder_proxy.py", "qoder_admin_routes.py"])
 import qoder_tasks as T            # noqa: E402
 
 print("[checkin] openapi 基址候选")
@@ -30,7 +30,7 @@ check("QD_<REALM>_OPENAPI 可覆盖（排在最前）",
       _cands_env[0] == "https://openapi.example.test", _cands_env)
 check("cn 候选同样可用", len(A.openapi_candidates("cn")) >= 1)
 
-_src_acc = io.open(os.path.join(ROOT, "qoder_accounts.py"), encoding="utf-8").read()
+_src_acc = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_accounts.py", "qoder_account_quota.py"))
 check("有 _openapi_json 助手", "def _openapi_json(" in _src_acc)
 check("活动列表走候选基址",
       "self._openapi_json(PATH_CAMPAIGNS" in _src_acc)
@@ -81,7 +81,7 @@ check("日志按账号顺序输出",
       [ln.split("[")[1].split(" ")[0] for ln in _order] == ["n0", "n1", "n2"],
       [ln[:40] for ln in _order])
 
-_src_proxy = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src_proxy = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py"))
 check("面板签到路由也并发",
       "qd:checkin-concurrency" not in _src_proxy
       and "ThreadPoolExecutor(max_workers=workers)" in _src_proxy)

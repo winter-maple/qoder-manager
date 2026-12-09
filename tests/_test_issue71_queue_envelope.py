@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py", "qoder_upstream_policy.py"])
 
 _BODY = '{"code":"403","message":"{\\"code\\":\\"10605\\",\\"isQueued\\":true,\\"retryAfterSeconds\\":30}"}'
 
@@ -50,7 +50,7 @@ check("#71 日志预算 = max(瞬时重试, 排队轮次)",
       P._queue_budget())
 check("#71 队列轮次默认 3（≈90s，不超过 3 分钟）", P.QUEUE_MAX_ROUNDS == 3,
       P.QUEUE_MAX_ROUNDS)
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py", "qoder_upstream_policy.py"))
 check("#71 日志用 min(attempt, budget)/budget 显示（不再出现 4/3）",
       "min(attempt + 1, _queue_budget())" in _src
       and "min(attempts + 1, _queue_budget())" in _src)

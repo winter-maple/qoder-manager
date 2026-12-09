@@ -56,7 +56,7 @@ import os as _os_fp
 import sys as _sys_fp
 _sys_fp.path.insert(0, _os_fp.path.dirname(_os_fp.path.abspath(__file__)))
 from _suite_head import declare_suite
-declare_suite(__file__, ["qoder_proxy.py", "qoder_accounts.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_upstream_policy.py", "qoder_upstream_client.py", "qoder_accounts.py"])
 print("[29] 双区池冷却口径（#29：本区域就绪数，而不是全局账号数）")
 
 # ---- 1) 双区池（1 cn + 1 intl）+ 10605 排队 ----
@@ -109,8 +109,9 @@ check("口径：_realm_ready_total(cn)=1 而全局账号数是 2（正是 #29 �
       and len(P.POOL.accounts) == 2,
       (P._realm_ready_total("cn", MODEL), len(P.POOL.accounts)))
 check("口径：open_upstream 与冷却函数用同一 helper（静态钉住）",
-      open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8")
-      .read().count("_realm_ready_total(") >= 3)
+      "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read()
+                 for _f in ("qoder_proxy.py", "qoder_upstream_policy.py", "qoder_upstream_client.py"))
+      .count("_realm_ready_total(") >= 3)
 
 print()
 print("SUMMARY: TOTAL %d checks, %d passed, %d skipped"

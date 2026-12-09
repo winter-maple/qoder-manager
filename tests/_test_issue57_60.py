@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_models.py"])
 
 NAME = "mcp_plugin_playwright_playwright_browser_take_screenshot"
 
@@ -126,7 +126,11 @@ try:
     check("#58 过期缓存不再使用", P._load_models_cache("cn") == [])
 finally:
     P.ACCOUNTS_DIR = _old_dir
-_src58 = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src58 = (
+    open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+    + "\n"
+    + open(os.path.join(ROOT, "qoder_models.py"), encoding="utf-8").read()
+)
 check("#58 fetch_models 的回退链含磁盘缓存",
       "_load_models_cache(r)" in _src58 and "_save_models_cache(r, live)" in _src58)
 check("#58 提供 /models/refresh 手动刷新",

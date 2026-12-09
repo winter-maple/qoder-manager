@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap(env={"QD_CACHE_KEEPALIVE": "1"})
-declare_suite(__file__, ["qoder_proxy.py", "qoder_keepalive.py",
+declare_suite(__file__, ["qoder_proxy.py", "qoder_upstream_client.py", "qoder_keepalive.py",
                          "docs/configuration.md"])
 
 import qoder_keepalive as K
@@ -100,7 +100,7 @@ check("sender 异常：会话被淘汰且计 failed", r["failed"] == 1
 check("tick 永不抛异常（空表再 tick 返回 dict）", isinstance(K.tick(), dict))
 
 print("[keepalive] qoder_proxy 接线")
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_upstream_client.py"))
 check("import qoder_keepalive", "import qoder_keepalive" in _src)
 check("open_upstream 成功路径登记保温", "qoder_keepalive.observe(" in _src)
 _i = _src.index("qoder_keepalive.observe(")

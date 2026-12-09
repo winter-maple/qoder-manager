@@ -46,10 +46,12 @@ sys.path.insert(0, HERE)
 from _suite_head import bootstrap, check, declare_suite, finish  # noqa: E402
 
 P, A = bootstrap()  # noqa: F401  (P 在下方接线层使用)
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py"])
 
-SRC = open(os.path.join(os.path.dirname(HERE), "qoder_proxy.py"),
-           encoding="utf-8").read()
+SRC = "\n".join(
+    open(os.path.join(os.path.dirname(HERE), _f), encoding="utf-8").read()
+    for _f in ("qoder_proxy.py", "qoder_inference_routes.py")
+)
 
 # ---------------- 1) 源码守卫：按函数归属 ----------------
 BUG = "req_realm = self._request_realm() or CURRENT_REALM"

@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "qoder_accounts.py",
+declare_suite(__file__, ["qoder_proxy.py", "qoder_admin_routes.py", "qoder_upstream_client.py", "qoder_accounts.py", "qoder_account_quota.py",
                          "qoder_anthropic.py"])
 import qoder_anthropic as AN        # noqa: E402
 
@@ -142,7 +142,7 @@ check("#38 非排队 403 -> 0（走原有错误分类）",
 check("#38 三档可调常量存在且为正",
       P.QUEUE_MAX_ROUNDS > 0 and P.QUEUE_WAIT_MAX_SECS > 0
       and P.QUEUE_WAIT_BUDGET_SECS > 0)
-_src38 = _read(ROOT_SRC)
+_src38 = _read(os.path.join(ROOT, "qoder_upstream_client.py"))
 _iq = _src38.find("qwait = _queue_wait_seconds(detail)")
 _ib = _src38.find("if exc.code in (429, 401, 403):", _iq if _iq > 0 else 0)
 check("#38 排队判定位于「429/401/403 立即失败」之前（先等再放弃）",
@@ -307,13 +307,13 @@ finally:
 check("#40 另一区可用 -> 错误里点明「区域标记错误」",
       (not _r40b.get("ok")) and "区域标记错误" in (_r40b.get("error") or ""),
       _r40b)
-_src40 = _read(ACC_SRC)
+_src40 = _read(os.path.join(ROOT, "qoder_account_quota.py"))
 check("#40 签到 403 不再当硬错误（给可读原因）",
       "上游拒绝访问（HTTP 403）" in _src40)
 
 # ---------------------------------------------------------------- #41
 print("[41] 改密码先校验原密码")
-_src41 = _read(ROOT_SRC)
+_src41 = _read(os.path.join(ROOT, "qoder_admin_routes.py"))
 _i41 = _src41.find('if path == "/panel/password":')
 _blk41 = _src41[_i41:_i41 + 1450] if _i41 > 0 else ""
 check("#41 原密码错返回 403（不是 401——401 会让前端弹登录）",

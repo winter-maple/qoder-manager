@@ -3,7 +3,7 @@ import os as _os_fp
 import sys as _sys_fp
 _sys_fp.path.insert(0, _os_fp.path.dirname(_os_fp.path.abspath(__file__)))
 from _suite_head import declare_suite
-declare_suite(__file__, ["qoder_proxy.py", "qoder_catalog.py", "qoder_anthropic.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py", "qoder_catalog.py", "qoder_anthropic.py"])
 # -*- coding: utf-8 -*-
 """Anthropic 思考档位接线套件（catalog_meta 下传）。
 
@@ -185,7 +185,7 @@ try:
 
     print()
     print("[4] 接线点静态钉住（防止将来被改回漏传）")
-    _src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+    _src = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py"))
     check("_handle_anthropic 调用了 catalog_meta_for(model_key, req_realm)",
           "meta = catalog_meta_for(model_key, req_realm)" in _src)
     check("messages_to_chat 收到 catalog_meta 与 supported 两个实参",

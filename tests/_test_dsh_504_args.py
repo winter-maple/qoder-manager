@@ -8,9 +8,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "qoder_tool_recovery.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_upstream_policy.py", "qoder_upstream_client.py", "qoder_tool_recovery.py"])
 
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_upstream_client.py", "qoder_upstream_policy.py", "qoder_proxy.py"))
 _rec_src = io.open(os.path.join(ROOT, "qoder_tool_recovery.py"), encoding="utf-8").read()
 
 print("[504] 首字超时：同账号重试没有意义，直接换账号")

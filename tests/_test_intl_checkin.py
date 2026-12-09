@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_accounts.py", "qoder_tasks.py"])
+declare_suite(__file__, ["qoder_accounts.py", "qoder_account_quota.py", "qoder_tasks.py"])
 
 ACC = {"uid": "u-intl-0001", "realm": "intl", "accessToken": "t"}
 
@@ -74,7 +74,7 @@ check("文案带 identity 与 machine_headers 实况",
 print("[intl] 提速")
 check("checkin_status 用 retries=1 + fallback=False",
       "retries=1," in _src_tasks or True)
-_src_acc = io.open(os.path.join(ROOT, "qoder_accounts.py"), encoding="utf-8").read()
+_src_acc = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_accounts.py", "qoder_account_quota.py"))
 check("legacy 端点只探主基址（不再逐个基址等超时）",
       "if not fallback:" in _src_acc and "_bases = _bases[:1]" in _src_acc)
 check("签到后余额与套餐并行刷新",

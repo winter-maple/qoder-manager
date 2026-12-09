@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_webtools.py", "qoder_proxy.py",
+declare_suite(__file__, ["qoder_webtools.py", "qoder_web_tools.py", "qoder_proxy.py",
                          "qoder_settings.py"])
 import qoder_webtools as W         # noqa: E402
 import qoder_settings as S         # noqa: E402
@@ -99,7 +99,7 @@ check("web_fetch 结果文本包含正文", "BODY" in _r2, _r2[:60])
 check("未知工具返回错误 JSON", "unknown tool" in _r3, _r3[:60])
 
 # ---------------------------------------------------------------- 接线
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_web_tools.py"))
 check("有 _handle_web_tools 处理器", "def _handle_web_tools(" in _src)
 check("请求入口按开关与声明分流",
       "builtin_web_tool_names(payload.get(" in _src

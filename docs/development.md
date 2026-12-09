@@ -9,12 +9,25 @@
 
 | 文件 | 职责 |
 |---|---|
-| `qoder_proxy.py` | 主程序：HTTP 路由、上游请求、用量统计、看板鉴权（工具恢复与 Responses 协议已拆至独立模块并保留门面导出） |
+| `qoder_proxy.py` | 主程序：核心 HTTP 分发、用量写入、前缀会话亲和、生命周期管理与兼容门面导出（各领域已拆至独立 `qoder_*.py` 模块） |
 | `qoder_tool_recovery.py` | DeepSeek DSML / 泄漏工具调用回读 / 伪 XML 恢复与 SSE 流式工具守卫 |
 | `qoder_responses.py` | OpenAI Responses API (`/v1/responses`) 与 Chat Completions 双向翻译及 SSE 事件流 |
+| `qoder_usage_stats.py` | 用量日志时间窗口切片、按账号/密钥/日度汇总与数据看板聚合缓存 |
+| `qoder_models.py` | 动态 COSY `model/list` 目录拉取、离线缓存、模型解析与错峰价格标注 |
+| `qoder_request_norm.py` | 请求/响应归一化、出站客户端指纹脱敏与推理思考档位映射 |
+| `qoder_body_builder.py` | Qoder COSY 出站请求体构造、消息压平、工具结果裁剪与结构化工具历史策略 |
+| `qoder_upstream_policy.py` | 上游错误分类、排队/风控/主机健康观测、信封冷却重试、输出上限学习与上下文档位覆盖 |
+| `qoder_upstream_client.py` | 团队/企业并发租约闸门、自适应流量节流与 `open_upstream` 多号容错传输 |
+| `qoder_stream.py` | 上游 SSE 解包、心跳泵、内层错误可观测性与非流式响应聚合 |
+| `qoder_web_tools.py` | 本地托管 `web_search` / `web_fetch` 多轮执行循环与路由 Mixin |
+| `qoder_inference_routes.py` | Anthropic `/v1/messages` 与 OpenAI `/v1/responses` HTTP 推理路由 Mixin |
+| `qoder_admin_routes.py` | 面板鉴权、设置保存、管理运维、排队/签到诊断与账号管理路由 Mixin |
 | `qoder_anthropic.py` | Anthropic Messages 与 Chat 请求之间的双向转换 |
 | `qoder_sign.py` | COSY 签名、自定义 Base64；AES / GCM / RSA / DPAPI / QMC 的纯 Python 实现 |
-| `qoder_accounts.py` | 双区账号池、OAuth 设备授权、PAT、Token 生命周期、本机凭证扫描、机器身份 |
+| `qoder_accounts.py` | 双区账号池、OAuth 设备授权、PAT、Token 生命周期、出站代理/VPC 策略与兼容门面导出（机器身份、签到额度与导入导出已拆至独立模块） |
+| `qoder_machine_identity.py` | 官方桌面/CLI 原生机器身份、UMID 桥接调用与机器身份落盘缓存（`#12` / `#18`） |
+| `qoder_account_quota.py` | 账号签到、官方活动领取、额度/积分查询探测 Mixin（`AccountQuotaMixin`）与后台余额刷新器 |
+| `qoder_account_import.py` | 本机已登录桌面凭证扫描与批量账号导入/导出标准化 |
 | `qoder_catalog.py` | 加载官方模型快照，维护别名表和区域独占表 |
 | `qoder_catalog_cn.json` / `qoder_catalog_intl.json` | 两个区域的官方模型快照 |
 | `qoder_tasks.py` | 签到、活动领取、Pro 福利包、批量执行、Token 保活 |

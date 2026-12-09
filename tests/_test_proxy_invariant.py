@@ -29,7 +29,7 @@ def check(label, ok, detail=None):
 import os as _os_fp, sys as _sys_fp
 _sys_fp.path.insert(0, _os_fp.path.dirname(_os_fp.path.abspath(__file__)))
 from _suite_head import declare_suite
-declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py"])
+declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py", "qoder_upstream_client.py"])
 print("[proxy-invariant] 出站不变量")
 calls = []
 orig = A.http_json
@@ -60,7 +60,7 @@ n_direct = src.count("urllib.request.urlopen(")
 # urllib.request.urlopen 都意味着绕过该策略——必须重新评估。
 check("qoder_accounts.py 直连 urlopen 基线 == 0（出站统一走 _opener_for_request）",
       n_direct == 0, n_direct)
-src_p = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+src_p = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_upstream_client.py"))
 n_direct_p = src_p.count("urllib.request.urlopen(")
 # VPC 模型发现使用隔离 opener，_probe_health 使用无代理回环 opener，其余分支保留 urlopen（基线 3 -> 2）。
 check("qoder_proxy.py 直连 urlopen 基线 == 2（模型发现与 _probe_health 已走显式 opener）", n_direct_p == 2, n_direct_p)

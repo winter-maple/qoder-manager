@@ -23,7 +23,7 @@ from _suite_head import ROOT, bootstrap, check, declare_suite, finish  # noqa: E
 os.environ.pop("QD_CN_VPC_ENDPOINT", None)
 os.environ.pop("QD_CN_OPENAPI", None)
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py"])
+declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py", "qoder_upstream_client.py"])
 
 print("\n[vpc] 1) 解析：实例名与三种官方域名")
 CASES = {
@@ -273,7 +273,7 @@ check("VPC CLI 凭据目录优先且保留旧目录", len(isolation["dirs"]) == 
       "/.vpc/acme/.auth" in isolation["dirs"][0].replace("\\", "/") and
       isolation["dirs"][1].replace("\\", "/").endswith("/.qoder-cn/.auth"), isolation["dirs"])
 check("INTL 默认网关保持公网", "vpc.qoder.com.cn" not in isolation["intl"])
-with open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8") as fh:
+with open(os.path.join(ROOT, "qoder_upstream_client.py"), encoding="utf-8") as fh:
     inference_source = fh.read()
 check("VPC 推理同样使用隔离重定向 opener",
       "resp = qoder_accounts._opener_for_request().open(req, timeout=600)" in inference_source)

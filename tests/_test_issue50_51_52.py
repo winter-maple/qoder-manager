@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "start-qoder-proxy.bat",
+declare_suite(__file__, ["qoder_proxy.py", "qoder_upstream_policy.py", "start-qoder-proxy.bat",
                          "stop-qoder-proxy.bat"])
 
 VB = chr(0xFF5C)
@@ -142,7 +142,7 @@ check("#51b 普通 403 的重试轮次不变（不因排队逻辑放宽）",
 _msg, _type = P.friendly_upstream_error(403, _DETAIL)
 check("#51b 排队错误给可读文案（含 10605/RESOURCE_LIMIT 与稍后重试）",
       _type == "upstream_queued" and "排队" in _msg, (_type, _msg[:40]))
-_src51 = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src51 = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_upstream_policy.py"))
 check("#51b 非流式聚合也留出排队轮次",
       "TRANSIENT_MAX_RETRIES + 1 + QUEUE_MAX_ROUNDS" in _src51)
 

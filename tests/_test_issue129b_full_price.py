@@ -10,9 +10,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_usage_stats.py"])
 
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = io.open(os.path.join(ROOT, "qoder_usage_stats.py"), encoding="utf-8").read()
 
 print("[#129+] 后端：全价请求指标")
 check("阈值可配（默认 100k）", "FULL_PRICE_PROMPT_MIN" in _src)

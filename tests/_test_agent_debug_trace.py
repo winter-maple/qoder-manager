@@ -284,8 +284,11 @@ class AgentDebugTraceTests(unittest.TestCase):
     def test_all_streaming_protocols_wire_audit_trace(self):
         """Anthropic /v1/messages, OpenAI /v1/responses, and OpenAI /v1/chat/completions
         streaming paths must all pass audit=usage_ctx to recover_leaked_tool_calls."""
-        with open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8") as f:
-            src = f.read()
+        parts = []
+        for _f in ("qoder_proxy.py", "qoder_inference_routes.py", "qoder_web_tools.py"):
+            with open(os.path.join(ROOT, _f), encoding="utf-8") as f:
+                parts.append(f.read())
+        src = "\n".join(parts)
         self.assertIn(
             "iter_inner_sse(upstream, holder=holder),\n"
             "                            allowed_names=_tool_names_from_payload(chat_req), audit=usage_ctx)",

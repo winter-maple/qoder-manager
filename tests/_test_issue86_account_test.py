@@ -9,10 +9,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_admin_routes.py", "qoder_upstream_client.py"])
 
 print("[#86] 源码守卫")
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py", "qoder_upstream_client.py"))
 check("open_upstream 有 only_account 参数（#87 起还带 on_queue）",
       "usage_ctx=None,\n                  only_account=None, on_queue=None):" in _src)
 check("选取账号时优先用钉死账号",

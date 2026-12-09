@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_scheduler.py"])
+declare_suite(__file__, ["qoder_scheduler.py", "qoder_admin_routes.py"])
 import qoder_scheduler as S         # noqa: E402
 
 
@@ -84,7 +84,7 @@ _st3 = _s.set_schedule(cron="垃圾")
 check("#70 非法 cron 被忽略（回到时刻表）", _st3["cron"] == "", _st3.get("cron"))
 
 # ---------------------------------------------------------------- 端点
-_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py"))
 check("#70 POST /scheduler/config 存在", 'if path == "/scheduler/config":' in _src)
 _seg70 = _src.split('def _handle_accounts(self, path, payload):')[1][:6000]
 check("#70 /scheduler/config 在账号路由里处理（否则 404 unknown account endpoint）",

@@ -10,9 +10,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_usage_stats.py"])
 
 _src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_stats_src = io.open(os.path.join(ROOT, "qoder_usage_stats.py"), encoding="utf-8").read()
 
 print("[#129+] 系数与折算")
 check("默认系数来自实测拟合（1.069/0.086/4.277）",
@@ -72,6 +73,6 @@ P.USAGE_LOG, P.USAGE_DIR = _ol, _od
 
 print("[#129+] /usage/recent 每行带 credit_split")
 check("recent 里注入 credit_split",
-      '_row["credit_split"] = split_credit(' in _src)
+      '_row["credit_split"] = split_credit(' in _stats_src)
 
 finish()

@@ -7,9 +7,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *          # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "docs/clients.md"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_admin_routes.py", "docs/clients.md"])
 
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py"))
 
 check("#84 有 _unknown_path_error 助手", "def _unknown_path_error(self, path):" in _src)
 check("#84 原三处、两处管理兜底与新增 API 方法分发 404 共用路径诊断",
