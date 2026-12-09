@@ -812,6 +812,77 @@ export interface StatsSummary {
   };
 }
 
+export type StatsMetricKey = 'cost' | 'requests' | 'tokens' | 'cache_hit_rate';
+
+export interface StatsOverviewSummary {
+  requests: number;
+  failed: number;
+  cost: number | null;
+  unpriced_requests: number;
+  credit: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  new_input_tokens: number;
+  cache_hit_tokens: number;
+  cache_reported_prompt_tokens: number;
+  cache_hit_rate: number | null;
+  reasoning_tokens: number;
+  tokens_per_sec: number | null;
+  avg_ttft_ms: number | null;
+  avg_latency_ms: number | null;
+}
+
+export interface StatsOverviewPoint {
+  key: string;
+  label: string;
+  full: string;
+  cost: number;
+  requests: number;
+  failed: number;
+  tokens: number;
+  new_input_tokens: number;
+  completion_tokens: number;
+  cache_hit_tokens: number;
+  cache_hit_rate: number | null;
+  credit: number;
+  is_now: boolean;
+}
+
+export interface StatsOverviewFacetOption {
+  value: string;
+  label?: string;
+  requests: number;
+}
+
+export interface StatsOverviewFacets {
+  channels: StatsOverviewFacetOption[];
+  models: StatsOverviewFacetOption[];
+  accounts: StatsOverviewFacetOption[];
+  keys: StatsOverviewFacetOption[];
+}
+
+export interface StatsOverviewBreakdownRow extends StatsOverviewSummary {
+  key: string;
+  name: string;
+  sublabel: string | null;
+}
+
+export interface StatsOverview {
+  from: string;
+  to: string;
+  days: number;
+  granularity: 'hour' | 'day';
+  cost_currency: string;
+  summary: StatsOverviewSummary;
+  series: StatsOverviewPoint[];
+  facets: StatsOverviewFacets;
+  by_model: StatsOverviewBreakdownRow[];
+  by_account: StatsOverviewBreakdownRow[];
+  by_key: StatsOverviewBreakdownRow[];
+  usage_health?: {ok: boolean; detail: string; logs_today?: number};
+}
+
 /** 单个积分桶构成（套餐内 / 资源包 / SOTA 专属 / QBot 专属 / 共享池） */
 export interface CreditBucket {
   name: string;

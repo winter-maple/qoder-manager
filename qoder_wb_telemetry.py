@@ -1403,6 +1403,331 @@ def _build_by_account_model(px, days=7, ui_realm=None, start=None, end=None):
     return {"items": items[:500], "total": len(items), "truncated": len(items) > 500, "from": d0, "to": d1}
 
 
+def _build_stats_overview(
+    px,
+    days=1,
+    ui_realm=None,
+    start=None,
+    end=None,
+    channel=None,
+    model=None,
+    account=None,
+    key_id=None,
+):
+    """Unified filtered usage overview (KPIs, hourly/daily series, facets, dense breakdowns)."""
+    wb = _wb()
+    all_rows = _load_usage_rows(px)
+    today = wb._local_day(time.time())
+    cur_hour = wb._local_hour(time.time())
+
+    is_all_time = (days == 0 and not start and not end)
+    if is_all_time:
+        realm_rows = _filter_rows(all_rows, ui_realm=ui_realm)
+        if realm_rows:
+            d0 = min(r["day"] for r in realm_rows)
+            d1 = max(r["day"] for r in realm_rows)
+        else:
+            d0 = d1 = today
+    else:
+        d0, d1 = _date_window(max(1, int(days or 1)), start, end)
+        realm_rows = _filter_rows(all_rows, ui_realm=ui_realm, start_day=d0, end_day=d1)
+
+    knames = _key_name_lookup(px)
+    alookup = _account_label_lookup(px)
+
+    # Facets computed over the date+realm window BEFORE sub-filters so users can switch freely.
+    ch_counts = {}
+    mod_counts = {}
+    acc_counts = {}
+    key_counts = {}
+    for r in realm_rows:
+        ch = (r.get("channel") or "other").strip().lower() or "other"
+        ch_counts[ch] = ch_counts.get(ch, 0) + 1
+        m_name = r.get("model") or "unknown"
+        mod_counts[m_name] = mod_counts.get(m_name, 0) + 1
+        uid = r.get("account_uid") or ""
+        if uid:
+            acc_counts[uid] = acc_counts.get(uid, 0) + 1
+        rid = r.get("key_id_raw") or ""
+        if rid:
+            key_counts[rid] = key_counts.get(rid, 0) + 1
+
+    facets = {
+        "channels": [
+            {"value": k, "requests": v}
+            for k, v in sorted(ch_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "models": [
+            {"value": k, "requests": v}
+            for k, v in sorted(mod_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "accounts": [
+            {
+                "value": uid,
+                "label": alookup[uid][2] if uid in alookup else uid[:8],
+                "requests": cnt,
+            }
+            for uid, cnt in sorted(acc_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "keys": [
+            {
+                "value": rid,
+                "label": knames.get(rid) or rid,
+                "requests": cnt,
+            }
+            for rid, cnt in sorted(key_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+    }
+
+    ch_f = str(channel or "").strip().lower()
+    mod_f = str(model or "").strip().lower()
+    acc_f = str(account or "").strip().lower()
+    key_f = str(key_id or "").strip()
+
+    filtered = []
+    for r in realm_rows:
+        if ch_f and (r.get("channel") or "other").strip().lower() != ch_f:
+            continue
+        if mod_f:
+            m1 = (r.get("model") or "").lower()
+            m2 = (r.get("mapped_model") or "").lower()
+            if mod_f != m1 and mod_f != m2:
+                continue
+        if acc_f:
+            uid_l = (r.get("account_uid") or "").lower()
+            if acc_f == "none":
+                if uid_l:
+                    continue
+            elif uid_l != acc_f and not uid_l.startswith(acc_f):
+                continue
+        if key_f:
+            rk = r.get("key_id_raw") or ""
+            if rk != key_f and str(wb.key_int_id(rk)) != key_f:
+                continue
+        filtered.append(r)
+
+    def _new_agg(key_val="", name_val="", sublabel_val=""):
+        return {
+            "key": key_val,
+            "name": name_val,
+            "sublabel": sublabel_val,
+            "requests": 0,
+            "failed": 0,
+            "cost_sum": 0.0,
+            "has_cost": False,
+            "unpriced": 0,
+            "credit": 0.0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "new_input_tokens": 0,
+            "cache_hit_tokens": 0,
+            "cache_reported_prompt": 0,
+            "reasoning_tokens": 0,
+            "tps_sum": 0.0,
+            "tps_n": 0,
+            "ttft_sum": 0.0,
+            "ttft_n": 0,
+            "lat_sum": 0.0,
+            "lat_n": 0,
+        }
+
+    def _feed_agg(agg, r):
+        if r["error"]:
+            agg["failed"] += 1
+            return
+        agg["requests"] += 1
+        pt = r["prompt_tokens"]
+        ct = r["completion_tokens"]
+        agg["prompt_tokens"] += pt
+        agg["completion_tokens"] += ct
+        agg["total_tokens"] += (pt + ct)
+        hit = r["cache_hit_tokens"]
+        miss = r["cache_miss_tokens"]
+        if hit is not None:
+            agg["cache_hit_tokens"] += hit
+            agg["new_input_tokens"] += (miss if miss is not None else max(0, pt - hit))
+            denom = max(pt, hit)
+            if denom > 0:
+                agg["cache_reported_prompt"] += denom
+        else:
+            agg["new_input_tokens"] += pt
+        agg["reasoning_tokens"] += int(r.get("reasoning_tokens") or 0)
+        if r["credit"]:
+            agg["credit"] += float(r["credit"])
+        if r["cost"] is not None:
+            agg["cost_sum"] += float(r["cost"])
+            agg["has_cost"] = True
+        else:
+            agg["unpriced"] += 1
+        if r["tokens_per_sec"] and r["tokens_per_sec"] > 0:
+            agg["tps_sum"] += float(r["tokens_per_sec"])
+            agg["tps_n"] += 1
+        if r["first_token_ms"] is not None and r["first_token_ms"] > 0:
+            agg["ttft_sum"] += float(r["first_token_ms"])
+            agg["ttft_n"] += 1
+        if r["latency_ms"] and r["latency_ms"] > 0:
+            agg["lat_sum"] += float(r["latency_ms"])
+            agg["lat_n"] += 1
+
+    def _finalize_agg(agg):
+        crp = agg["cache_reported_prompt"]
+        hit_rate = round(agg["cache_hit_tokens"] * 100.0 / crp, 1) if crp > 0 else None
+        return {
+            "key": agg["key"],
+            "name": agg["name"],
+            "sublabel": agg["sublabel"] or None,
+            "requests": agg["requests"],
+            "failed": agg["failed"],
+            "cost": round(agg["cost_sum"], 6) if agg["has_cost"] else None,
+            "unpriced_requests": agg["unpriced"],
+            "credit": round(agg["credit"], 4),
+            "prompt_tokens": agg["prompt_tokens"],
+            "completion_tokens": agg["completion_tokens"],
+            "total_tokens": agg["total_tokens"],
+            "new_input_tokens": agg["new_input_tokens"],
+            "cache_hit_tokens": agg["cache_hit_tokens"],
+            "cache_reported_prompt_tokens": crp,
+            "cache_hit_rate": hit_rate,
+            "reasoning_tokens": agg["reasoning_tokens"],
+            "tokens_per_sec": round(agg["tps_sum"] / agg["tps_n"], 1) if agg["tps_n"] else None,
+            "avg_ttft_ms": int(round(agg["ttft_sum"] / agg["ttft_n"])) if agg["ttft_n"] else None,
+            "avg_latency_ms": int(round(agg["lat_sum"] / agg["lat_n"])) if agg["lat_n"] else None,
+        }
+
+    total_agg = _new_agg("total", "total")
+    by_model_map = {}
+    by_account_map = {}
+    by_key_map = {}
+
+    granularity = "hour" if (not is_all_time and d0 == d1) else "day"
+    if granularity == "hour":
+        series_map = {
+            h: _new_agg("%s %02d:00" % (d0, h), "%02d:00" % h)
+            for h in range(24)
+        }
+    else:
+        cur_dt = datetime.date.fromisoformat(d0)
+        end_dt = datetime.date.fromisoformat(d1)
+        span = (end_dt - cur_dt).days + 1
+        series_map = {}
+        if span <= 366:
+            while cur_dt <= end_dt:
+                ds = cur_dt.isoformat()
+                series_map[ds] = _new_agg(ds, ds[5:])
+                cur_dt += datetime.timedelta(days=1)
+
+    for r in filtered:
+        _feed_agg(total_agg, r)
+
+        m_name = r.get("model") or "unknown"
+        _feed_agg(by_model_map.setdefault(m_name, _new_agg(m_name, m_name)), r)
+
+        uid = r.get("account_uid") or ""
+        if uid:
+            nick, uid8, label = alookup.get(uid, (uid[:8], uid[:8], uid[:8]))
+            acc_slot = by_account_map.setdefault(uid, _new_agg(uid, nick or label, uid8))
+        else:
+            acc_slot = by_account_map.setdefault("none", _new_agg("none", "—", ""))
+        _feed_agg(acc_slot, r)
+
+        rid = r.get("key_id_raw") or ""
+        k_key = rid or "default"
+        k_label = knames.get(rid) or rid or "default"
+        _feed_agg(by_key_map.setdefault(k_key, _new_agg(k_key, k_label)), r)
+
+        if granularity == "hour":
+            h = max(0, min(23, int(r["hour"])))
+            _feed_agg(series_map[h], r)
+        else:
+            ds = r["day"]
+            if ds not in series_map:
+                series_map[ds] = _new_agg(ds, ds[5:])
+            _feed_agg(series_map[ds], r)
+
+    # For official heatmap credit fallback on unfiltered windows when row credit is 0
+    if not ch_f and not mod_f and not acc_f and not key_f and total_agg["credit"] <= 0:
+        daily_cr = _cached_official_daily_credits(px, ui_realm)
+        fb_cr = sum(float(v) for day_k, v in daily_cr.items() if d0 <= day_k <= d1 and v > 0)
+        if fb_cr > 0:
+            total_agg["credit"] = fb_cr
+            if granularity == "day":
+                for day_k, v in daily_cr.items():
+                    if d0 <= day_k <= d1 and v > 0 and day_k in series_map and series_map[day_k]["credit"] <= 0:
+                        series_map[day_k]["credit"] = float(v)
+
+    series = []
+    if granularity == "hour":
+        for h in range(24):
+            fin = _finalize_agg(series_map[h])
+            series.append({
+                "key": fin["key"],
+                "label": fin["name"],
+                "full": fin["key"],
+                "cost": fin["cost"] if fin["cost"] is not None else 0.0,
+                "requests": fin["requests"],
+                "failed": fin["failed"],
+                "tokens": fin["total_tokens"],
+                "new_input_tokens": fin["new_input_tokens"],
+                "completion_tokens": fin["completion_tokens"],
+                "cache_hit_tokens": fin["cache_hit_tokens"],
+                "cache_hit_rate": fin["cache_hit_rate"],
+                "credit": fin["credit"],
+                "is_now": (d0 == today and h == cur_hour),
+            })
+    else:
+        for ds in sorted(series_map.keys()):
+            fin = _finalize_agg(series_map[ds])
+            series.append({
+                "key": ds,
+                "label": ds[5:],
+                "full": ds,
+                "cost": fin["cost"] if fin["cost"] is not None else 0.0,
+                "requests": fin["requests"],
+                "failed": fin["failed"],
+                "tokens": fin["total_tokens"],
+                "new_input_tokens": fin["new_input_tokens"],
+                "completion_tokens": fin["completion_tokens"],
+                "cache_hit_tokens": fin["cache_hit_tokens"],
+                "cache_hit_rate": fin["cache_hit_rate"],
+                "credit": fin["credit"],
+                "is_now": (ds == today),
+            })
+
+    def _sort_breakdown(amap):
+        rows_out = [_finalize_agg(v) for v in amap.values()]
+        rows_out.sort(
+            key=lambda x: (x["cost"] or 0.0, x["total_tokens"], x["requests"]),
+            reverse=True,
+        )
+        return rows_out
+
+    summary_obj = _finalize_agg(total_agg)
+    summary_obj.pop("key", None)
+    summary_obj.pop("name", None)
+    summary_obj.pop("sublabel", None)
+
+    today_logs = sum(
+        1 for r in _filter_rows(all_rows, ui_realm=ui_realm, start_day=today, end_day=today)
+        if not r["error"]
+    )
+    span_days = max(1, (datetime.date.fromisoformat(d1) - datetime.date.fromisoformat(d0)).days + 1)
+    return {
+        "from": d0,
+        "to": d1,
+        "days": span_days,
+        "granularity": granularity,
+        "cost_currency": "USD",
+        "summary": summary_obj,
+        "series": series,
+        "facets": facets,
+        "by_model": _sort_breakdown(by_model_map),
+        "by_account": _sort_breakdown(by_account_map),
+        "by_key": _sort_breakdown(by_key_map),
+        "usage_health": {"ok": True, "logs_today": today_logs, "detail": ""},
+    }
+
+
 def _build_logs_page(px, query):
     wb = _wb()
     rows = _load_usage_rows(px)
@@ -1416,17 +1741,26 @@ def _build_logs_page(px, query):
     if err_s:
         raise ValueError(err_s)
     days_raw = (query.get("days") or [""])[0]
+    start_raw = (query.get("start") or [""])[0].strip()[:10]
+    end_raw = (query.get("end") or [""])[0].strip()[:10]
     realm_raw = (query.get("realm") or [""])[0]
     ui_realm = wb.to_ui_realm(realm_raw) if realm_raw else None
     key_filter = (query.get("key_id") or [""])[0].strip()
     status_filter = (query.get("status") or [""])[0].strip().lower()
+    channel_filter = (query.get("channel") or [""])[0].strip().lower()
     model_filter = (query.get("model") or [""])[0].strip().lower()
+    model_exact = (query.get("model_exact") or [""])[0].strip().lower() in ("1", "true", "yes")
     ip_filter = (query.get("ip") or [""])[0].strip().lower()
     acc_filter = (query.get("account") or [""])[0].strip().lower()
     trace_filter = (query.get("trace") or [""])[0].strip().lower()
 
+    start_day_filter = start_raw if len(start_raw) == 10 else None
+    end_day_filter = end_raw if len(end_raw) == 10 else None
+    if start_day_filter and end_day_filter and start_day_filter > end_day_filter:
+        start_day_filter, end_day_filter = end_day_filter, start_day_filter
+
     cutoff_ts = None
-    if days_raw:
+    if not start_day_filter and not end_day_filter and days_raw:
         try:
             d_n = int(days_raw)
             if d_n > 0:
@@ -1436,9 +1770,15 @@ def _build_logs_page(px, query):
 
     base_filtered = []
     for r in reversed(rows):
+        if start_day_filter and r["day"] < start_day_filter:
+            continue
+        if end_day_filter and r["day"] > end_day_filter:
+            continue
         if cutoff_ts is not None and r["ts"] < cutoff_ts:
             continue
         if ui_realm and r["realm"] != ui_realm:
+            continue
+        if channel_filter and (r.get("channel") or "other").strip().lower() != channel_filter:
             continue
         if key_filter:
             rk = r["key_id_raw"]
@@ -1446,12 +1786,23 @@ def _build_logs_page(px, query):
                 continue
         if status_filter == "ok" and (r["error"] or not (200 <= r["status"] < 300)):
             continue
-        if status_filter == "error" and (not r["error"] and 200 <= r["status"] < 300):
+        elif status_filter == "error" and (not r["error"] and 200 <= r["status"] < 300):
+            continue
+        elif status_filter == "2xx" and not (200 <= r["status"] < 300):
+            continue
+        elif status_filter == "4xx" and not (400 <= r["status"] < 500):
+            continue
+        elif status_filter == "5xx" and not (500 <= r["status"] < 600):
+            continue
+        elif status_filter.isdigit() and int(r["status"]) != int(status_filter):
             continue
         if model_filter:
             m1 = (r["model"] or "").lower()
             m2 = (r["mapped_model"] or "").lower()
-            if model_filter not in m1 and model_filter not in m2:
+            if model_exact:
+                if model_filter != m1 and model_filter != m2:
+                    continue
+            elif model_filter not in m1 and model_filter not in m2:
                 continue
         if ip_filter and ip_filter not in (r["ip"] or "").lower():
             continue
@@ -1769,6 +2120,26 @@ def _route_stats_summary(wb, px, handler, method, path, query):
     return True
 
 
+def _route_stats_overview(wb, px, handler, method, path, query):
+    r = (query.get("realm") or [""])[0]
+    days, err = wb._parse_query_int(query, "days", 1, min_val=0, max_val=3650)
+    if err:
+        wb._detail_error(handler, 400, err)
+        return True
+    handler._json(200, _build_stats_overview(
+        px,
+        days=days,
+        ui_realm=wb.to_ui_realm(r) if r else None,
+        start=(query.get("start") or [None])[0],
+        end=(query.get("end") or [None])[0],
+        channel=(query.get("channel") or [None])[0],
+        model=(query.get("model") or [None])[0],
+        account=(query.get("account") or [None])[0],
+        key_id=(query.get("key_id") or [None])[0],
+    ))
+    return True
+
+
 def _route_stats_daily(wb, px, handler, method, path, query):
     r = (query.get("realm") or [""])[0]
     days, err = wb._parse_query_int(query, "days", 14, min_val=1, max_val=3650)
@@ -2007,6 +2378,7 @@ EXACT_ROUTES = {
     ("GET", "/api/playground/models"): _route_playground_models,
     ("POST", "/api/playground/chat"): _route_playground_chat,
     ("GET", "/api/stats/summary"): _route_stats_summary,
+    ("GET", "/api/stats/overview"): _route_stats_overview,
     ("GET", "/api/stats/daily"): _route_stats_daily,
     ("GET", "/api/stats/hourly"): _route_stats_hourly,
     ("GET", "/api/stats/credits"): _route_stats_credits,

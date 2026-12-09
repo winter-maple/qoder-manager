@@ -28,6 +28,7 @@ import type {
   RoutingPreviewResponse,
   RoutingSettingsResponse,
   StatsRealtime,
+  StatsOverview,
   StatsSummary,
   UpdateCheck,
   UpdateStatus,
@@ -389,8 +390,20 @@ export interface StatsRange {
   end?: string;
 }
 
+export interface StatsOverviewParams {
+  days?: number;
+  realm?: Realm;
+  start?: string;
+  end?: string;
+  channel?: string;
+  model?: string;
+  account?: string;
+  key_id?: string;
+}
+
 export const statsApi = {
   summary: (realm?: Realm) => get<StatsSummary>('/api/stats/summary', {realm}),
+  overview: (params: StatsOverviewParams) => get<StatsOverview>('/api/stats/overview', {...params}),
   daily: (days = 30, realm?: Realm, range?: StatsRange) =>
     get<UsagePoint[]>('/api/stats/daily', {days, realm, ...range}),
   hourly: (day?: string, realm?: Realm) =>
