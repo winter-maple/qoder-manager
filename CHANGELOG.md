@@ -7,6 +7,17 @@
 - **v1.0.0** 起作为 **qoder2api** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.107`；下方保留历史内核演进记录以供追溯。
 
+## v1.1.7 — Web 控制台前端全面组件化收口：设置页、底栏、日志页与仪表板解耦瘦身（2026-12-09）
+
+### 改进
+
+- **设置页与全局底栏组件化瘦身**：
+  - 将 `web/app/(main)/settings/layout.tsx` 由 767 行（22 个 `useState`、2 个 `useEffect`）精简至 207 行标签页壳（2 个 `useState`、0 个 `useEffect`），按功能拆出 5 张自包含卡片组件（`GatewayCoreCard.tsx`、`OutboundProxyCard.tsx`、`QueueDiagCard.tsx`、`BannedModelsCard.tsx`、`ChangePasswordCard.tsx`），模型黑名单保存与网关核心策略保存状态彻底解耦。
+  - 将 `web/components/common/layout/ManagementBar.tsx` 由 973 行（10 个 `useState`、8 个 `useEffect`、10 个 `useRef`）精简至 189 行（1 个 `useState`、1 个 `useEffect`、0 个 `useRef`），拆出底栏定位与长按拖拽 Hook（`useDockPosition.ts`）、首次引导气泡（`DockTipBubble.tsx`）以及按需 `next/dynamic` 懒加载的个人中心弹窗（`ProfileDialog.tsx`），关闭态不再随页面切换重复拉取 `/api/system/versions`。
+- **日志页与仪表板解耦（全前端千行 `.tsx` 组件彻底清零）**：
+  - 将 `web/app/(main)/logs/page.tsx` 由 1,009 行精简至 298 行，拆出 `LogsFilterBar.tsx`、`LogsTable.tsx` 与 `LogDetailDrawer.tsx` 三个无状态组件，完整保留防抖筛选、账号回填诊断与 60 秒心跳守卫。
+  - 将 `web/app/(main)/dashboard/page.tsx` 由 1,165 行精简至 315 行，拆出多分组并发请求合并加载器（`dashboard-loaders.ts`）与 4 个无状态区块组件（`DashboardKpiCards.tsx`、`DashboardMiddleSection.tsx`、`DashboardCreditsFlowSection.tsx`、`DashboardHealthSnapshot.tsx`），保持 Recharts 图表 `next/dynamic` 按需拆包与全量前端回归测试通过。
+
 ## v1.1.6 — 核心模块架构重构：面板路由拆分为声明式域模块与账号页组件化瘦身（2026-12-09）
 
 ### 改进
