@@ -7,6 +7,30 @@
 - **v1.0.0** 起作为 **qoder2api** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.107`；下方保留历史内核演进记录以供追溯。
 
+## v1.1.5 — 全仓深度 Review 修复：路由/积分/安全/热更新加固、日志增量解析与 WebUI 首屏瘦身（2026-12-09）
+
+### 安全
+
+- **Webhook SSRF 拦截、脱敏与容灾加固**：`qoder_net_policy.py` 新增非规范 IP 字面量（`127.1` / `0x7f000001` / 十进制 / 八进制）与内网/反射域名拦截；`qoder_webhooks.py` 在 `use_proxy=True` 下同样执行 DNS 校验拦截私网与元数据地址（为公网域名放行 Clash Fake-IP），补齐 Discord `/slack`、Bark `/push` 与裸 query token 脱敏，非 2xx 错误不再回显原始响应体，并为 `/api/settings/webhooks/test` 接入每 IP 限流与多 IP 候选项回退。
+- **DPAPI 加密防降级与导入预言机封堵**：`qoder_accounts.py` 跟踪 `_encrypted_on_disk`，已加密账号后续自动 `save()` 保持密文不再静默降级为明文，HTTP 导入拒绝 `dpapi:v1:` 密文串；`qoder_sign.py` 解密传入 `CRYPTPROTECT_UI_FORBIDDEN` 并在 `finally` 中清零内存缓冲区。
+- **网关与安装器纵深加固**：`POST /panel/password` 接入登录限流槽防 PBKDF2 DoS；`GET /api/system/check-update?force=1` 补齐同源 CSRF 校验；API 与静态响应附加 `X-Content-Type-Options: nosniff` / `X-Frame-Options: DENY`；LAN 未鉴权 `GET /health` 自动脱敏；`qoder_updater.py` 收紧受信任下载主机白名单；`qoder2apiSetup.cs` 补齐 NTFS reparse point 守卫及自定义目录 / `accounts` / `logs` 的 Windows NTFS ACL 收紧。
+
+### 修复
+
+- **路由、临期积分、保活与签到正确性**：
+  - `qoder_proxy.py` 的 `open_upstream()` 预探测改用无副作用 `POOL.representative()`，彻底消除偶数账号池游标每次 `+2` 饿死半数账号的问题；并发闸门触发 `TrafficGuardRejected` 时自动切换下一健康号，Web 工具与 Playground 统一返回 `429 + Retry-After`。
+  - `qoder_accounts.py` 的 `expiring_credit_summary()` 优先消费规范化 `composition`（避免与旧 `packages` 双计）、保留模型作用域并动态计算 `expires_at - now` 剔除已过期包；`qoder_routing.py` 在显式配置 `round-robin` 时不再被残留 `expiring_window_days` 静默劫持。
+  - Prompt Cache 保活 `_keepalive_send()` 复用原 `session_id`（修复 `QD_SESSION_CACHE=memory/redis` 下失效问题）；`run_batch_checkin()` 补齐 `failed_count` / `failed` 上报；`note_risk()` 冷却主体精确到单账号；低余额告警加入滞回死区防抖；`UpstreamHTTPPool` 不再对延迟断开的非幂等 `POST` 静默重放；流式断开补齐 `_abort_upstream()` 安全中断。
+- **桌面热更新与前端交互修复**：
+  - `SystemUpdateCard.tsx` 重构为 Ref 轮询、消除重连失败假阳性与超时卡死并修复 `lookup_failed` 横幅；后端新增安装器守望线程自动解锁 409、升级时备份清理已删旧文件与旧版 `QoderManager.exe`/快捷方式、`qoder2apiSetup.cs` 改为先原子落盘终态状态再启动新进程。
+  - 修复 `WebhookAlertsPanel` 刷新投递记录清空表单、`RoutingStrategyCard` 忽略切区与加载失败允许空覆盖、`accounts/page.tsx` 切区锁死 `creditsBusy` 与全部 4 条 ESLint 警告、`use-debounce` 误复位页码、`AgentTracePanel` 耗时占比与 `ChangelogPanel` 重复请求及重名版本标题。
+
+### 改进
+
+- **用量流水轮转与增量解析**：`logs/usage/usage.jsonl` 新增自动体积轮转（默认 20 MB、保留 6 份，支持 `QD_USAGE_ROTATE_MB` / `QD_USAGE_ROTATE_KEEP`），面板改用字节偏移增量追加解析并自动合并历史归档。
+- **WebUI 大幅瘦身与首屏加速**：清理 8 个遗留 WorkBuddy API 对象、90 个死类型及 4 组旧库，统一 12 个 UI 组件到单包 `radix-ui`；对 `recharts` 图表与 10 个重型弹窗实施 `next/dynamic` 按需拆包，`/stats` 首屏 JS 降至 `272 kB`（-111 kB）、`/dashboard` 降至 `271 kB`（-109 kB）、`/accounts` 降至 `296 kB`（-21 kB）。
+- **发版工具链与 CI 门禁升级**：新增统一发版脚本 `scripts/bump_version.py`；修复 Windows CI 偶发/本地测试缺陷；升级 `Dockerfile`（`python:3.12-alpine` / `node:22-alpine` / `REQUIRE_UMID`）、AST 全量模块扫描及 `release.yml` / `docker-publish.yml` 前置测试与最小权限发布门禁；同步翻新全套文档并清理旧草稿。
+
 ## v1.1.4 — 移除冗余的「智能体一键配置」页面与后端模块，精简控制台导航（2026-12-09）
 
 ### 改进
