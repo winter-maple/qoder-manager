@@ -791,16 +791,58 @@ _CONTEXT_LIMIT_MARKERS = (
     "content too large",
 )
 
+# 对齐 qodercli 1.1.109：业务码 140-149 / MODEL_PAID_CONFIRM_REQUIRED 表示需要
+# 客户端确认扣减 Credits（并在重试请求附带 Cosy-Paid-Confirmed: true）；
+# 80411 为输入超长、80412 为附件（图片/文档）过多，均属确定性请求错误。
+_PAID_CONFIRM_CODE_RE = re.compile(r'"code"\s*:\s*"?14[0-9](?:"|(?=[,}\s]|$))')
+_CODE_80411_RE = re.compile(r'"code"\s*:\s*"?80411(?:"|(?=[,}\s]|$))')
+_CODE_80412_RE = re.compile(r'"code"\s*:\s*"?80412(?:"|(?=[,}\s]|$))')
+
+
+def _is_paid_confirm_required(detail):
+    """判断上游错误是否为付费确认门控（qodercli 1.1.109: code 140-149 / MODEL_PAID_CONFIRM_REQUIRED）。"""
+    s = str(detail or "").replace("\\", "")
+    if not s:
+        return False
+    if "MODEL_PAID_CONFIRM_REQUIRED" in s:
+        return True
+    return bool(_PAID_CONFIRM_CODE_RE.search(s))
+
+
+def auto_confirm_paid_enabled():
+    """收到 140-149 / MODEL_PAID_CONFIRM_REQUIRED 时是否自动带 Cosy-Paid-Confirmed: true 重试一次。
+
+    无头反代场景下 OpenAI/Anthropic 客户端无法响应交互式确认提示，故默认开启；
+    设 QD_COSY_AUTO_CONFIRM_PAID=0/off/false 可关闭并直接返回友好错误。
+    """
+    raw = str(os.environ.get("QD_COSY_AUTO_CONFIRM_PAID", "1") or "").strip().lower()
+    return raw not in ("0", "off", "false", "no", "disable", "disabled")
+
 
 def _is_context_limit_fault(code, detail):
-    """判断上游 4xx 错误是否为确定性的上下文/输入长度超限（对齐 qodercli 1.1.107）。"""
+    """判断上游 4xx 错误是否为确定性的上下文/输入长度超限（对齐 qodercli 1.1.107/1.1.109）。"""
     code_i = _to_int_status(code)
     if code_i in (401, 403, 429) or code_i < 400 or code_i >= 500:
         return False
-    low = str(detail or "").lower()
+    raw = str(detail or "").replace("\\", "")
+    low = raw.lower()
     if not low:
         return False
+    if _CODE_80411_RE.search(raw):
+        return True
     return any(m in low for m in _CONTEXT_LIMIT_MARKERS)
+
+
+def _is_attachment_limit_fault(code, detail):
+    """判断上游 4xx 错误是否为附件（图片/文档）数量超限（对齐 qodercli 1.1.109 80412）。"""
+    code_i = _to_int_status(code)
+    if code_i in (401, 403, 429) or code_i < 400 or code_i >= 500:
+        return False
+    raw = str(detail or "").replace("\\", "")
+    low = raw.lower()
+    if not low:
+        return False
+    return bool(_CODE_80412_RE.search(raw) or "too many images or documents" in low)
 
 
 def _is_upstream_model_rejection(code, detail):
@@ -825,9 +867,10 @@ _MODEL_REJECTION_DETAIL = '{"code":"provider_error","message":"Cannot find model
 
 
 def _is_request_fault(code, detail):
-    """请求自身的确定性错误（413 出站超限/参数非法/上下文超限/内容审核）：换号不改变结果。"""
+    """请求自身的确定性错误（413 出站超限/参数非法/上下文超限/附件过多/内容审核）：换号不改变结果。"""
     return (code == 413 or _is_upstream_model_rejection(code, detail)
             or _is_context_limit_fault(code, detail)
+            or _is_attachment_limit_fault(code, detail)
             or any(m in (detail or "") for m in _REQUEST_FAULT_MARKERS))
 
 
@@ -1172,6 +1215,7 @@ def env_report():
         "cosy_native_umid": _umid_st["mode"],
         "cosy_native_umid_active": _umid_st["active"],
         "cosy_native_umid_source": _umid_st["source"],
+        "cosy_auto_confirm_paid": auto_confirm_paid_enabled(),
         "passthrough_params": _passthrough_params_enabled(),
         "intl_gateway": (qoder_accounts.REALM_CONFIGS.get("intl") or {}).get("gateway", ""),
         "machine_salt_active": bool(qoder_fingerprint.get_install_salt()),
@@ -1320,6 +1364,12 @@ def friendly_upstream_error(code, detail):
     if "upstream stream read failed" in detail or "upstream stream idle timeout" in detail:
         return ("上游流读取失败，本轮未完成；网关未自动重放已建立的请求。",
                 "upstream_stream_error")
+    # 对齐 qodercli 1.1.109：模型需要付费确认（140-149 / MODEL_PAID_CONFIRM_REQUIRED）
+    if _is_paid_confirm_required(detail):
+        return ("当前模型需要确认使用 Credits 继续扣费（140-149 / MODEL_PAID_CONFIRM_REQUIRED）；"
+                "若关闭了自动确认（QD_COSY_AUTO_CONFIRM_PAID=0），请开启自动确认或切换其他模型。"
+                "上游详情：%s" % (_safe[:200] or "(无详情)"),
+                "paid_confirm_required")
     # issue #87：排队（fast 模式在这里统一给出中文原因，所有入口共用）
     if ("10605" in detail or "isQueued" in detail
             or "RESOURCE_LIMIT" in detail) and _to_int_status(code) in (403, 503):
@@ -1377,12 +1427,18 @@ def friendly_upstream_error(code, detail):
                 "工具定义或粘贴的代码/文本）后重试。上游详情：%s"
                 % detail[:300],
                 "content_policy_rejected")
-    # 1b) 上游上下文/输入长度超限（对齐 qodercli 1.1.107 prompt_too_long：确定性拒绝）
+    # 1b) 上游上下文/输入长度超限（对齐 qodercli 1.1.107/1.1.109 prompt_too_long / 80411：确定性拒绝）
     if _is_context_limit_fault(code_i, detail):
         return ("输入超过模型上下文窗口限制 (HTTP %s)：请缩短输入、压缩历史或切换更大上下文窗口后重试。"
                 "这不是账号或 Key 故障；网关未自动重试或冷却账号。上游详情：%s"
                 % (code_i, _safe[:300] or "(无详情)"),
                 "context_length_exceeded")
+    # 1c) 上游附件数量超限（对齐 qodercli 1.1.109 80412：确定性拒绝）
+    if _is_attachment_limit_fault(code_i, detail):
+        return ("单次请求携带的图片或文档附件过多 (HTTP %s / 80412)：请减少附件数量后重试。"
+                "这不是账号或 Key 故障；网关未自动重试或冷却账号。上游详情：%s"
+                % (code_i, _safe[:300] or "(无详情)"),
+                "too_many_attachments")
     if _is_first_token_timeout(detail):
         return ("上游首字/推理超时 (HTTP %s)：本次未拿到可用响应；不代表 Key 或额度失效。"
                 "网关不再针对该超时重复请求同一账号。上游详情：%s" % (code_i, _safe[:200]),
@@ -1471,9 +1527,11 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
         return
     status_int = _to_int_status(getattr(exc, "status", 502))
     detail = getattr(exc, "detail", "") or ""
-    # 请求形态（模型拒识 / 上下文超限）或图片转换失败均不是账号健康信号。
+    # 请求形态（模型拒识 / 上下文超限 / 附件超限 / 付费确认）或图片转换失败均不是账号健康信号。
     if (_is_upstream_model_rejection(status_int, detail)
             or _is_context_limit_fault(status_int, detail)
+            or _is_attachment_limit_fault(status_int, detail)
+            or _is_paid_confirm_required(detail)
             or _is_image_conversion_timeout(detail)):
         return
     # issue #71：排队**不是账号问题**——必须在解绑会话/冷却之前短路，
@@ -1884,6 +1942,19 @@ def _take_image_retry(usage_ctx):
     return True
 
 
+def _take_paid_confirm_retry(usage_ctx):
+    """One shared paid-confirmation retry across HTTP and SSE (qodercli 1.1.109)."""
+    if not auto_confirm_paid_enabled():
+        return False
+    if not isinstance(usage_ctx, dict):
+        return True
+    if int(usage_ctx.get("_paid_confirm_retries") or 0) >= 1:
+        return False
+    usage_ctx["_paid_confirm_retries"] = 1
+    usage_ctx["_paid_confirmed"] = True
+    return True
+
+
 def should_retry_envelope(exc, emitted_bytes, attempt, usage_ctx=None):
     if isinstance(exc, UpstreamStreamError):
         return False  # A broken established stream must not trigger a paid replay.
@@ -1900,9 +1971,15 @@ def should_retry_envelope(exc, emitted_bytes, attempt, usage_ctx=None):
         return False
     if emitted_bytes:
         return False
-    if _is_upstream_model_rejection(getattr(exc, "status", 502), getattr(exc, "detail", "")):
+    status_int = _to_int_status(getattr(exc, "status", 502))
+    detail = getattr(exc, "detail", "") or ""
+    if (_is_upstream_model_rejection(status_int, detail)
+            or _is_context_limit_fault(status_int, detail)
+            or _is_attachment_limit_fault(status_int, detail)):
         return False
-    if _is_image_conversion_timeout(getattr(exc, "detail", "")):
+    if _is_paid_confirm_required(detail):
+        return _take_paid_confirm_retry(usage_ctx)
+    if _is_image_conversion_timeout(detail):
         # Only one reopen before output; do not multiply slow conversions by pool size.
         return attempt < min(1, _px("TRANSIENT_MAX_RETRIES", TRANSIENT_MAX_RETRIES)) and _take_image_retry(usage_ctx)
     _q = _envelope_queue_wait(exc)
@@ -1912,8 +1989,6 @@ def should_retry_envelope(exc, emitted_bytes, attempt, usage_ctx=None):
                 and attempt < max(_px("QUEUE_MAX_ROUNDS", QUEUE_MAX_ROUNDS), _px("TRANSIENT_MAX_RETRIES", TRANSIENT_MAX_RETRIES)))
     if attempt >= _px("TRANSIENT_MAX_RETRIES", TRANSIENT_MAX_RETRIES):
         return False
-    status_int = _to_int_status(getattr(exc, "status", 502))
-    detail = getattr(exc, "detail", "") or ""
     # 401/403 (含 10605 排队被拒) 与 429 在未吐出字节前均允许通过 reopen 换号重试
     if status_int in (401, 403, 429):
         return True

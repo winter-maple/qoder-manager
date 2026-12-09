@@ -923,4 +923,11 @@ def model_entry(mid, meta, realm=None):
         item["icon"] = meta.get("icon")
     if meta.get("credits"):
         item["credits"] = meta["credits"]
+    # 对齐 qodercli 1.1.109：透传模型即将下线标记（tags=["retiring"] + retire_at）
+    raw_tags = meta.get("tags") if isinstance(meta.get("tags"), list) else []
+    if any(str(t).strip().lower() == "retiring" for t in raw_tags):
+        item["retiring"] = True
+    retire_at = str(meta.get("retire_at") or "").strip()
+    if retire_at:
+        item["retire_at"] = retire_at
     return item

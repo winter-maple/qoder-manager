@@ -279,6 +279,9 @@ export interface CatalogModel {
   disabled_reason?: string;
   /** 是否已被本机 banned_models 封禁 */
   banned?: boolean;
+  /** 官方标记即将下线（qodercli 1.1.109 tags=["retiring"] + retire_at） */
+  retiring?: boolean;
+  retire_at?: string | null;
   supports_reasoning?: boolean;
   supports_tool_call?: boolean;
   /** 纯推理模型（不产出正文，只出思维链） */

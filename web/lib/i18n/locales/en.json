@@ -940,7 +940,8 @@
     "sourceNone": "No model data source available",
     "badgeDisabled": "Disabled",
     "badgeFreeLimited": "Free (limited)",
-    "badgeBanned": "Blocked"
+    "badgeBanned": "Blocked",
+    "badgeRetiring": "Retiring soon"
   },
   "playground": {
     "title": "Playground",

@@ -913,7 +913,8 @@
     "sourceNone": "利用可能なモデルデータソースがありません",
     "badgeDisabled": "無効",
     "badgeFreeLimited": "期間限定無料",
-    "badgeBanned": "ブロック済み"
+    "badgeBanned": "ブロック済み",
+    "badgeRetiring": "まもなく終了"
   },
   "playground": {
     "title": "チャットテスト環境",

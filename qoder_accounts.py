@@ -431,7 +431,7 @@ REALM_CONFIGS = {
         "vpc_instance": (_VPC_CN or {}).get("instance", ""),
         "client_id": "1c5e33e1-364d-4ce6-b02c-acaa81274a5c",
         "redirect_uri": "qoder-work-cn://",
-        "ua": "QoderWork/1.1.107",
+        "ua": "QoderWork/1.1.109",
         # has_checkin 只是"历史上该区域曾开放 sash 签到"的提示位，**不再作为
         # 门控**：能力改为运行时探测（见 Account.checkin_capability）。官方把
         # 每日领取活动搬到 campaign 平台后，任何区域都可能新增/下线接口。
@@ -458,7 +458,7 @@ REALM_CONFIGS = {
         "client_id": "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
         "redirect_uri": "qoder://aicoding.aicoding-agent/login-success",
         "domain": "qoder.com",
-        "ua": "Qoder/1.1.107",
+        "ua": "Qoder/1.1.109",
         # 国际版目前 /sash/api/v1/me/daily-check-in/* 返回 404（实测），但活动
         # 页面同样挂着"每日领取 100 Credits"。该字段仅作提示，门控靠运行时探测。
         "has_checkin": False,

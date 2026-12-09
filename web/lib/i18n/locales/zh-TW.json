@@ -913,7 +913,8 @@
     "sourceNone": "暫無可用的模型資料來源",
     "badgeDisabled": "已停用",
     "badgeFreeLimited": "限時免費",
-    "badgeBanned": "已封禁"
+    "badgeBanned": "已封禁",
+    "badgeRetiring": "即將下線"
   },
   "playground": {
     "title": "聊天測試台",

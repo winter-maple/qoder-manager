@@ -784,6 +784,11 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
             credits_str = "free"
 
         raw_tags = raw_meta.get("tags") if isinstance(raw_meta.get("tags"), list) else []
+        is_retiring = bool(
+            entry.get("retiring")
+            or any(str(t).strip().lower() == "retiring" for t in raw_tags)
+        )
+        retire_at = str(entry.get("retire_at") or raw_meta.get("retire_at") or "").strip() or None
         has_free_flag = bool(
             entry.get("is_free")
             or raw_meta.get("free")
@@ -797,6 +802,8 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
             tags.append("badge:限时免费")
         if off_peak_now and off_peak and off_peak.get("badge"):
             tags.append("badge:%s" % off_peak["badge"])
+        if is_retiring:
+            tags.append("retiring")
         if is_banned:
             tags.append("badge:已封禁")
         if not enabled or disabled_reason or raw_meta.get("disabled"):
@@ -838,6 +845,8 @@ def _build_model_catalog(px, ui_realm="cn", force=False):
             "enabled": enabled,
             "disabled_reason": disabled_reason,
             "banned": is_banned,
+            "retiring": is_retiring,
+            "retire_at": retire_at,
             "reasoning_can_disable": can_disable,
             "supports_reasoning": bool(efforts or entry.get("supports_reasoning")),
             "supports_tool_call": bool(entry.get("supports_tool_calls", True)),

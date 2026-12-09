@@ -553,6 +553,18 @@ export default function ModelsPage() {
                                 </Badge>
                               );
                             }
+                            if (tag === 'retiring') {
+                              return (
+                                <Badge
+                                  key={tag}
+                                  variant="secondary"
+                                  title={m.retire_at || undefined}
+                                  className="rounded-md bg-amber-500/15 text-[10px] text-amber-700 dark:text-amber-400"
+                                >
+                                  {t('models.badgeRetiring')}
+                                </Badge>
+                              );
+                            }
                             const rawLabel = tag.startsWith('badge:') ? tag.slice(6) : tag;
                             if (!rawLabel) return null;
                             const isBan = rawLabel === '已封禁';

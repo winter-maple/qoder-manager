@@ -29,19 +29,20 @@ declare_suite(__file__, [
 ])
 
 
-# ================================================================ 1) 1.1.107 baseline & pins
-print("[1] qodercli 1.1.107 version baseline, UA headers & UMID/Dockerfile pin")
-check("DEFAULT_COSY_VERSION is 1.1.107", S.DEFAULT_COSY_VERSION == "1.1.107", S.DEFAULT_COSY_VERSION)
-check("REALM_CONFIGS UAs aligned to 1.1.107",
-      A.REALM_CONFIGS["intl"]["ua"] == "Qoder/1.1.107"
-      and A.REALM_CONFIGS["cn"]["ua"] == "QoderWork/1.1.107",
+# ================================================================ 1) >= 1.1.107 baseline & pins
+print("[1] qodercli >= 1.1.107 version baseline, UA headers & UMID/Dockerfile pin")
+check("DEFAULT_COSY_VERSION is >= 1.1.107",
+      S._parse_semver(S.DEFAULT_COSY_VERSION) >= (1, 1, 107), S.DEFAULT_COSY_VERSION)
+check("REALM_CONFIGS UAs aligned to DEFAULT_COSY_VERSION",
+      A.REALM_CONFIGS["intl"]["ua"] == "Qoder/%s" % S.DEFAULT_COSY_VERSION
+      and A.REALM_CONFIGS["cn"]["ua"] == "QoderWork/%s" % S.DEFAULT_COSY_VERSION,
       (A.REALM_CONFIGS["intl"]["ua"], A.REALM_CONFIGS["cn"]["ua"]))
-check("PINNED_QODERCLI_VERSION is 1.1.107",
-      UMID.PINNED_QODERCLI_VERSION == "1.1.107", UMID.PINNED_QODERCLI_VERSION)
+check("PINNED_QODERCLI_VERSION matches DEFAULT_COSY_VERSION",
+      UMID.PINNED_QODERCLI_VERSION == S.DEFAULT_COSY_VERSION, UMID.PINNED_QODERCLI_VERSION)
 _docker = open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8").read()
-check("Dockerfile ARG QODERCLI_VERSION is 1.1.107",
-      "ARG QODERCLI_VERSION=1.1.107" in _docker)
-for _prof in ("1.1.107", "cli1107"):
+check("Dockerfile ARG QODERCLI_VERSION matches DEFAULT_COSY_VERSION",
+      ("ARG QODERCLI_VERSION=%s" % S.DEFAULT_COSY_VERSION) in _docker)
+for _prof in ("1.1.107", "cli1107", "1.1.109", "cli1109"):
     with mock.patch.dict(os.environ, {"QD_COSY_CLI_PROFILE": _prof}, clear=False):
         check("QD_COSY_CLI_PROFILE=%s resolves to modern" % _prof,
               S.cosy_cli_profile() == "modern", S.cosy_cli_profile())

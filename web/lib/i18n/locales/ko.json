@@ -913,7 +913,8 @@
     "sourceNone": "사용 가능한 모델 데이터 출처가 없습니다",
     "badgeDisabled": "비활성화됨",
     "badgeFreeLimited": "한시적 무료",
-    "badgeBanned": "차단됨"
+    "badgeBanned": "차단됨",
+    "badgeRetiring": "곧 종료"
   },
   "playground": {
     "title": "채팅 테스트 환경",

@@ -66,6 +66,12 @@ def _is_first_token_timeout(*args, **kwargs):
 def _is_image_conversion_timeout(*args, **kwargs):
     return _p()._is_image_conversion_timeout(*args, **kwargs)
 
+def _is_paid_confirm_required(*args, **kwargs):
+    return _p()._is_paid_confirm_required(*args, **kwargs)
+
+def _take_paid_confirm_retry(*args, **kwargs):
+    return _p()._take_paid_confirm_retry(*args, **kwargs)
+
 def _is_request_fault(*args, **kwargs):
     return _p()._is_request_fault(*args, **kwargs)
 
@@ -769,11 +775,14 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
             last_exc = None
             detail = ""
             tries = 0                 # 瞬时故障重试计数（1s/2s 退避）
+            paid_confirmed = bool(usage_ctx.get("_paid_confirmed"))
             while True:
                 try:
                     sess = _get_cosy_session(account)
                     headers = sess.headers(encoded, raw_url, model_key=model_key,
                                            sse=True)
+                    if paid_confirmed or usage_ctx.get("_paid_confirmed"):
+                        headers["Cosy-Paid-Confirmed"] = "true"
                     _dns_t = (_p()._HOST_DNS_TIMEOUT
                               if (host_i + 1 < len(hosts) and _p()._HOST_DNS_TIMEOUT > 0.0)
                               else None)
@@ -865,6 +874,16 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                         # 抖动 0~2s：多客户端同时被唤醒会一起打同一队列
                         time.sleep(qwait + 1 + random.uniform(0, _p().QUEUE_WAIT_JITTER_SECS))
                         continue
+                    # 对齐 qodercli 1.1.109：上游要求付费确认（140-149 / MODEL_PAID_CONFIRM_REQUIRED）
+                    # 无头反代默认自动带 Cosy-Paid-Confirmed: true 同账号立即重试 1 次（不冷却账号）
+                    if _is_paid_confirm_required(detail):
+                        if not paid_confirmed and _take_paid_confirm_retry(usage_ctx):
+                            paid_confirmed = True
+                            log("upstream requested paid confirmation (140-149) on '%s' model '%s' - "
+                                "retrying once with Cosy-Paid-Confirmed: true"
+                                % (account.uid[:8], model), level="WARN", tag="chat")
+                            continue
+                        break
                     # 429/401/403 与客户端参数错：立即进入分类，不重试
                     if exc.code in (429, 401, 403):
                         break
@@ -981,6 +1000,12 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
             detail = getattr(exc, "qoder_detail", "") or ""
         # ---- 错误分类（与原有轮换语义一致） ----
         if isinstance(exc, urllib.error.HTTPError):
+            if _is_paid_confirm_required(detail):
+                _trace_attempt("paid_confirm_required", status=exc.code, reason=detail[:80], host_url=raw_url, retry_n=tries)
+                log("paid confirmation required (HTTP %s) on '%s' model '%s': "
+                    "no account rotation/cooldown"
+                    % (exc.code, account.uid[:8], model), level="WARN", tag="chat")
+                raise exc
             if _is_image_conversion_timeout(detail):
                 log("image conversion timeout exhausted: no account rotation/cooldown",
                     level="WARN", tag="image")

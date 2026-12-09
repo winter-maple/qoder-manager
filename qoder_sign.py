@@ -586,7 +586,7 @@ def rsa_pkcs1v15_encrypt(plain: bytes, n: int = None, e: int = None) -> bytes:
 # ---------------------------------------------------------------------------
 # COSY 会话与签名
 # ---------------------------------------------------------------------------
-DEFAULT_COSY_VERSION = "1.1.107"
+DEFAULT_COSY_VERSION = "1.1.109"
 _SEMVER_RE = None
 
 
@@ -753,7 +753,7 @@ COSY_USER_AGENT = (os.environ.get("QD_COSY_UA") or "undici").strip() or "undici"
 COSY_CLIENT_TYPE = (os.environ.get("QD_COSY_CLIENTTYPE") or "5").strip() or "5"
 _ENV_ON = frozenset(("1", "on", "true", "yes", "enable", "enabled"))
 _ENV_OFF = frozenset(("0", "off", "false", "no", "disable", "disabled"))
-_MODERN_PROFILE_VALS = frozenset(("modern", "1.1.104", "1.1.106", "1.1.107", "cli1104", "cli1106", "cli1107", "bun", "v2", "1", "on", "true"))
+_MODERN_PROFILE_VALS = frozenset(("modern", "1.1.104", "1.1.106", "1.1.107", "1.1.108", "1.1.109", "cli1104", "cli1106", "cli1107", "cli1108", "cli1109", "bun", "v2", "1", "on", "true"))
 _LEGACY_PROFILE_VALS = frozenset(("legacy", "1.1.75", "v1", "0", "off", "false", "no", "disable", "disabled"))
 _INTL_REGION_HOSTS = {
     "api1.qoder.sh": "1",
@@ -770,7 +770,7 @@ _NATIVE_UMID_MULTI_WARNED = set()
 
 
 def cosy_cli_profile():
-    """解析 COSY 协议头档位：默认 'modern'（对齐 qodercli 1.1.107），QD_COSY_CLI_PROFILE=legacy 回退旧基线。"""
+    """解析 COSY 协议头档位：默认 'modern'（对齐 qodercli 1.1.109），QD_COSY_CLI_PROFILE=legacy 回退旧基线。"""
     raw = str(os.environ.get("QD_COSY_CLI_PROFILE") or "").strip().lower()
     if raw in _LEGACY_PROFILE_VALS:
         return "legacy"
