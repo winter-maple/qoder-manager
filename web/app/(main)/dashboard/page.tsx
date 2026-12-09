@@ -81,7 +81,7 @@ export default function DashboardPage() {
     credits: () => loadGroupCredits(),
   }, [realm]);
 
-  const [flowDays, setFlowDays] = useState('7');
+  const [flowDays, setFlowDays] = useState('1');
   const [flowChart, setFlowChart] = useState<CreditsChartType>('bar');
   const [dailyGroup, setDailyGroup] = useState(false);
 
@@ -97,7 +97,7 @@ export default function DashboardPage() {
   };
 
   const flowState = useAsyncAll({
-    flow: () => statsApi.creditsFlow(Number(flowDays) || 7, realm),
+    flow: () => statsApi.creditsFlow(Number(flowDays) || 1, realm),
   }, [realm, flowDays]);
 
   const rawFlow = flowState.values.flow;

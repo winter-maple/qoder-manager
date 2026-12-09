@@ -22,6 +22,7 @@ import {LogsSkeleton, LogsTable} from '@/components/common/logs/LogsTable';
 import {LogDetailDrawer} from '@/components/common/logs/LogDetailDrawer';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
+import {todayKeyLocal} from '@/lib/usage-chart';
 import {Button} from '@/components/ui/button';
 import {useT} from '@/lib/i18n/provider';
 
@@ -68,19 +69,24 @@ export default function LogsPage() {
     reload: reloadLogs,
   } = useAsyncAll(
     {
-      logs: () =>
-        logApi.list({
+      logs: () => {
+        const isToday = days === 'today';
+        const today = isToday ? todayKeyLocal() : undefined;
+        return logApi.list({
           page,
           size: PAGE_SIZE,
           key_id: keyId === 'all' ? undefined : keyId,
           model: modelQ || undefined,
           status: status === 'all' ? undefined : status,
           ip: ipQ || undefined,
-          days: Number(days) || undefined,
+          days: isToday ? undefined : (Number(days) || undefined),
+          start: today,
+          end: today,
           realm,
           account: account === 'all' ? undefined : account,
           trace: traceFilter === 'all' ? undefined : traceFilter,
-        }),
+        });
+      },
     },
     [realm],
     [page, days, keyId, status, modelQ, ipQ, account, traceFilter],

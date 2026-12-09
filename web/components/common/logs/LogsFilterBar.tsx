@@ -14,8 +14,8 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 
-/** 默认时间范围（天），供筛选初始态与重置判断共用 */
-export const DEFAULT_DAYS = '7';
+/** 默认时间范围（今日），供筛选初始态与重置判断共用 */
+export const DEFAULT_DAYS = 'today';
 
 /** 「账号」筛选里「未采集」的字面量值；「全部账号」沿用 `all` */
 export const ACCOUNT_NONE = 'none';
@@ -113,6 +113,7 @@ export function LogsFilterBar({
           <Select value={days} onValueChange={onDaysChange}>
             <SelectTrigger className="bg-background" aria-label={t('logs.filterRange')}><SelectValue /></SelectTrigger>
             <SelectContent>
+              <SelectItem value="today">{t('stats.today')}</SelectItem>
               <SelectItem value="1">{t('logs.last24h')}</SelectItem>
               <SelectItem value="7">{t('stats.last7')}</SelectItem>
               <SelectItem value="30">{t('stats.last30')}</SelectItem>
