@@ -5,7 +5,21 @@
 ## 版本号规则
 
 - **v1.0.0** 起作为 **qoder2api** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
-- 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.107`；下方保留历史内核演进记录以供追溯。
+- 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.109`；下方保留历史内核演进记录以供追溯。
+
+## v1.1.11 — 协议与目录全面对齐官方 `qodercli 1.1.109`（2026-12-09）
+
+### 新特性与改进
+
+- **付费确认协议（`140~149` / `MODEL_PAID_CONFIRM_REQUIRED` + `Cosy-Paid-Confirmed: true`）**：
+  - 识别官方 `qodercli 1.1.109` 新增的 Credits 付费确认业务码（`140~149` 及 `MODEL_PAID_CONFIRM_REQUIRED`，覆盖 HTTP 响应层与 SSE 信封层），绝不误冷却账号或解绑会话亲和。
+  - 无头反代场景默认自动附带 `Cosy-Paid-Confirmed: true` 原账号限时重试 1 次，可通过环境变量 `QD_COSY_AUTO_CONFIRM_PAID=0` 关闭（并在 `/health` `env.cosy_auto_confirm_paid` 暴露状态）。
+- **确定性请求错误分类补齐**：
+  - 新增官方错误码 `80411`（输入超长 → `context_length_exceeded`）与 `80412`（图片/文档附件过多 → `too_many_attachments`），直接透传友好提示，不重试、不轮换或冷却账号池。
+- **基线版本统一升级至 `1.1.109`**：
+  - 同步升级 `DEFAULT_COSY_VERSION`、`Qoder/1.1.109` / `QoderWork/1.1.109` UA、`PINNED_QODERCLI_VERSION`、`Dockerfile ARG QODERCLI_VERSION` 及 `1.1.108`/`1.1.109`/`cli1108`/`cli1109` 协议档位别名。
+- **模型目录透传「即将下线」提醒**：
+  - 透传官方目录中的 `tags: ["retiring"]` 与 `retire_at`，在 Web 控制台模型中心展示琥珀色「即将下线」徽章（5 语言同步）；新增 `tests/_test_qodercli_1109_alignment.py`（29 项检查），全部 170 个 Python 回归套件（5,248 项检查）全绿通过。
 
 ## v1.1.10 — 全站时间范围选择器默认统一为「今日」（2026-12-09）
 
