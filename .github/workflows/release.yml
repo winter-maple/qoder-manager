@@ -419,12 +419,14 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           REL_TAG: ${{ needs.release-windows.outputs.tag }}
           ZIP_NAME: ${{ needs.release-windows.outputs.zip_name }}
           UPDATE_TAR_NAME: ${{ needs.release-windows.outputs.update_tar_name }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $repo = [string]$env:GH_REPO
           $tag = [string]$env:REL_TAG
           $zipPath = Join-Path "dist" ([string]$env:ZIP_NAME)
           $setupPath = Join-Path "dist" "qoder2apiSetup.exe"
@@ -435,15 +437,15 @@ jobs:
           $env:UPDATE_TAR_PATH = $updateTarPath
 
           $exists = $false
-          gh release view $tag *> $null
+          gh release view $tag --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) { $exists = $true }
 
           if ($exists) {
-            gh release edit $tag --title "qoder2api $tag" --notes-file $notesPath
+            gh release edit $tag --repo $repo --title "qoder2api $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release upload $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --clobber
+            gh release upload $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --repo $repo --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --title "qoder2api $tag" --notes-file $notesPath
+            gh release create $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --repo $repo --title "qoder2api $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

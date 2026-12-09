@@ -522,6 +522,8 @@ check("release.yml gates on tsc/eslint/Python tests, uses least-privilege publis
       and "npx eslint ." in _rel_yml
       and "tests/run_all.py" in _rel_yml
       and "publish-release:" in _rel_yml
+      and "--repo $repo" in _rel_yml
+      and "GH_REPO: ${{ github.repository }}" in _rel_yml
       and "concurrency:" in _rel_yml
       and "actions/checkout@v7" in _rel_yml)
 
