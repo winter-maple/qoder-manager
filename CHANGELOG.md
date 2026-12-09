@@ -7,6 +7,21 @@
 - **v1.0.0** 起作为 **qoder2api** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.107`；下方保留历史内核演进记录以供追溯。
 
+## v1.1.6 — 核心模块架构重构：面板路由拆分为声明式域模块与账号页组件化瘦身（2026-12-09）
+
+### 改进
+
+- **后端面板兼容层模块化拆分（`qoder_wb_compat.py`）**：
+  - 将原先 2,510 行 / 914 分支的 `_handle_api_inner()` 巨型路由分发函数重构为声明式精确路由表 + 有序正则路由表（内置启动期重复路由自检），门面文件由 6,086 行精简至 785 行并完整保留外部导出符号兼容。
+  - 按业务领域拆出三个扁平子模块：`qoder_wb_accounts.py`（账号/积分/顺序/OAuth/风控/冷却/批量签到/任务）、`qoder_wb_telemetry.py`（实时并发追踪、`usage.jsonl` 增量缓存、热力图、统计日志、模型目录与 Playground 流式）与 `qoder_wb_admin.py`（认证会话、上游分组、API 密钥、系统配置/定价/代理/Webhook/路由与更新器）；同步补齐 `Dockerfile` 复制清单与 `docs/development.md` 模块说明。
+- **前端账号管理页组件化瘦身（`accounts/page.tsx`）**：
+  - 将 `web/app/(main)/accounts/page.tsx` 由 2,259 行（27 个 `useState`、12 个 `useEffect`、8 个内联 `render*` 渲染函数）重构为 541 行页面编排壳（7 个 `useState`、1 个 `useEffect`），8 个独立弹窗状态收敛为单一判别联合 `ActiveDialog`，并清理失效的容器重启死代码。
+  - 在 `web/components/common/accounts/` 下拆出 `useAccountsPool.ts`（三份独立异步状态、30s 心跳、实时积分竞态守卫与账号操作）、`useAccountDragOrder.ts`（服务端手动排序与长按拖拽）以及四个无状态展示组件（`AccountCells.tsx`、`AccountRowActions.tsx`、`AccountsToolbar.tsx`、`AccountsListView.tsx`），保持 `next/dynamic` 懒加载与全部前端单测通过。
+
+### 修复
+
+- **CI 自动发版修复**：`.github/workflows/release.yml` 的 `publish-release` 任务向 `gh release` 子命令显式传入 `--repo`，修复独立发布 Job 无 git 上下文时无法创建或更新 GitHub Release 的问题。
+
 ## v1.1.5 — 全仓深度 Review 修复：路由/积分/安全/热更新加固、日志增量解析与 WebUI 首屏瘦身（2026-12-09）
 
 ### 安全
@@ -2541,7 +2556,7 @@ Codex 里一次约 10 分钟的对话，在 Qoder 用量面板里变成**几十�
 - **不改写入侧序列化格式、不注入/篡改给上游的提示词**；另对上游 `content` 为 parts 列表等非字符串形态做了防御性展开。
 - 新增 [27] 段 16 条回归断言（形态守卫、围栏、跨增量、证伪补发、未声明工具名、三条链路端到端）。
 
-## v1.1.9
+## qoder2api-hub v1.1.9
 
 **合并 PR #7**（by @XD06）：修复信封层 `403 (10605 / isQueued)` 排队满时不停重试同一受限账号的问题——
 - 信封层捕获 `UpstreamStatus` 时解析上游 `retryAfterSeconds`，对触发排队的**账号+模型**精确冷却（默认 30s）并解绑会话亲和，下一次请求自动轮换；
@@ -2549,7 +2564,7 @@ Codex 里一次约 10 分钟的对话，在 Qoder 用量面板里变成**几十�
 - 死会话（TOKEN_EXPIRE）经信封层同样停用账号；非流式 / Responses / Chat 流式三处接入；
 - 新增 [26] 段回归断言（模型级/账号级冷却、解绑、停用、重开语义与内容审核不重试）。
 
-## v1.1.8
+## qoder2api-hub v1.1.8
 
 **活动显示中文（含自动探测到的活动）**
 - 活动名/说明直接取**服务端下发的中文文案** `placements[].content.zh.title/description`（如「发布 Qoder 站点，免费领取奶茶免单卡」「每天领 100 Credits」「限时福利，专业版/高级版首月Credits翻倍」），并附官方 `detailUrl` 详情页；服务端未带文案时用内置中文兜底表（按 campaignKey 前缀/奖励类型）；任务中心、聚合视图、签到日志全部中文。
@@ -2563,7 +2578,7 @@ Codex 里一次约 10 分钟的对话，在 Qoder 用量面板里变成**几十�
 - 站点类任务（如 `sites_first_use`）在官方客户端里是 **agent 工具链**（`prepare_site` → `get_publish_status` → `publish_site`，由客户端打包上传并维护 release 状态），网关作为 HTTP 反向代理**无法执行客户端工具**，也不应伪造发布以套取活动权益（活动条款明确禁止异常手段、官方按"人"去重并可收回）；
 - 网关做到的是：**探测到任务已完成就自动领取**（含名额发完的次日 10:00 重试）；任务未完成的账号会在任务中心明确标注「需先在官方桌面端完成新人任务（成就 xxx）」并给出活动页入口——在桌面端做完一次后无需再管，领取全自动。
 
-## v1.1.7
+## qoder2api-hub v1.1.7
 
 **全部账号视图（批量）= 按活动聚合 + 每账号资格明细**
 - `uid=all` 时任务中心不再只显示某一个账号，而是**把所有账号的活动聚合成行**，每行标注：
@@ -2578,7 +2593,7 @@ Codex 里一次约 10 分钟的对话，在 Qoder 用量面板里变成**几十�
 - 领取**只认服务端"任务已完成"状态**，网关不会去代做任务（如桌面端「站点」发布）；
 - 是否有资格**完全以上游返回为准**：只有上游真的返回 `SAME_PERSON_ALREADY_CLAIMED` 才退避（该账号记 6 小时冷却）；同机器上若上游未判为同一人，各账号**正常各自领取**（签到同理）。
 
-## v1.1.6
+## qoder2api-hub v1.1.6
 
 **新增：券/兑换码类活动也纳入领取与呈现（如「奶茶免单卡」act-20260928-620）**
 - 任务中心为**非 Credits 奖励**的活动单独成行（奖励列显示「兑换码 ×1」），状态与官方前端一致：
