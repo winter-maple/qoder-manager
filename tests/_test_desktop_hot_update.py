@@ -273,6 +273,25 @@ class TestDesktopHotUpdate(unittest.TestCase):
         for needle in ("--wait-pid", "--launch-args", "--status-file", "CopyFileWithRetry", "SanitizeLaunchArgs", "WriteSilentStatus"):
             self.assertIn(needle, setup)
 
+    def test_desktop_tray_webview_release_and_native_polish(self):
+        with open(os.path.join(ROOT, "windows", "desktop", "qoder2api.cs"), encoding="utf-8") as fh:
+            desk = fh.read()
+        for needle in (
+            "ReleaseWebViewForTray",
+            "TrayWebViewReleaseDelayMs",
+            "TrimProcessMemory",
+            "SnapshotCurrentPanelUrl",
+            "GetTargetPanelUrl",
+            "DWMWA_CAPTION_COLOR",
+            "core.Settings.IsZoomControlEnabled = false;",
+            "core.Settings.IsPinchZoomEnabled = false;",
+            "core.Settings.IsSwipeNavigationEnabled = false;",
+            "core.Settings.AreBrowserAcceleratorKeysEnabled = allowDevTools;",
+            "core.ContextMenuRequested += OnContextMenuRequested;",
+            "NativeFeelInitScript",
+        ):
+            self.assertIn(needle, desk)
+
 
 if __name__ == "__main__":
     unittest.main()

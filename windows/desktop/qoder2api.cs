@@ -149,10 +149,30 @@ namespace qoder2apiDesktop
         public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
         public const uint CREATE_NEW_PROCESS_GROUP = 0x00000200;
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
+        public static void TrimProcessMemory()
+        {
+            try
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+            }
+            catch { }
+        }
+
         public const int SW_SHOWNORMAL = 1;
         public const int SW_RESTORE = 9;
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
+        public const int DWMWA_BORDER_COLOR = 34;
+        public const int DWMWA_CAPTION_COLOR = 35;
 
         public static void ApplyDarkTitleBar(IntPtr hwnd)
         {
@@ -164,6 +184,11 @@ namespace qoder2apiDesktop
                 {
                     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref enabled, sizeof(int));
                 }
+                // Match qoder2api's #09090B obsidian dark canvas on Windows 11 (COLORREF = 0x00BBGGRR)
+                int captionColor = 0x000B0909;
+                DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref captionColor, sizeof(int));
+                int borderColor = 0x00242220;
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderColor, sizeof(int));
             }
             catch
             {
@@ -1039,11 +1064,33 @@ namespace qoder2apiDesktop
 
         private WebView2 _webView;
         private bool _webViewReady;
+        private bool _webViewInitInProgress;
+        private int _webViewGen;
+        private bool _gatewayBooted;
+        private string _lastPanelUrl;
         private bool _allowExit;
         private bool _stopGatewayOnExit;
         private System.Windows.Forms.Timer _healthTimer;
+        private System.Windows.Forms.Timer _trayReleaseTimer;
         private bool _pollingHealth;
         private volatile bool _disposingApp;
+
+        private const int TrayWebViewReleaseDelayMs = 5000;
+
+        // Native-feel CSS & drag guard injected into WebView2 documents:
+        // keeps all data/logs/inputs selectable while preventing accidental link/image ghost-drags and overscroll bounce.
+        private const string NativeFeelInitScript =
+            "(function(){" +
+            "if(window.__qoder2apiNativePolish)return;window.__qoder2apiNativePolish=1;" +
+            "var st=document.createElement('style');" +
+            "st.textContent='html,body{overscroll-behavior:none;}img,a{-webkit-user-drag:none;user-drag:none;}button,nav,[role=\"tab\"],[role=\"tablist\"]{user-select:none;-webkit-user-select:none;}';" +
+            "document.addEventListener('DOMContentLoaded',function(){if(document.head)document.head.appendChild(st);},{once:true});" +
+            "if(document.head)document.head.appendChild(st);" +
+            "document.addEventListener('dragstart',function(e){var t=e.target;if(t&&(t.tagName==='IMG'||t.tagName==='A')&&t.getAttribute('draggable')!=='true'){e.preventDefault();}},true);" +
+            "document.addEventListener('keydown',function(e){" +
+            "if(e.key==='F5'){e.preventDefault();window.location.reload();}" +
+            "});" +
+            "})();";
 
         public MainWindow(string repoDir, string runtimeDir, DesktopPrefs prefs, string prefsPath, int effectivePort, bool startInTray, EventWaitHandle showEvent)
         {
@@ -1058,7 +1105,7 @@ namespace qoder2apiDesktop
             Icon appIcon = LoadAppIcon();
             this.Icon = appIcon;
             this.Text = "qoder2api";
-            this.BackColor = Color.FromArgb(11, 12, 16);
+            this.BackColor = Color.FromArgb(9, 9, 11);
             this.ForeColor = Color.FromArgb(235, 238, 245);
             this.MinimumSize = new Size(960, 620);
             this.StartPosition = FormStartPosition.Manual;
@@ -1066,6 +1113,17 @@ namespace qoder2apiDesktop
 
             BuildSplashOverlay();
             BuildTrayIcon(appIcon);
+
+            _trayReleaseTimer = new System.Windows.Forms.Timer();
+            _trayReleaseTimer.Interval = TrayWebViewReleaseDelayMs;
+            _trayReleaseTimer.Tick += delegate
+            {
+                _trayReleaseTimer.Stop();
+                if (!_disposingApp && !this.Visible)
+                {
+                    ReleaseWebViewForTray();
+                }
+            };
 
             this.HandleCreated += delegate { NativeMethods.ApplyDarkTitleBar(this.Handle); };
             this.Shown += OnWindowShown;
@@ -1134,7 +1192,7 @@ namespace qoder2apiDesktop
         {
             _splashPanel = new Panel();
             _splashPanel.Dock = DockStyle.Fill;
-            _splashPanel.BackColor = Color.FromArgb(11, 12, 16);
+            _splashPanel.BackColor = Color.FromArgb(9, 9, 11);
 
             TableLayoutPanel center = new TableLayoutPanel();
             center.Dock = DockStyle.Fill;
@@ -1222,8 +1280,18 @@ namespace qoder2apiDesktop
             ToolStripMenuItem miReload = new ToolStripMenuItem("刷新界面");
             miReload.Click += delegate
             {
-                if (_webView != null && _webViewReady) _webView.Reload();
-                else BeginStartupSequence();
+                if (!this.Visible)
+                {
+                    RestoreFromTray();
+                }
+                else if (_webView != null && _webViewReady)
+                {
+                    _webView.Reload();
+                }
+                else
+                {
+                    BeginStartupSequence();
+                }
             };
             menu.Items.Add(miReload);
 
@@ -1293,6 +1361,10 @@ namespace qoder2apiDesktop
             _trayIcon.Text = "qoder2api";
             _trayIcon.ContextMenuStrip = menu;
             _trayIcon.Visible = true;
+            _trayIcon.MouseClick += delegate(object s, MouseEventArgs me)
+            {
+                if (me.Button == MouseButtons.Left) RestoreFromTray();
+            };
             _trayIcon.DoubleClick += delegate { RestoreFromTray(); };
         }
 
@@ -1329,26 +1401,100 @@ namespace qoder2apiDesktop
                 {
                     if (!ok)
                     {
+                        _gatewayBooted = false;
                         SetSplash("网关启动失败：" + err, true);
                         UpdateHealthUi(new HealthSnapshot { Online = false, Error = err });
                         return;
                     }
+                    _gatewayBooted = true;
                     PollHealthAsync();
-                    InitOrNavigateWebView();
+                    // Lazy WebView2 init: stay zero-WebView2 when started silently in tray (--tray)
+                    if (this.Visible)
+                    {
+                        InitOrNavigateWebView();
+                    }
+                    else
+                    {
+                        NativeMethods.TrimProcessMemory();
+                    }
                 });
             });
         }
 
+        private string GetTargetPanelUrl()
+        {
+            if (!string.IsNullOrEmpty(_lastPanelUrl) && IsLocalGatewayUri(_lastPanelUrl, _gateway.Port))
+            {
+                return _lastPanelUrl;
+            }
+            return _gateway.BaseUrl + "/";
+        }
+
+        private void SnapshotCurrentPanelUrl()
+        {
+            try
+            {
+                if (_webView != null && _webViewReady && _webView.CoreWebView2 != null)
+                {
+                    string cur = _webView.CoreWebView2.Source ?? "";
+                    if (IsLocalGatewayUri(cur, _gateway.Port))
+                    {
+                        _lastPanelUrl = cur;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void ReleaseWebViewForTray()
+        {
+            if (_disposingApp) return;
+            SnapshotCurrentPanelUrl();
+            _webViewGen++;
+            _webViewReady = false;
+            _webViewInitInProgress = false;
+
+            if (_webView != null)
+            {
+                WebView2 old = _webView;
+                _webView = null;
+                try
+                {
+                    if (old.CoreWebView2 != null)
+                    {
+                        old.CoreWebView2.NavigationStarting -= OnNavigationStarting;
+                        old.CoreWebView2.FrameNavigationStarting -= OnFrameNavigationStarting;
+                        old.CoreWebView2.NewWindowRequested -= OnNewWindowRequested;
+                        old.CoreWebView2.ContextMenuRequested -= OnContextMenuRequested;
+                        old.CoreWebView2.SourceChanged -= OnSourceChanged;
+                    }
+                }
+                catch { }
+                try { this.Controls.Remove(old); } catch { }
+                try { old.Dispose(); } catch { }
+            }
+
+            SetSplash("正在恢复桌面界面…", false);
+            NativeMethods.TrimProcessMemory();
+        }
+
         private void InitOrNavigateWebView()
         {
+            if (_disposingApp || !this.Visible) return;
+
             if (_webView != null && _webViewReady)
             {
-                _webView.Source = new Uri(_gateway.BaseUrl + "/");
                 HideSplash();
                 return;
             }
+            if (_webViewInitInProgress)
+            {
+                return;
+            }
 
-            SetSplash("正在初始化桌面视图…", false);
+            _webViewInitInProgress = true;
+            int myGen = ++_webViewGen;
+            SetSplash("正在加载桌面界面…", false);
 
             try
             {
@@ -1356,7 +1502,7 @@ namespace qoder2apiDesktop
                 {
                     _webView = new WebView2();
                     _webView.Dock = DockStyle.Fill;
-                    _webView.DefaultBackgroundColor = Color.FromArgb(11, 12, 16);
+                    _webView.DefaultBackgroundColor = Color.FromArgb(9, 9, 11);
                     _webView.Visible = false;
                     this.Controls.Add(_webView);
                 }
@@ -1371,53 +1517,118 @@ namespace qoder2apiDesktop
                     catch { }
                 }
 
+                WebView2 targetControl = _webView;
                 TaskScheduler uiScheduler = TaskScheduler.FromCurrentSynchronizationContext();
                 CoreWebView2Environment.CreateAsync(null, userDataDir, null)
                     .ContinueWith(delegate(Task<CoreWebView2Environment> envTask)
                     {
-                        if (_disposingApp) return;
+                        if (_disposingApp || myGen != _webViewGen || _webView != targetControl || !this.Visible)
+                        {
+                            _webViewInitInProgress = false;
+                            return;
+                        }
                         if (envTask.IsFaulted || envTask.Result == null)
                         {
+                            _webViewInitInProgress = false;
                             string msg = envTask.Exception != null ? envTask.Exception.GetBaseException().Message : "WebView2 Runtime 不可用";
                             SetSplash("初始化 WebView2 失败：" + msg + "\n可右键托盘选择「在浏览器中打开面板」。", true);
                             return;
                         }
 
-                        _webView.EnsureCoreWebView2Async(envTask.Result)
+                        targetControl.EnsureCoreWebView2Async(envTask.Result)
                             .ContinueWith(delegate(Task initTask)
                             {
-                                if (_disposingApp) return;
-                                if (initTask.IsFaulted || _webView.CoreWebView2 == null)
+                                if (_disposingApp || myGen != _webViewGen || _webView != targetControl || !this.Visible)
                                 {
+                                    _webViewInitInProgress = false;
+                                    return;
+                                }
+                                if (initTask.IsFaulted || targetControl.CoreWebView2 == null)
+                                {
+                                    _webViewInitInProgress = false;
                                     string msg = initTask.Exception != null ? initTask.Exception.GetBaseException().Message : "WebView2 初始化失败";
                                     SetSplash("加载桌面视图失败：" + msg, true);
                                     return;
                                 }
 
-                                CoreWebView2 core = _webView.CoreWebView2;
+                                CoreWebView2 core = targetControl.CoreWebView2;
                                 bool allowDevTools = Program.DevToolsEnabled;
                                 core.Settings.IsStatusBarEnabled = false;
-                                core.Settings.AreDefaultContextMenusEnabled = allowDevTools;
+                                core.Settings.AreDefaultContextMenusEnabled = true;
                                 core.Settings.AreDevToolsEnabled = allowDevTools;
+                                core.Settings.IsZoomControlEnabled = false;
+                                core.Settings.IsPinchZoomEnabled = false;
+                                core.Settings.IsSwipeNavigationEnabled = false;
+                                core.Settings.AreBrowserAcceleratorKeysEnabled = allowDevTools;
+
+                                try { core.AddScriptToExecuteOnDocumentCreatedAsync(NativeFeelInitScript); }
+                                catch { }
 
                                 core.NavigationStarting += OnNavigationStarting;
                                 core.FrameNavigationStarting += OnFrameNavigationStarting;
                                 core.NewWindowRequested += OnNewWindowRequested;
+                                core.ContextMenuRequested += OnContextMenuRequested;
+                                core.SourceChanged += OnSourceChanged;
                                 core.NavigationCompleted += delegate(object s, CoreWebView2NavigationCompletedEventArgs args)
                                 {
+                                    if (myGen != _webViewGen) return;
+                                    SnapshotCurrentPanelUrl();
                                     HideSplash();
                                 };
 
+                                _webViewInitInProgress = false;
                                 _webViewReady = true;
-                                _webView.Visible = true;
-                                _webView.BringToFront();
-                                _webView.Source = new Uri(_gateway.BaseUrl + "/");
+                                targetControl.Visible = true;
+                                targetControl.BringToFront();
+                                targetControl.Source = new Uri(GetTargetPanelUrl());
                             }, uiScheduler);
                     }, uiScheduler);
             }
             catch (Exception ex)
             {
+                _webViewInitInProgress = false;
                 SetSplash("WebView2 初始化异常：" + ex.Message, true);
+            }
+        }
+
+        private void OnSourceChanged(object sender, CoreWebView2SourceChangedEventArgs e)
+        {
+            SnapshotCurrentPanelUrl();
+        }
+
+        private void OnContextMenuRequested(object sender, CoreWebView2ContextMenuRequestedEventArgs e)
+        {
+            if (Program.DevToolsEnabled) return;
+            try
+            {
+                CoreWebView2ContextMenuTarget target = e.ContextMenuTarget;
+                if (target == null || (!target.IsEditable && !target.HasSelection))
+                {
+                    e.Handled = true;
+                    return;
+                }
+
+                // Keep only native text editing actions; strip browser-only actions (Inspect, View Source, Print, Save As, etc.)
+                IList<CoreWebView2ContextMenuItem> items = e.MenuItems;
+                for (int i = items.Count - 1; i >= 0; i--)
+                {
+                    CoreWebView2ContextMenuItem item = items[i];
+                    string name = (item.Name ?? "").ToLowerInvariant();
+                    bool keep = (name == "cut" || name == "copy" || name == "paste" ||
+                                 name == "selectall" || name == "undo" || name == "redo" || name == "delete");
+                    if (!keep)
+                    {
+                        items.RemoveAt(i);
+                    }
+                }
+                if (items.Count == 0)
+                {
+                    e.Handled = true;
+                }
+            }
+            catch
+            {
+                e.Handled = true;
             }
         }
 
@@ -1508,15 +1719,19 @@ namespace qoder2apiDesktop
                         ShowTrayBalloon("qoder2api", "网关重启失败：" + err);
                         return;
                     }
+                    _gatewayBooted = true;
                     PollHealthAsync();
-                    if (_webView != null && _webViewReady)
+                    if (this.Visible)
                     {
-                        _webView.Reload();
-                        HideSplash();
-                    }
-                    else
-                    {
-                        InitOrNavigateWebView();
+                        if (_webView != null && _webViewReady)
+                        {
+                            _webView.Reload();
+                            HideSplash();
+                        }
+                        else
+                        {
+                            InitOrNavigateWebView();
+                        }
                     }
                     ShowTrayBalloon("qoder2api", "本地网关已重新就绪（" + (_prefs.NetworkMode == "direct" ? "直连模式" : "系统代理") + "）。");
                 });
@@ -1629,6 +1844,8 @@ namespace qoder2apiDesktop
         private void RestoreFromTray()
         {
             if (_disposingApp) return;
+            try { if (_trayReleaseTimer != null) _trayReleaseTimer.Stop(); } catch { }
+
             if (!this.Visible)
             {
                 this.Show();
@@ -1638,8 +1855,21 @@ namespace qoder2apiDesktop
                 NativeMethods.ShowWindow(this.Handle, NativeMethods.SW_RESTORE);
                 this.WindowState = _prefs.Maximized ? FormWindowState.Maximized : FormWindowState.Normal;
             }
+            NativeMethods.ApplyDarkTitleBar(this.Handle);
             this.Activate();
             NativeMethods.SetForegroundWindow(this.Handle);
+
+            if (_webView == null || !_webViewReady)
+            {
+                if (_gatewayBooted)
+                {
+                    InitOrNavigateWebView();
+                }
+                else
+                {
+                    BeginStartupSequence();
+                }
+            }
         }
 
         private void OnWindowClosing(object sender, FormClosingEventArgs e)
@@ -1648,12 +1878,22 @@ namespace qoder2apiDesktop
             if (!_allowExit && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
+                SnapshotCurrentPanelUrl();
                 this.Hide();
+                try
+                {
+                    if (_trayReleaseTimer != null)
+                    {
+                        _trayReleaseTimer.Stop();
+                        _trayReleaseTimer.Start();
+                    }
+                }
+                catch { }
                 if (!_prefs.TrayHintShown)
                 {
                     _prefs.TrayHintShown = true;
                     _prefs.Save(_prefsPath);
-                    ShowTrayBalloon("qoder2api", "已最小化到系统托盘，网关继续在后台运行；双击托盘图标可重新打开。");
+                    ShowTrayBalloon("qoder2api", "已最小化到系统托盘，后台自动释放界面内存；点击托盘图标可秒速恢复。");
                 }
             }
         }
@@ -1661,6 +1901,7 @@ namespace qoder2apiDesktop
         private void OnWindowClosed(object sender, FormClosedEventArgs e)
         {
             _disposingApp = true;
+            try { if (_trayReleaseTimer != null) { _trayReleaseTimer.Stop(); _trayReleaseTimer.Dispose(); } } catch { }
             try { if (_healthTimer != null) _healthTimer.Stop(); } catch { }
             try { if (_webView != null) { _webView.Dispose(); _webView = null; } } catch { }
             try { if (_trayIcon != null) { _trayIcon.Visible = false; _trayIcon.Dispose(); } } catch { }

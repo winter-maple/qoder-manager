@@ -43,6 +43,7 @@ qoder2apiSetup.exe
 QoderManager.exe
 QoderManagerSetup.exe
 desktop-runtime/
+desktop-data/
 windows/desktop/qoder2api.ico
 windows/desktop/QoderManager.ico
 windows/installer/.cache/
