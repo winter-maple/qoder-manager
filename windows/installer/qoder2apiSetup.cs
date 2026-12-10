@@ -25,8 +25,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("qoder2api All-in-One Windows Installer (Bundled Python Runtime)")]
 [assembly: AssemblyCompany("qoder2api")]
 [assembly: AssemblyProduct("qoder2api")]
-[assembly: AssemblyVersion("1.1.12.0")]
-[assembly: AssemblyFileVersion("1.1.12.0")]
+[assembly: AssemblyVersion("1.1.13.0")]
+[assembly: AssemblyFileVersion("1.1.13.0")]
 
 namespace qoder2apiSetup
 {
