@@ -2045,6 +2045,7 @@ check("新版本比较：更高/相同/更低",
       and P.version_tuple("1.0.9") < P.version_tuple("1.1.0"))
 
 _orig_urlopen_u = P.urllib.request.urlopen
+_orig_validate_u = P.validate_public_http_url
 
 
 class _UpdResp(object):
@@ -2066,19 +2067,21 @@ def _fake_release(tag):
             "published_at": "2026-10-01T00:00:00Z", "name": "rel " + tag}
 
 
-P.urllib.request.urlopen = lambda req, timeout=None: _UpdResp(_fake_release("v9.9.9"))
-_up_new = P.check_for_update(force=True)
-P.urllib.request.urlopen = lambda req, timeout=None: _UpdResp(_fake_release("v" + P.VERSION))
-_up_same = P.check_for_update(force=True)
-
-
 def _boom(req, timeout=None):
     raise OSError("network down")
 
 
-P.urllib.request.urlopen = _boom
-_up_err = P.check_for_update(force=True)
-P.urllib.request.urlopen = _orig_urlopen_u
+P.validate_public_http_url = lambda u: u
+try:
+    P.urllib.request.urlopen = lambda req, timeout=None: _UpdResp(_fake_release("v9.9.9"))
+    _up_new = P.check_for_update(force=True)
+    P.urllib.request.urlopen = lambda req, timeout=None: _UpdResp(_fake_release("v" + P.VERSION))
+    _up_same = P.check_for_update(force=True)
+    P.urllib.request.urlopen = _boom
+    _up_err = P.check_for_update(force=True)
+finally:
+    P.urllib.request.urlopen = _orig_urlopen_u
+    P.validate_public_http_url = _orig_validate_u
 check("check_for_update: 检测到更高版本 -> has_update",
       _up_new["ok"] and _up_new["has_update"] and _up_new["latest"] == "v9.9.9", _up_new)
 check("check_for_update: 同版本 -> 无更新", _up_same["ok"] and not _up_same["has_update"])

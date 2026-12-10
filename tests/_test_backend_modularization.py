@@ -180,14 +180,38 @@ _NEW_MODULES = (
     "qoder_account_helpers.py",
     "qoder_account_pool.py",
 )
-_STDLIB = set(getattr(sys, "stdlib_module_names", ())) | {
-    # Python 3.9 fallback set for stdlib modules used across our codebase
-    "base64", "collections", "concurrent", "copy", "ctypes", "datetime", "email",
-    "errno", "fnmatch", "hashlib", "http", "ipaddress", "json", "os", "pathlib",
-    "re", "secrets", "shutil", "signal", "socket", "socketserver", "ssl", "sys",
-    "tempfile", "threading", "time", "traceback", "urllib", "uuid", "weakref",
-    "winreg", "argparse",
+_STDLIB = set(getattr(sys, "stdlib_module_names", ())) | set(sys.builtin_module_names) | {
+    # Platform-specific stdlib modules (e.g. winreg on Linux) & Python 3.9 fallback
+    "argparse", "atexit", "base64", "collections", "concurrent", "copy", "ctypes",
+    "datetime", "email", "errno", "fnmatch", "getpass", "hashlib", "http", "io",
+    "ipaddress", "json", "os", "pathlib", "re", "secrets", "shutil", "signal",
+    "socket", "socketserver", "ssl", "sys", "tempfile", "threading", "time",
+    "traceback", "urllib", "uuid", "weakref", "winreg",
 }
+if not hasattr(sys, "stdlib_module_names"):
+    import importlib.util as _ilu
+    import sysconfig as _sc
+    _stdlib_dir = os.path.normcase(os.path.realpath(_sc.get_paths().get("stdlib") or ""))
+    _platlib_dir = os.path.normcase(os.path.realpath(_sc.get_paths().get("platstdlib") or ""))
+
+    def _is_stdlib(mod_name):
+        if mod_name in _STDLIB:
+            return True
+        spec = _ilu.find_spec(mod_name)
+        if spec is None:
+            return False
+        origin = getattr(spec, "origin", None) or ""
+        if origin in ("built-in", "frozen"):
+            return True
+        norm = os.path.normcase(os.path.realpath(origin))
+        return bool(
+            (_stdlib_dir and norm.startswith(_stdlib_dir))
+            or (_platlib_dir and norm.startswith(_platlib_dir))
+        )
+else:
+    def _is_stdlib(mod_name):
+        return mod_name in _STDLIB
+
 _third_party = []
 for _fname in _NEW_MODULES:
     _tree = ast.parse(io.open(os.path.join(ROOT, _fname), encoding="utf-8").read(), filename=_fname)
@@ -195,11 +219,11 @@ for _fname in _NEW_MODULES:
         if isinstance(_node, ast.Import):
             for _alias in _node.names:
                 _top = _alias.name.split(".")[0]
-                if not _top.startswith("qoder_") and _top not in _STDLIB:
+                if not _top.startswith("qoder_") and not _is_stdlib(_top):
                     _third_party.append((_fname, _top))
         elif isinstance(_node, ast.ImportFrom) and _node.module:
             _top = _node.module.split(".")[0]
-            if not _top.startswith("qoder_") and _top not in _STDLIB:
+            if not _top.startswith("qoder_") and not _is_stdlib(_top):
                 _third_party.append((_fname, _top))
 check("10 个新模块零第三方依赖", _third_party == [], _third_party)
 
