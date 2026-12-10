@@ -14,11 +14,11 @@ P, A = bootstrap()
 declare_suite(__file__, ["qoder_proxy.py", "start-qoder-proxy.sh",
                          "stop-qoder-proxy.sh"])
 
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = read_proxy_sources()
 
 print("[#89] /health 带身份字段")
 check("/health 返回 pid", '"pid": os.getpid(),' in _src)
-check("/health 返回 started_at", '"started_at": int(STARTED_AT),' in _src)
+check("/health 返回 started_at", bool(re.search(r'"started_at":\s*int\((?:r\.)?STARTED_AT\),', _src)))
 check("/health 返回 started_iso", '"started_iso": time.strftime(' in _src)
 
 print("[#89] 实例分类（健康 / 垂死 / 别家 / 无人）")

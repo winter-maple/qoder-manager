@@ -45,11 +45,7 @@ from qoder_tool_recovery import (
 )
 
 
-def _p():
-    mod = sys.modules.get("qoder_proxy")
-    if mod is None:
-        import qoder_proxy as mod
-    return mod
+from qoder_runtime import get_runtime as _p, resolve_attr as _px
 
 
 def log(*args, **kwargs):
@@ -69,13 +65,11 @@ def _is_upstream_model_rejection(*args, **kwargs):
 
 
 def clean_chunk(*args, **kwargs):
-    fn = getattr(sys.modules.get("qoder_proxy"), "clean_chunk", _clean_chunk)
-    return fn(*args, **kwargs)
+    return _px("clean_chunk", _clean_chunk)(*args, **kwargs)
 
 
 def normalize_usage_for_client(*args, **kwargs):
-    fn = getattr(sys.modules.get("qoder_proxy"), "normalize_usage_for_client", _normalize_usage_for_client)
-    return fn(*args, **kwargs)
+    return _px("normalize_usage_for_client", _normalize_usage_for_client)(*args, **kwargs)
 
 
 class UpstreamStreamError(UpstreamStatus):

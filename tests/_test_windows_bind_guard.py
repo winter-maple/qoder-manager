@@ -3,13 +3,12 @@ import os
 import socket
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _suite_head import bootstrap, check, declare_suite, finish
+from _suite_head import bootstrap, check, declare_suite, finish, read_proxy_sources, re
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_proxy.py"])
-with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "qoder_proxy.py"), encoding="utf-8") as fh:
-    src = fh.read()
+src = read_proxy_sources()
 check("reuse policy matches platform", P._ExclusiveHTTPServer.allow_reuse_address == (not P.IS_WINDOWS))
-check("normal startup uses exclusive server", "server = _ExclusiveHTTPServer((args.host, args.port), Handler)" in src)
+check("normal startup uses exclusive server", bool(re.search(r"server = _ExclusiveHTTPServer\(\(args\.host, args\.port\), (?:r\.)?Handler\)", src)))
 check("no unsafe compatibility server fallback", "_CompatHTTPServer" not in src)
 
 def rejected(server):

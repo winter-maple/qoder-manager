@@ -14,7 +14,7 @@ declare_suite(__file__, ["qoder_proxy.py", "qoder_admin_routes.py", "qoder_web_t
 import qoder_settings as ST        # noqa: E402
 import qoder_webtools as WT        # noqa: E402
 
-_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py", "qoder_web_tools.py", "qoder_inference_routes.py"))
+_src = read_proxy_sources()
 _acc_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_accounts.py", "qoder_account_import.py"))
 
 print("[#131-1] Key 白名单与备注不再被保存链清空")

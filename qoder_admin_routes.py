@@ -21,11 +21,7 @@ import qoder_settings
 from qoder_tool_recovery import UpstreamStatus
 
 
-def _p():
-    mod = sys.modules.get("qoder_proxy")
-    if mod is None:
-        import qoder_proxy as mod
-    return mod
+from qoder_runtime import get_runtime as _p
 
 
 def _default_test_model(*args, **kwargs):

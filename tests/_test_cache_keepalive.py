@@ -100,7 +100,7 @@ check("sender 异常：会话被淘汰且计 failed", r["failed"] == 1
 check("tick 永不抛异常（空表再 tick 返回 dict）", isinstance(K.tick(), dict))
 
 print("[keepalive] qoder_proxy 接线")
-_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_upstream_client.py"))
+_src = read_proxy_sources()
 check("import qoder_keepalive", "import qoder_keepalive" in _src)
 check("open_upstream 成功路径登记保温", "qoder_keepalive.observe(" in _src)
 _i = _src.index("qoder_keepalive.observe(")
@@ -108,15 +108,15 @@ check("只登记真实流量（排除 only_account 测试/探测路径）",
       "only_account is None" in _src[_i - 300:_i])
 check("observe 在 note_success 之后（成功才登记）",
       "note_success" in _src[_i - 500:_i])
-check("发送函数存在", "def _keepalive_send(entry):" in _src)
-_j = _src.index("def _keepalive_send(entry):")
+check("发送函数存在", "def _keepalive_send(entry" in _src)
+_j = _src.index("def _keepalive_send(entry")
 _body = _src[_j:_src.index("def main(", _j)]
 check("保温请求 max_tokens=1", 'payload["max_tokens"] = 1' in _body)
 check("保温请求非流式", 'payload["stream"] = False' in _body)
 check("同会话复用（session_key=登记的 session_id）",
       'session_key=entry["session_id"]' in _body)
 check("保温记账 key_id=keepalive", '"keepalive"' in _body)
-check("主循环按需启动", "qoder_keepalive.configure(_keepalive_send)" in _src
+check("主循环按需启动", bool(re.search(r"qoder_keepalive\.configure\((?:r\.)?_keepalive_send\)", _src))
       and "qoder_keepalive.start_loop()" in _src)
 _m = _src.index("qoder_keepalive.configure(")
 check("启动点在 POOL 初始化之后",

@@ -99,7 +99,7 @@ check("web_fetch 结果文本包含正文", "BODY" in _r2, _r2[:60])
 check("未知工具返回错误 JSON", "unknown tool" in _r3, _r3[:60])
 
 # ---------------------------------------------------------------- 接线
-_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_web_tools.py"))
+_src = read_proxy_sources()
 check("有 _handle_web_tools 处理器", "def _handle_web_tools(" in _src)
 check("请求入口按开关与声明分流",
       "builtin_web_tool_names(payload.get(" in _src

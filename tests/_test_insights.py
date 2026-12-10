@@ -63,7 +63,7 @@ check("超过 30 天的记录不再返回", len(AC.recent(_adir)) == 2,
       len(AC.recent(_adir)))
 
 # ---------------------------------------------------------------- 端点与面板
-_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py"))
+_src = read_proxy_sources()
 for _p in ("/pricing", "/accounts/credits/grants", "/usage/remaining",
            "/accounts/activity"):
     check("端点存在: %s" % _p, 'if path == "%s":' % _p in _src)

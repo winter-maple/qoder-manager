@@ -342,7 +342,7 @@ try:
           first == b"data: 1\n\n" and len(cancel_called) == 1, (first, cancel_called))
 
     # H-14 source check & open_upstream 4th host reachability
-    px_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+    px_src = read_proxy_sources()
     check("H-14 chat streaming sets committed = bool(getattr(self, '_chunked', False))",
           'committed = bool(getattr(self, "_chunked", False))' in px_src)
 

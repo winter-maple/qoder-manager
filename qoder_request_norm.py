@@ -12,20 +12,7 @@ import sys
 import qoder_catalog
 
 
-def _p():
-    """Return ``qoder_proxy`` lazily to avoid top-level import cycles."""
-    mod = sys.modules.get("qoder_proxy")
-    if mod is None:
-        import qoder_proxy as mod
-    return mod
-
-
-def _px(name, fallback):
-    """Resolve ``name`` from ``qoder_proxy`` first so runtime patches take effect."""
-    mod = sys.modules.get("qoder_proxy")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return fallback
+from qoder_runtime import get_runtime as _p, resolve_attr as _px
 
 
 def fetch_models(*args, **kwargs):

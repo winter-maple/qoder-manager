@@ -9,7 +9,14 @@
 
 | 文件 | 职责 |
 |---|---|
-| `qoder_proxy.py` | 主程序：核心 HTTP 分发、用量写入、前缀会话亲和、生命周期管理与兼容门面导出（各领域已拆至独立 `qoder_*.py` 模块） |
+| `qoder_proxy.py` | 网关主门面：运行期全局状态、Handler Mixin 组合与向后兼容重导出（核心子域已拆至独立 `qoder_*.py` 模块） |
+| `qoder_runtime.py` | 统一运行时外观层（`GatewayRuntime` / `get_runtime()`），解耦各领域模块对 `qoder_proxy` 全局状态的隐式回指并支持隔离覆盖 |
+| `qoder_http_security.py` | 模型闸门、DNS 超时与 SSRF 校验、自动区域选择、CORS/CSRF、登录限速与前缀会话亲和缓存 |
+| `qoder_usage_store.py` | 用量提取、JSONL 日志轮转、修订号防抖 `usage-summary.json` 原子持久化与错误统计记录 |
+| `qoder_http_base.py` | `HttpBaseMixin`：HTTP/1.1 Keep-Alive 生命周期、SSE 分块写出、请求体解析、鉴权与面板辅助 |
+| `qoder_chat_routes.py` | `ChatRoutesMixin`：`/v1/models`、`/v1/models/refresh` 与 `/v1/chat/completions`（流式信封重试与非流式聚合） |
+| `qoder_panel_routes.py` | `PanelRoutesMixin`：遗留面板直连 GET/POST 路由（`/health`、`/usage/*`、`/accounts/*`、`/settings/*` 等） |
+| `qoder_cli.py` | CLI 入口 `main()`、信号与独占端口服务生命周期、PID 锁、内存日志环、版本检查与本地账号备份 |
 | `qoder_tool_recovery.py` | DeepSeek DSML / 泄漏工具调用回读 / 伪 XML 恢复与 SSE 流式工具守卫 |
 | `qoder_responses.py` | OpenAI Responses API (`/v1/responses`) 与 Chat Completions 双向翻译及 SSE 事件流 |
 | `qoder_usage_stats.py` | 用量日志时间窗口切片、按账号/密钥/日度汇总与数据看板聚合缓存 |
@@ -24,7 +31,10 @@
 | `qoder_admin_routes.py` | 面板鉴权、设置保存、管理运维、排队/签到诊断与账号管理路由 Mixin |
 | `qoder_anthropic.py` | Anthropic Messages 与 Chat 请求之间的双向转换 |
 | `qoder_sign.py` | COSY 签名、自定义 Base64；AES / GCM / RSA / DPAPI / QMC 的纯 Python 实现 |
-| `qoder_accounts.py` | 双区账号池、OAuth 设备授权、PAT、Token 生命周期、出站代理/VPC 策略与兼容门面导出（机器身份、签到额度与导入导出已拆至独立模块） |
+| `qoder_accounts.py` | `Account` 核心实体、共享常量/锁状态与向后兼容门面导出（网络、认证辅助、账号池、机器身份、签到额度与导入导出已拆至独立模块） |
+| `qoder_account_net.py` | 企业 VPC 端点解析与作用域跟踪、SSRF 校验、全局/单账号出站代理策略、重定向限制与重试 `http_json` |
+| `qoder_account_helpers.py` | 跨区额度探测缓存与归一化、签到周期与退避数学、当日 `usage.jsonl` 折叠、Token/PKCE 与 `AccountAuthMixin` |
+| `qoder_account_pool.py` | `SessionAffinity` 会话亲和与 `AccountPool`（加载持久化、护栏应用、临期加权与降权轮转选号、VPC 切换、OAuth/PAT 导入） |
 | `qoder_machine_identity.py` | 官方桌面/CLI 原生机器身份、UMID 桥接调用与机器身份落盘缓存（`#12` / `#18`） |
 | `qoder_account_quota.py` | 账号签到、官方活动领取、额度/积分查询探测 Mixin（`AccountQuotaMixin`）与后台余额刷新器 |
 | `qoder_account_import.py` | 本机已登录桌面凭证扫描与批量账号导入/导出标准化 |

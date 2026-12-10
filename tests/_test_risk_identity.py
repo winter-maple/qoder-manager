@@ -39,7 +39,7 @@ check("#64 非 sse 请求同样带 cosy-machineos，但不带 infer-sse 专属 c
 check("#64 活动链路与推理链路报的 cosy-machineos 一致",
       A.MACHINE_OS == S.COSY_MACHINE_OS and _h1.get("cosy-machineos") == A.MACHINE_OS,
       (A.MACHINE_OS, S.COSY_MACHINE_OS))
-_proxy_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_proxy_src = read_proxy_sources()
 check("#64 CLI 1.1.106 默认 modern 档位：含 business 头、SSE 去静态 clientip 补 keep-alive，非 SSE clientip=machineId，proxy 不覆盖 UA",
       _h1.get("cosy-business-product") == "cli"
       and _h1.get("cosy-business-type") == "agent"
@@ -170,8 +170,8 @@ check("#64 risk 记录最近一次信号（kind/at/detail）",
       isinstance(_snap.get("last"), dict)
       and _snap["last"].get("kind") == "rate"
       and _snap["last"].get("at"), _snap.get("last"))
-_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
-check("#64 /health 暴露 risk 快照", '"risk": risk_snapshot()' in _src)
+_src = read_proxy_sources()
+check("#64 /health 暴露 risk 快照", bool(re.search(r'"risk":\s*(?:r\.)?risk_snapshot\(\)', _src)))
 
 # ---- 流量守卫：把「团队并发闸门」扩展到所有账号
 _acc = A.Account({"uid": "guard-u", "realm": "cn", "accessToken": "t"})

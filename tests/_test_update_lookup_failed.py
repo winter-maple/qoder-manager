@@ -56,7 +56,7 @@ check("有缓存 + 403 -> has_update / can_apply 恢复为真",
       _cached.get("has_update") is True and _cached.get("can_apply") is True, _cached)
 
 print("[#本机] /update/plan 处理器文案")
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = read_proxy_sources()
 _i = _src.index('if path == "/update/plan":')
 _seg = _src[_i:_i + 1800]
 check("区分「无法访问 GitHub」与「当前已是最新版本」",
@@ -64,6 +64,6 @@ check("区分「无法访问 GitHub」与「当前已是最新版本」",
 check("lookup_failed 优先于 has_update 判定",
       _seg.index("lookup_failed") < _seg.index("当前已是最新版本"))
 check("回退读 check_for_update 缓存",
-      "cached = check_for_update()" in _src)
+      bool(re.search(r"cached = (?:r\.)?check_for_update\(\)", _src)))
 
 finish()

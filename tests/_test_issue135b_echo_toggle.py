@@ -11,7 +11,7 @@ P, A = bootstrap()
 declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py", "qoder_admin_routes.py", "qoder_upstream_policy.py", "qoder_settings.py"])
 import qoder_settings as ST        # noqa: E402
 
-_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py", "qoder_admin_routes.py", "qoder_upstream_policy.py"))
+_src = read_proxy_sources()
 
 print("[#135+] 设置层读写")
 _tmp = tempfile.mkdtemp(prefix="tem135-")
@@ -48,7 +48,7 @@ check("不再读模块常量",
 check("常量仍作默认兜底", 'TOOL_ECHO_MODE = (os.environ.get("QD_TOOL_ECHO_MODE")' in _src)
 
 print("[#135+] 接口与面板")
-check("GET /settings 回显 tool_echo_mode", '"tool_echo_mode": tool_echo_mode()' in _src)
+check("GET /settings 回显 tool_echo_mode", bool(re.search(r'"tool_echo_mode":\s*(?:r\.)?tool_echo_mode\(\)', _src)))
 check("POST /settings/tool-echo-mode", 'if path == "/settings/tool-echo-mode":' in _src)
 check("非法值 400", "mode must be strict or lenient" in _src)
 _route = _src[_src.index('if path == "/settings/tool-echo-mode":'):][:400]

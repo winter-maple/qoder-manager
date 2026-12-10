@@ -285,10 +285,11 @@ class AgentDebugTraceTests(unittest.TestCase):
         """Anthropic /v1/messages, OpenAI /v1/responses, and OpenAI /v1/chat/completions
         streaming paths must all pass audit=usage_ctx to recover_leaked_tool_calls."""
         parts = []
-        for _f in ("qoder_proxy.py", "qoder_inference_routes.py", "qoder_web_tools.py"):
+        for _f in ("qoder_proxy.py", "qoder_chat_routes.py", "qoder_inference_routes.py", "qoder_web_tools.py"):
             with open(os.path.join(ROOT, _f), encoding="utf-8") as f:
                 parts.append(f.read())
         src = "\n".join(parts)
+        import re as _re
         self.assertIn(
             "iter_inner_sse(upstream, holder=holder),\n"
             "                            allowed_names=_tool_names_from_payload(chat_req), audit=usage_ctx)",
@@ -299,10 +300,14 @@ class AgentDebugTraceTests(unittest.TestCase):
             "                                        allowed_names=_tool_names_from_payload(chat_req), audit=usage_ctx)",
             src,
         )
-        self.assertIn(
-            "iter_inner_sse(cur, holder=holder, chat_display=True),\n"
-            "                                        allowed_names=_tool_names_from_payload(payload), audit=usage_ctx)",
+        self.assertRegex(
             src,
+            _re.compile(
+                r"iter_inner_sse\(cur,\s*holder=holder,\s*chat_display=True\),\s*"
+                r"allowed_names=(?:r\.)?_tool_names_from_payload\(payload\),\s*"
+                r"audit=usage_ctx",
+                _re.S,
+            ),
         )
         self.assertIn("_capture_chat_obj_trace(obj, round_trace)", src)
 

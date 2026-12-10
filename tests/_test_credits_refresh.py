@@ -119,7 +119,7 @@ check("#43 public() 暴露最后成功时间与刷新状态",
       and _pub.get("creditsPending") is False, _pub)
 
 # ---- 静态：record_usage 打标 + main 启动
-_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = read_proxy_sources()
 check("#43 record_usage 里只打标（不联网）",
       "CREDITS_USAGE_REFRESHER.mark_used(account)" in _src)
 check("#43 main() 启动刷新器", "CreditsUsageRefresher(" in _src)

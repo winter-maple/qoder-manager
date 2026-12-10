@@ -28,8 +28,8 @@ def check(label, ok, detail=None):
 
 import os as _os_fp, sys as _sys_fp
 _sys_fp.path.insert(0, _os_fp.path.dirname(_os_fp.path.abspath(__file__)))
-from _suite_head import declare_suite
-declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py", "qoder_upstream_client.py"])
+from _suite_head import declare_suite, read_accounts_sources, read_proxy_sources
+declare_suite(__file__, ["qoder_accounts.py", "qoder_account_net.py", "qoder_account_helpers.py", "qoder_account_pool.py", "qoder_proxy.py", "qoder_upstream_client.py"])
 print("[proxy-invariant] 出站不变量")
 calls = []
 orig = A.http_json
@@ -53,14 +53,14 @@ finally:
 check("fetch_credits 走统一出站函数 http_json（不直连）", n_fetch == 1, n_fetch)
 
 # 基线登记：直连 urlopen 的调用点数量。改动这个数字之前，先确认新点是否带账号凭证。
-src = open(os.path.join(ROOT, "qoder_accounts.py"), encoding="utf-8").read()
+src = read_accounts_sources()
 n_direct = src.count("urllib.request.urlopen(")
 # task-83 后基线 2 -> 0：全部出站改走 _opener_for_request()（每请求现建 opener，
 # 代理只看环境变量——#27：Windows 注册表继承与首次请求固化已修复）。新增任何
 # urllib.request.urlopen 都意味着绕过该策略——必须重新评估。
 check("qoder_accounts.py 直连 urlopen 基线 == 0（出站统一走 _opener_for_request）",
       n_direct == 0, n_direct)
-src_p = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_upstream_client.py"))
+src_p = read_proxy_sources()
 n_direct_p = src_p.count("urllib.request.urlopen(")
 # VPC 模型发现使用隔离 opener，_probe_health 使用无代理回环 opener，其余分支保留 urlopen（基线 3 -> 2）。
 check("qoder_proxy.py 直连 urlopen 基线 == 2（模型发现与 _probe_health 已走显式 opener）", n_direct_p == 2, n_direct_p)

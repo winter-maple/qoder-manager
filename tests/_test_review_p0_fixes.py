@@ -389,9 +389,9 @@ try:
             os.environ["QD_UPDATE_ALLOW_UNVERIFIED"] = _orig_unver
 
     # Legacy POST /update/apply rejects windows_installer & does not restart on noop
-    _px_src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+    _px_src = read_proxy_sources()
     check("P0-8c legacy POST /update/apply blocks windows_installer and skips restart on noop",
-          'detect_install_mode(APP_ROOT) == "windows_installer"' in _px_src
+          bool(re.search(r'detect_install_mode\((?:r\.)?APP_ROOT\) == "windows_installer"', _px_src))
           and 'if res.get("noop"):' in _px_src)
 
     # C# installer writes status before launching & prunes prior manifest obsolete files

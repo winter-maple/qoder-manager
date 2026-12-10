@@ -44,7 +44,7 @@ import qoder_proxy as P
 
 # ---- 指纹行（与前端六个 _test_dashboard_*.js 同格式；复用 tests/_suite_head.py 的实现）----
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests"))
-from _suite_head import declare_suite  # noqa: E402
+from _suite_head import declare_suite, read_proxy_sources  # noqa: E402
 declare_suite(__file__, ["qoder_proxy.py", "qoder_accounts.py", "qoder_sign.py"])
 import qoder_sign as S
 import qoder_catalog as C
@@ -731,17 +731,11 @@ finally:
 
 # favicon 404 静默
 check("log_message silences favicon regardless of status (code present)",
-      'req_path == "/favicon.ico"' in open(
-          os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "qoder_proxy.py"), encoding="utf-8").read())
+      'req_path == "/favicon.ico"' in read_proxy_sources())
 
 print()
 print("[15] HTTP/1.1 SSE framing — keep-alive friendly (no more reconnect loop)")
-_src15 = "\n".join(
-    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), _f),
-         encoding="utf-8").read()
-    for _f in ("qoder_proxy.py", "qoder_stream.py", "qoder_inference_routes.py")
-)
+_src15 = read_proxy_sources()
 check("handler defines chunked SSE helpers",
       all(k in _src15 for k in ("def _sse_begin", "def _sse_write",
                                 "def _sse_end")))
@@ -2091,12 +2085,11 @@ check("check_for_update: 同版本 -> 无更新", _up_same["ok"] and not _up_sam
 check("check_for_update: 网络失败 -> ok=False + error（不误报有更新）",
       _up_err["ok"] is False and bool(_up_err["error"])
       and not _up_err["has_update"], _up_err)
-_src22 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "qoder_proxy.py"), encoding="utf-8").read()
+_src22 = read_proxy_sources()
 check("/update 路由纳入面板鉴权",
-      'if path.startswith("/update"):' in _src22)
+      P.Handler._is_panel_route("/update/apply") and P.Handler._is_panel_route("/update/plan"))
 check("/tasks 支持 ?realm= 区域过滤（账号池分区）",
-      'view = qoder_tasks.fetch_tasks_view(POOL, realm=realm_q, uid=uid)' in _src22)
+      'qoder_tasks.fetch_tasks_view(' in _src22 and 'realm=realm_q, uid=uid)' in _src22)
 
 T.invalidate_panel_cache()
 _hits22 = {"campaigns": 0}
@@ -3215,7 +3208,7 @@ import qoder_scheduler as _S28
 
 _src28 = "\n".join(
     open(os.path.join(os.path.dirname(os.path.abspath(__file__)), _f), encoding="utf-8").read()
-    for _f in ("qoder_inference_routes.py", "qoder_proxy.py")
+    for _f in ("qoder_inference_routes.py", "qoder_chat_routes.py", "qoder_proxy.py")
 )
 
 
@@ -3224,8 +3217,9 @@ def _arg_src28(src_text, func_name):
     tree = _ast28.parse(src_text)
     out = []
     for node in _ast28.walk(tree):
-        if isinstance(node, _ast28.Call) and isinstance(node.func, _ast28.Name) \
-                and node.func.id == func_name:
+        if isinstance(node, _ast28.Call) and (
+                (isinstance(node.func, _ast28.Name) and node.func.id == func_name)
+                or (isinstance(node.func, _ast28.Attribute) and node.func.attr == func_name)):
             out.append([_ast28.get_source_segment(src_text, a) for a in node.args])
     return out
 
@@ -3294,7 +3288,7 @@ check("catalog_source：snapshot_source() 取值在允许集合内，未知 real
       and C.snapshot_source("bogus-realm") == C.snapshot_source("cn"),
       (C.snapshot_source("cn"), C.snapshot_source("intl")))
 check("catalog_source：/v1/models 既有字段未变、新增来源标注（含异常兜底 unknown）",
-      '"object": "list", "data": data' in _src28
+      bool(_re28.search(r'"object":\s*"list",\s*"data":\s*data', _src28))
       and '"catalog_source": catalog_source' in _src28
       and 'catalog_source = "unknown"' in _src28,
       [_l.strip() for _l in _src28.splitlines() if "catalog_source" in _l][:4])
@@ -4877,9 +4871,13 @@ finally:
 
 # ---- C3e：设置路径的翻转日志接线存在（汤圆修的可观测性盲点）----
 try:
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "qoder_accounts.py"), encoding="utf-8") as _fh45:
-        _src45 = _fh45.read()
+    _acc_dir45 = os.path.dirname(os.path.abspath(__file__))
+    _src45 = "\n".join(
+        open(os.path.join(_acc_dir45, _fn45), encoding="utf-8").read()
+        for _fn45 in ("qoder_accounts.py", "qoder_account_pool.py",
+                      "qoder_account_helpers.py", "qoder_account_net.py")
+        if os.path.exists(os.path.join(_acc_dir45, _fn45))
+    )
 except Exception:
     _src45 = ""
 check("#63-C3e 设置保存路径会打一次 quota guard flip (settings) 日志（接线存在性检查）",
@@ -4944,11 +4942,12 @@ check("#45-15 headers() 每次调用的 X-Request-ID 都不同（重试不会复
       _acc45.headers()["X-Request-ID"] != _acc45.headers()["X-Request-ID"])
 
 # --- 45.16 源码级守卫：出站头里不得再出现硬编码 Go UA ---
-_src_acc45 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                               "qoder_accounts.py"), encoding="utf-8").read()
+_src_acc45 = _src45
 check("#45-16 Account.headers()/_post_token() 不再硬编码 CLIENT_UA（改按区域取 cfg['ua']）",
-      _src_acc45.count('"User-Agent": CLIENT_UA') == 0,
-      _src_acc45.count('"User-Agent": CLIENT_UA'))
+      _src_acc45.count('"User-Agent": CLIENT_UA') == 0
+      and _src_acc45.count('"User-Agent": a.CLIENT_UA') == 0,
+      (_src_acc45.count('"User-Agent": CLIENT_UA'),
+       _src_acc45.count('"User-Agent": a.CLIENT_UA')))
 check("#45-17 CLIENT_UA 仍保留为兜底常量（不删，避免外部引用断裂）",
       'CLIENT_UA = "Go-http-client/2.0"' in _src_acc45)
 

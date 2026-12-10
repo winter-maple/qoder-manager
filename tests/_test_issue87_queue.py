@@ -64,7 +64,7 @@ check("#87 timeout 带中文原因与预算",
 
 # ---------------------------------------------------------------- Responses 回读
 print("[87] Responses 路径与兼容字段")
-_src = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py"))
+_src = read_proxy_sources()
 _i = _src.index("def _handle_responses")
 _resp_block = _src[_i:_i + 20000]
 check("#87 Responses 流式接入回读链（与 chat 一致）",
@@ -88,7 +88,7 @@ check("#87 质量指标字段齐全",
       set(["requests", "ttft_p50_ms", "ttft_p90_ms", "tps_p50",
            "queue_rate", "recovery", "queue_mode"]) <= set(_q), sorted(_q))
 check("#87 跳过无 account 的测试夹具行", isinstance(_q.get("requests"), int))
-check("#87 /health 暴露 quality", '"quality": quality_snapshot()' in _src)
+check("#87 /health 暴露 quality", bool(re.search(r'"quality":\s*(?:r\.)?quality_snapshot\(\)', _src)))
 
 # ---------------------------------------------------------------- 测试隔离
 print("[87] 测试不写真实 usage 日志")

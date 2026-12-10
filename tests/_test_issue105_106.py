@@ -12,7 +12,7 @@ P, A = bootstrap()
 declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py", "qoder_web_tools.py", "qoder_settings.py"])
 import qoder_settings as ST        # noqa: E402
 
-_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py", "qoder_web_tools.py"))
+_src = read_proxy_sources()
 
 print("[#105] 换模型计费的记录")
 _orig_usage = dict(P._usage)
@@ -104,7 +104,7 @@ check("四个入口都注入（含 hosted web）",
       _src.count("self._apply_context_header(") == 4,
       _src.count("self._apply_context_header("))
 check("/settings 输出 model_context",
-      '"model_context": _model_context_snapshot()' in _src)
+      bool(re.search(r'"model_context":\s*(?:r\.)?_model_context_snapshot\(\)', _src)))
 _route = _src[_src.index("/settings/model-context"):]
 check("POST /settings/model-context 需面板鉴权",
       "panel password required" in _route[:400])

@@ -46,17 +46,17 @@ sys.path.insert(0, HERE)
 from _suite_head import bootstrap, check, declare_suite, finish  # noqa: E402
 
 P, A = bootstrap()  # noqa: F401  (P 在下方接线层使用)
-declare_suite(__file__, ["qoder_proxy.py", "qoder_inference_routes.py"])
+declare_suite(__file__, ["qoder_proxy.py", "qoder_chat_routes.py", "qoder_inference_routes.py"])
 
 SRC = "\n".join(
     open(os.path.join(os.path.dirname(HERE), _f), encoding="utf-8").read()
-    for _f in ("qoder_proxy.py", "qoder_inference_routes.py")
+    for _f in ("qoder_proxy.py", "qoder_chat_routes.py", "qoder_inference_routes.py")
 )
 
 # ---------------- 1) 源码守卫：按函数归属 ----------------
-BUG = "req_realm = self._request_realm() or CURRENT_REALM"
+BUG_RE = re.compile(r"^req_realm = self\._request_realm\(\) or (?:r\.)?CURRENT_REALM\b")
 PLAIN = "req_realm = self._request_realm()"
-ENTRIES = ("_do_POST", "_handle_responses", "_handle_anthropic")
+ENTRIES = ("_handle_chat_completions", "_handle_responses", "_handle_anthropic")
 
 
 def lines_of_func(name):
@@ -83,13 +83,13 @@ print("\n[issue76] 源码守卫（三个入口 + 模型列表端点）")
 for fn in ENTRIES:
     body = lines_of_func(fn)
     check("%s：无『_request_realm() or CURRENT_REALM』" % fn,
-          not any(l.strip().startswith(BUG) for l in body),
-          [i for i, l in enumerate(body) if l.strip().startswith(BUG)][:3])
+          not any(BUG_RE.match(l.strip()) for l in body),
+          [i for i, l in enumerate(body) if BUG_RE.match(l.strip())][:3])
     check("%s：裸调用行存在（None 得以传下去）" % fn,
           any(l.strip().startswith(PLAIN) and " or " not in l
               for l in body))
-get_body = lines_of_func("do_GET")
-n_get = sum(1 for l in get_body if l.strip().startswith(BUG))
+get_body = lines_of_func("_handle_models_refresh_get") + lines_of_func("_handle_models_get")
+n_get = sum(1 for l in get_body if BUG_RE.match(l.strip()))
 check("do_GET：模型列表两处**保留** CURRENT_REALM（防过删，列表必须有确定区）",
       n_get == 2, n_get)
 

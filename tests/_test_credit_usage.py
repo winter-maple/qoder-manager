@@ -11,7 +11,7 @@ P, A = bootstrap()
 declare_suite(__file__, ["qoder_accounts.py", "qoder_proxy.py"])
 
 _src = io.open(os.path.join(ROOT, "qoder_accounts.py"), encoding="utf-8").read()
-_psrc = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_psrc = read_proxy_sources()
 
 print("[credits] 端点常量（逆向 0.4.3 客户端）")
 check("credits-summary 常量存在",

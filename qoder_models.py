@@ -18,20 +18,11 @@ import qoder_catalog
 import qoder_sign
 
 
-def _p():
-    """Return ``qoder_proxy`` lazily to avoid top-level import cycles."""
-    mod = sys.modules.get("qoder_proxy")
-    if mod is None:
-        import qoder_proxy as mod
-    return mod
-
-
-def _px(name, fallback):
-    """Resolve ``name`` from ``qoder_proxy`` first so runtime patches take effect."""
-    mod = sys.modules.get("qoder_proxy")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return fallback
+from qoder_runtime import (
+    get_runtime as _p,
+    resolve_attr as _px,
+    set_if_loaded as _set_if_loaded,
+)
 
 
 def log(*args, **kwargs):
@@ -432,9 +423,7 @@ def resolve_request_model(model, realm=None):
                 or now - _cur_warn_at >= 60)
         if warn:
             _UNKNOWN_MODEL_WARN_AT = now
-            _pmod = sys.modules.get("qoder_proxy")
-            if _pmod is not None:
-                _pmod._UNKNOWN_MODEL_WARN_AT = now
+            _set_if_loaded("_UNKNOWN_MODEL_WARN_AT", now)
     if warn:
         log("unknown model %r: QD_UNKNOWN_MODEL=%s; upstream may select auto; "
             "resolved_model remains unknown until reported by upstream"

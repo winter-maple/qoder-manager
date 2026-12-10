@@ -10,7 +10,7 @@ P, A = bootstrap()
 declare_suite(__file__, ["qoder_proxy.py", "qoder_admin_routes.py", "qoder_body_builder.py"])
 import qoder_catalog as C          # noqa: E402
 
-_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py", "qoder_body_builder.py"))
+_src = read_proxy_sources()
 
 print("[#132] /update/plan 给出权威可执行性")
 _i = _src.index('if path == "/update/plan":')

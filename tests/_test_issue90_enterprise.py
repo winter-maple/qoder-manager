@@ -52,7 +52,7 @@ check("public() 暴露 isTeam", _pub.get("isTeam") is True)
 check("public() 暴露 orgLabel", _pub.get("orgLabel") == "示例科技")
 
 print("[#90] 登录路径兼容 camelCase")
-_src = io.open(os.path.join(ROOT, "qoder_accounts.py"), encoding="utf-8").read()
+_src = read_accounts_sources()
 check("organization_id 兼容 organizationId",
       "ui.get(\"organization_id\") or ui.get(\"organizationId\")" in _src)
 check("organization_name 兼容 organizationName",

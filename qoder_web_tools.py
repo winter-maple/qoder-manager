@@ -36,18 +36,7 @@ from qoder_responses import (
 from qoder_tool_recovery import UpstreamStatus
 
 
-def _p():
-    mod = sys.modules.get("qoder_proxy")
-    if mod is None:
-        import qoder_proxy as mod
-    return mod
-
-
-def _px(name, fallback):
-    mod = sys.modules.get("qoder_proxy")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return fallback
+from qoder_runtime import get_runtime as _p, resolve_attr as _px
 
 
 def log(*args, **kwargs):

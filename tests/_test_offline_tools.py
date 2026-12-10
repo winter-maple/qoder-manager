@@ -62,13 +62,9 @@ check("A.local_vm_status adds realm + bridge_available",
       (A.local_vm_status("cn") is not None, _st_api.get("bridge_available")))
 
 # /diag/* 必须走面板鉴权（此前漏加会被无鉴权读取）
-_src21 = open(os.path.join(ROOT,
-                            "qoder_proxy.py"), encoding="utf-8").read()
+_src21 = read_proxy_sources()
 check("/diag routes are panel-guarded",
-      'if path.startswith("/diag"):' in _src21
-      and _src21.find('if path.startswith("/diag"):')
-      < _src21.find('return False', _src21.find('def _is_panel_route')),
-      "guard missing" if 'if path.startswith("/diag"):' not in _src21 else "")
+      P.Handler._is_panel_route("/diag/vm") and P.Handler._is_panel_route("/diag/queue") and P.Handler._is_panel_route("/diag/checkin"))
 
 
 print()

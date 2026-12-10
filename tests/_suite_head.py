@@ -33,8 +33,63 @@ PASS = FAIL = SKIP = 0
 
 __all__ = ["base64", "contextlib", "hashlib", "io", "json", "os", "re", "shutil",
            "struct", "sys", "tarfile", "tempfile", "time", "ROOT",
+           "PROXY_MODULE_FILES", "ACCOUNTS_MODULE_FILES",
+           "read_proxy_sources", "read_accounts_sources",
            "bootstrap", "check", "skip", "finish", "declare_suite",
            "PASS", "FAIL", "SKIP"]
+
+PROXY_MODULE_FILES = (
+    "qoder_proxy.py",
+    "qoder_runtime.py",
+    "qoder_http_security.py",
+    "qoder_usage_store.py",
+    "qoder_cli.py",
+    "qoder_http_base.py",
+    "qoder_chat_routes.py",
+    "qoder_panel_routes.py",
+    "qoder_admin_routes.py",
+    "qoder_web_tools.py",
+    "qoder_inference_routes.py",
+    "qoder_models.py",
+    "qoder_request_norm.py",
+    "qoder_stream.py",
+    "qoder_usage_stats.py",
+    "qoder_responses.py",
+    "qoder_body_builder.py",
+    "qoder_upstream_policy.py",
+    "qoder_upstream_client.py",
+    "qoder_tool_recovery.py",
+)
+
+ACCOUNTS_MODULE_FILES = (
+    "qoder_accounts.py",
+    "qoder_account_net.py",
+    "qoder_account_helpers.py",
+    "qoder_account_pool.py",
+    "qoder_account_quota.py",
+    "qoder_account_import.py",
+    "qoder_machine_identity.py",
+)
+
+
+def _read_module_bundle(files):
+    chunks = []
+    for rel in files:
+        p = os.path.join(ROOT, rel)
+        if os.path.isfile(p):
+            with io.open(p, encoding="utf-8") as fh:
+                chunks.append(fh.read())
+    return "\n".join(chunks)
+
+
+def read_proxy_sources(extra=()):
+    """Concatenate the live ``qoder_proxy.py`` facade and its extracted domain modules."""
+    return _read_module_bundle(tuple(PROXY_MODULE_FILES) + tuple(extra))
+
+
+def read_accounts_sources(extra=()):
+    """Concatenate the live ``qoder_accounts.py`` facade and its extracted domain modules."""
+    return _read_module_bundle(tuple(ACCOUNTS_MODULE_FILES) + tuple(extra))
 
 
 def bootstrap(env=None):

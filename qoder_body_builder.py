@@ -42,18 +42,7 @@ from qoder_tool_recovery import (
 )
 
 
-def _p():
-    mod = sys.modules.get("qoder_proxy")
-    if mod is None:
-        import qoder_proxy as mod
-    return mod
-
-
-def _px(name, fallback):
-    mod = sys.modules.get("qoder_proxy")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return fallback
+from qoder_runtime import get_runtime as _p, resolve_attr as _px
 
 
 def log(*args, **kwargs):
@@ -61,8 +50,7 @@ def log(*args, **kwargs):
 
 
 def catalog_meta_for(*args, **kwargs):
-    fn = getattr(sys.modules.get("qoder_proxy"), "catalog_meta_for", _catalog_meta_for)
-    return fn(*args, **kwargs)
+    return _px("catalog_meta_for", _catalog_meta_for)(*args, **kwargs)
 
 
 def _passthrough_params_enabled(*args, **kwargs):

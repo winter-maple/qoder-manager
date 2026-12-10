@@ -19,11 +19,7 @@ from qoder_tool_recovery import (
 )
 
 
-def _p():
-    mod = sys.modules.get("qoder_proxy")
-    if mod is None:
-        import qoder_proxy as mod
-    return mod
+from qoder_runtime import get_runtime as _p
 
 
 def _abort_upstream(*args, **kwargs):

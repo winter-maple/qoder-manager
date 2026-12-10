@@ -12,7 +12,7 @@ from _suite_head import *          # noqa: F401,F403
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_proxy.py", "qoder_usage_stats.py"])
 
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = read_proxy_sources()
 _stats_src = io.open(os.path.join(ROOT, "qoder_usage_stats.py"), encoding="utf-8").read()
 
 print("[#129+] 系数与折算")

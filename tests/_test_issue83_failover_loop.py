@@ -56,12 +56,12 @@ finally:
     P.POOL = _real_pool
 
 # ---------------------------------------------------------- 源码守卫：只切一次
-_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py", "qoder_upstream_policy.py"))
+_src = read_proxy_sources()
 check("#83 两个流式循环都有「只切一次」标记", _src.count("_switched71 = False") == 2,
       _src.count("_switched71 = False"))
 check("#83 failover 条件包含 not _switched71",
-      _src.count("and not _switched71):") == 2,
-      _src.count("and not _switched71):"))
+      len(re.findall(r"and not _switched71\)?:", _src)) == 2,
+      len(re.findall(r"and not _switched71\)?:", _src)))
 check("#83 切换后立刻置位（避免重复切同一区）",
       _src.count("_switched71 = True") == 2, _src.count("_switched71 = True"))
 check("#83 跨区目标用解析后的「实际出口」",

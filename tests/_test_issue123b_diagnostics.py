@@ -9,7 +9,7 @@ from _suite_head import *          # noqa: F401,F403
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_proxy.py", "qoder_admin_routes.py"])
 
-_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py"))
+_src = read_proxy_sources()
 
 print("[#123+] 账号测试：信封层 403 不再只说 upstream status")
 _i = _src.index('if path == "/accounts/test":')

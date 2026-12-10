@@ -35,23 +35,11 @@ from qoder_upstream_policy import (
 )
 
 
-def _p():
-    mod = sys.modules.get("qoder_proxy")
-    if mod is None:
-        import qoder_proxy as mod
-    return mod
-
-
-def _px(name, fallback):
-    mod = sys.modules.get("qoder_proxy")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return fallback
+from qoder_runtime import get_runtime as _p, resolve_attr as _px
 
 
 def qoder_encode(*args, **kwargs):
-    fn = getattr(sys.modules.get("qoder_proxy"), "qoder_encode", _qoder_encode_orig)
-    return fn(*args, **kwargs)
+    return _px("qoder_encode", _qoder_encode_orig)(*args, **kwargs)
 
 
 def _dns_resolve_timeout(*args, **kwargs):

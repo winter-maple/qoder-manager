@@ -100,7 +100,7 @@ check("#50 start.bat 日志重定向到文件", "RedirectStandardOutput" in _sta
 check("#50 stop.bat 读 pid 文件并校验命令行（不误杀别的 python）",
       "qoder_proxy" in _stop and "CommandLine" in _stop
       and "Stop-Process" in _stop)
-_src = open(os.path.join(_root, "qoder_proxy.py"), encoding="utf-8").read()
+_src = read_proxy_sources()
 check("#50 服务端支持 --pid-file 并在退出时删除",
       "--pid-file" in _src and "atexit.register" in _src)
 
@@ -142,7 +142,7 @@ check("#51b 普通 403 的重试轮次不变（不因排队逻辑放宽）",
 _msg, _type = P.friendly_upstream_error(403, _DETAIL)
 check("#51b 排队错误给可读文案（含 10605/RESOURCE_LIMIT 与稍后重试）",
       _type == "upstream_queued" and "排队" in _msg, (_type, _msg[:40]))
-_src51 = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_upstream_policy.py"))
+_src51 = read_proxy_sources()
 check("#51b 非流式聚合也留出排队轮次",
       "TRANSIENT_MAX_RETRIES + 1 + QUEUE_MAX_ROUNDS" in _src51)
 

@@ -44,11 +44,11 @@ _no = S._clean_key_entry({"key": "sk-z"})
 check("#69 没有 note 时为空串", _no.get("note") == "")
 
 # ---------------------------------------------------------------- 端点与面板
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = read_proxy_sources()
 check("#69 POST /accounts/note 存在", 'if path == "/accounts/note":' in _src)
 _seg = _src.split('if path == "/accounts/note":')[1][:2500]
 check("#69 备注端点要求面板会话", "_panel_ok()" in _seg)
-check("#69 备注端点保存到磁盘", ".save(ACCOUNTS_DIR)" in _seg)
+check("#69 备注端点保存到磁盘", bool(re.search(r"\.save\((?:r\.)?ACCOUNTS_DIR\)", _seg)))
 check("#69 备注长度受限（120）", "[:120]" in _seg)
 
 finish()

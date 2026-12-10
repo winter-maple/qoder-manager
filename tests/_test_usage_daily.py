@@ -225,7 +225,7 @@ try:
     check("realm 大小写归一（共享缓存）", a1 is a2)
 
     # 端点已注册（路由存在，不是 404）
-    src = open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+    src = read_proxy_sources()
     check("路由 /usage/daily 已注册", 'if path == "/usage/daily":' in src)
     check("端点带 _authorized() 门禁",
           'if path == "/usage/daily":' in src

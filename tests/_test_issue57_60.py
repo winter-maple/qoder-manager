@@ -127,7 +127,7 @@ try:
 finally:
     P.ACCOUNTS_DIR = _old_dir
 _src58 = (
-    open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+    read_proxy_sources()
     + "\n"
     + open(os.path.join(ROOT, "qoder_models.py"), encoding="utf-8").read()
 )
@@ -143,6 +143,6 @@ check("#57 容器探测函数可用（返回 bool）",
 check("#57 启动时会针对「容器 + intl 账号」告警",
       "container egress + intl accounts detected" in _src58)
 check("#57 告警不阻断启动（只 log WARN）",
-      "level=\"WARN\", tag=\"realm\"" in _src58)
+      bool(re.search(r'level="WARN",\s*tag="realm"', _src58)))
 
 finish()

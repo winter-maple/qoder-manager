@@ -161,12 +161,12 @@ for name, det, want in (("排队", QUEUED, "RATE_LIMIT"), ("额度 112", QUOTA11
               (st, dsh_classify(sdk_message(st, m)), m[-120:]))
 
 print("[#137-5] 流内错误帧与 Responses 失败帧也走同一映射（源码落点）")
-_src = "\n".join(open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_inference_routes.py"))
+_src = read_proxy_sources()
 check("chat 流内错误帧 code 经 _client_error_status",
-      '"code": _client_error_status(_cst, etype)' in _src)
+      bool(re.search(r'"code":\s*(?:r\.)?_client_error_status\(_cst,\s*etype\)', _src)))
 check("Responses 失败帧状态经 _client_error_status",
       "_client_error_status(_to_int_status(_pst), _etype)" in _src)
-check("_error 统一映射", "code = _client_error_status(code, err_type)" in _src)
+check("_error 统一映射", bool(re.search(r"code = (?:r\.)?_client_error_status\(code, err_type\)", _src)))
 check("_rate_limited 附带的上游详情也改写", "_neutralize_auth_codes(exc.detail[:200])" in _src)
 
 srv.shutdown()

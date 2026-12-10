@@ -45,33 +45,19 @@ from qoder_tool_recovery import (
 from qoder_usage_stats import _tail_lines as _tail_lines_orig
 
 
-def _p():
-    mod = sys.modules.get("qoder_proxy")
-    if mod is None:
-        import qoder_proxy as mod
-    return mod
-
-
-def _px(name, fallback):
-    mod = sys.modules.get("qoder_proxy")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return fallback
+from qoder_runtime import get_runtime as _p, resolve_attr as _px
 
 
 def aggregate_stream(*args, **kwargs):
-    fn = getattr(sys.modules.get("qoder_proxy"), "aggregate_stream", _aggregate_stream)
-    return fn(*args, **kwargs)
+    return _px("aggregate_stream", _aggregate_stream)(*args, **kwargs)
 
 
 def _tail_lines(*args, **kwargs):
-    fn = getattr(sys.modules.get("qoder_proxy"), "_tail_lines", _tail_lines_orig)
-    return fn(*args, **kwargs)
+    return _px("_tail_lines", _tail_lines_orig)(*args, **kwargs)
 
 
 def catalog_meta_for(*args, **kwargs):
-    fn = getattr(sys.modules.get("qoder_proxy"), "catalog_meta_for", _catalog_meta_for)
-    return fn(*args, **kwargs)
+    return _px("catalog_meta_for", _catalog_meta_for)(*args, **kwargs)
 
 
 def log(*args, **kwargs):

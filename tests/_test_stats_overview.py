@@ -90,7 +90,6 @@ check("custom 区间按 since/until 过滤",
       P.compute_usage_stats(range="custom", since=_now - 7200,
                             until=_now)["kpi"]["requests"] <= 3)
 
-check("统计接口已挂路由", "/usage/stats" in io.open(
-      os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read())
+check("统计接口已挂路由", "/usage/stats" in read_proxy_sources())
 
 finish()

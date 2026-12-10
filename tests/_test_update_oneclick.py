@@ -119,7 +119,7 @@ check("容器里拒绝自更新并给出 docker 指令",
 check("loopback 判定",
       P._is_loopback("127.0.0.1") and P._is_loopback("::1")
       and not P._is_loopback("10.0.0.5"))
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = read_proxy_sources()
 check("POST /update/apply 存在", 'if path == "/update/apply":' in _src)
 check("更新端点要求面板会话",
       'if path == "/update/apply":' in _src
@@ -128,7 +128,7 @@ check("更新端点默认只允许本机",
       "_update_allow_remote()" in _src and "_is_loopback(" in _src)
 check("支持 QD_UPDATE_DISABLE 禁用", "QD_UPDATE_DISABLE" in _src)
 check("更新后自动重启（按原 argv）",
-      "schedule_restart(_LAUNCH_ARGV" in _src and "_LAUNCH_ARGV = list(sys.argv)" in _src)
+      bool(re.search(r"schedule_restart\((?:r\.)?_LAUNCH_ARGV", _src)) and "_LAUNCH_ARGV = list(sys.argv)" in _src)
 check("GET /update/plan 预检存在", 'if path == "/update/plan":' in _src)
 check("schedule_restart 无 argv 时返回 False", U.schedule_restart([]) is False)
 

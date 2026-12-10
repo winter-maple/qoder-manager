@@ -12,7 +12,7 @@ P, A = bootstrap()
 declare_suite(__file__, ["qoder_accounts.py", "qoder_account_quota.py", "qoder_proxy.py", "qoder_admin_routes.py"])
 
 _acc_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_accounts.py", "qoder_account_quota.py"))
-_src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py"))
+_src = read_proxy_sources()
 
 print("[#141] 归一器：把任意额度响应拆成构成")
 _pay = {

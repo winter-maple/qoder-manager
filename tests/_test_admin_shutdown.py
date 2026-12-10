@@ -206,9 +206,9 @@ srv2.server_close()
 
 # ---------------------------------------------------------------- 3) 源码接线
 print("[3] 源码接线（main 必须登记监听器，前端必须留有入口）")
-src = "\n".join(io.open(os.path.join(ROOT, _f), encoding="utf-8").read() for _f in ("qoder_proxy.py", "qoder_admin_routes.py"))
+src = read_proxy_sources()
 check("main 把 server 登记为 _ACTIVE_SERVER",
-      "global _ACTIVE_SERVER" in src and "_ACTIVE_SERVER = server" in src)
+      "_ACTIVE_SERVER = server" in src)
 check("关停走独立线程（避免阻塞请求响应）",
       "threading.Thread(target=_run, name=\"qd-shutdown\"" in src)
 check("延迟关闭在 shutdown 之前 sleep（先让响应发出去）",

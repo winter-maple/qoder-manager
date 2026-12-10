@@ -10,7 +10,7 @@ from _suite_head import *          # noqa: F401,F403
 P, A = bootstrap()
 declare_suite(__file__, ["qoder_proxy.py"])
 
-_src = io.open(os.path.join(ROOT, "qoder_proxy.py"), encoding="utf-8").read()
+_src = read_proxy_sources()
 
 print("[#129] 后端已经把积分写进每一行")
 check("_extract_usage 读 credits（复数优先，兼容单数）",
