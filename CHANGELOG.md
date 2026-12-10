@@ -7,6 +7,30 @@
 - **v1.0.0** 起作为 **qoder2api** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.109`；下方保留历史内核演进记录以供追溯。
 
+## v1.1.14 — 全仓代码审查加固：HTTP Keep-Alive、用量持久化、Redis 连接池与 CI 供应链锁定（2026-12-10）
+
+### 修复
+
+- **HTTP/1.1 Keep-Alive 提前拒绝防连接错位**：
+  - `qoder_wb_compat.py` / `qoder_wb_admin.py` / `qoder_wb_accounts.py` / `qoder_proxy.py` 在未消费请求体或提前返回 401/403/404/409/429 时自动排空小体积残余请求体、显式关闭连接并执行 `SHUT_WR` 半关闭；修复 `PUT`/`PATCH`/`DELETE` 复用连接时的 `_body_consumed` 状态残留。
+- **用量汇总刷新竞态与完整清空**：
+  - `qoder_proxy.py` 为 `usage-summary.json` 引入单调修订号追踪，防止并发旧快照清除脏标记或回写覆盖新统计；修复 `QD_USAGE_SUMMARY_INTERVAL=0` 时退出不刷盘的问题；在自更新重启与控制台关闭强退前统一执行落盘、删除 PID 文件与关闭监听套接字。
+  - `POST /api/logs/clear` 同步清理轮转归档日志、`usage-summary.json` 与报表内存缓存，彻底消除清空后历史指标残留。
+- **Responses 排队可观测性与按 Key 用量重置**：
+  - `/v1/responses` 流式排队重试在 `visible` 模式下发 `response.qoder_queue` 事件，并补齐排队断连错误记录的 `session_trace`。
+  - 实现 `POST /api/keys/<id>/reset-usage` 非破坏性按 Key 用量水位（`usage_reset_at`）重置：不改写 `usage.jsonl` 审计日志、不影响其他 Key，重置后新流量正常累计。
+
+### 安全与稳定性
+
+- **并发、连接池与落盘原子性加固**：
+  - 为 Windows `kernel32` ctypes `OpenProcess`/`WaitForSingleObject`/`CloseHandle`/`SetConsoleCtrlHandler` 显式声明 64 位 `HANDLE` 签名；补齐更新器 `state()` / `installer_proc` 锁保护与 `local_vm_status()` 防御拷贝。
+  - `qoder_session_cache.py` 的 `RedisClient` 新增有界连接池（默认上限 8、空闲 TTL 60s）与失效连接透明重连；`qoder_settings.py` / `qoder_accounts.py` / `qoder_proxy.py` 原子写盘补齐 `fsync`；`/settings/save` 与 `/api/qoder/settings` 改为全量预校验通过后再落盘。
+  - `qoder_net_policy.py` 支持尾部点号回环主机（如 `localhost.`）；`qoder_updater.py` 保护目录判定改为大小写不敏感；`GET /api/accounts/export` 补齐 `nosniff` / `DENY` / `no-store` 安全响应头。
+- **Windows 桌面端、安装器与 CI 供应链安全**：
+  - `allow-firewall.bat` 提权前增加非提权规则存在性检查并将规则限定在 `profile=private`；`windows/installer/build-setup.ps1` 将 `SECURITY.md` 纳入安装包文档。
+  - 修复 `qoder2api.cs` 子进程/`_healthTimer` 释放细节，移除 `qoder2apiSetup.cs` 未读取的 `RedirectStandardOutput` 防管道阻塞。
+  - 将 `.github/workflows/*.yml` 中全部 10 个第三方 Action 固定到 40 位完整 Commit SHA，并为 `tests.yml` 补充顶层最小权限声明 `permissions: contents: read`；新增回归套件 `tests/_test_review_audit_fixes.py`（26 项检查），全部 171 个 Python 套件（5,274 项检查）与前端测试/静态导出全绿通过。
+
 ## v1.1.13 — Windows 桌面端后台零 WebView2 内存释放与原生体验升级（2026-12-10）
 
 ### 改进
