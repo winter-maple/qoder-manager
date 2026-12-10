@@ -31,21 +31,24 @@ _orig_log, _orig_ud = P.USAGE_LOG, P.USAGE_DIR
 P.USAGE_DIR = _tmp
 P.USAGE_LOG = os.path.join(_tmp, "usage.jsonl")
 now = time.time()
+_lt = time.localtime(now)
+_day_start = time.mktime((_lt.tm_year, _lt.tm_mon, _lt.tm_mday, 0, 0, 0, 0, 0, -1))
+_step = min(60.0, max(0.01, (now - _day_start) / 5.0))
 rows = [
     # 全价：20 万 prompt、0 缓存
-    {"at": now - 60, "model": "DeepSeek-Flash", "prompt_tokens": 200000,
+    {"at": now - _step * 1, "model": "DeepSeek-Flash", "prompt_tokens": 200000,
      "completion_tokens": 100, "total_tokens": 200100,
      "cached_tokens": 0, "credit": 300.0},
     # 全价：刚好 10 万
-    {"at": now - 120, "model": "DeepSeek-Flash", "prompt_tokens": 100000,
+    {"at": now - _step * 2, "model": "DeepSeek-Flash", "prompt_tokens": 100000,
      "completion_tokens": 50, "total_tokens": 100050,
      "cached_tokens": 0, "credit": 100.0},
     # 不算：缓存命中
-    {"at": now - 180, "model": "DeepSeek-Flash", "prompt_tokens": 200000,
+    {"at": now - _step * 3, "model": "DeepSeek-Flash", "prompt_tokens": 200000,
      "completion_tokens": 50, "total_tokens": 200050,
      "cached_tokens": 150000, "credit": 10.0},
     # 不算：prompt 小
-    {"at": now - 240, "model": "DeepSeek-Flash", "prompt_tokens": 5000,
+    {"at": now - _step * 4, "model": "DeepSeek-Flash", "prompt_tokens": 5000,
      "completion_tokens": 50, "total_tokens": 5050,
      "cached_tokens": 0, "credit": 1.0},
 ]
