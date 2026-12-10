@@ -23,8 +23,8 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("qoder2api")]
 [assembly: AssemblyDescription("qoder2api Desktop Application (WebView2 + System Tray)")]
 [assembly: AssemblyProduct("qoder2api")]
-[assembly: AssemblyVersion("1.1.14.0")]
-[assembly: AssemblyFileVersion("1.1.14.0")]
+[assembly: AssemblyVersion("1.1.15.0")]
+[assembly: AssemblyFileVersion("1.1.15.0")]
 
 namespace qoder2apiDesktop
 {

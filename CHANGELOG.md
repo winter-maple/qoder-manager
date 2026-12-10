@@ -7,6 +7,22 @@
 - **v1.0.0** 起作为 **qoder2api** 独立开源项目发布，遵循语义化版本（`MAJOR.MINOR.PATCH`）。
 - 底层反代网关内核对齐 `qoder2api-hub v1.10.6` 与官方 `qodercli 1.1.109`；下方保留历史内核演进记录以供追溯。
 
+## v1.1.15 — 后端架构模块化重构：`qoder_proxy` 与 `qoder_accounts` 高内聚拆解（2026-12-11）
+
+### 重构与架构改进
+
+- **网关核心模块化（Phase 1：`qoder_proxy.py` 5,580 行 → 1,096 行，-80.4%）**：
+  - 新增统一运行时外观层 `qoder_runtime.py`（`GatewayRuntime` / `get_runtime()` / `resolve_attr()` / `set_if_loaded()`），将全仓 16 个 proxy 领域模块收口至单一边界，支持单测 `overrides` 隔离且保持对既有 `mock.patch.object(qoder_proxy, ...)` 100% 透明兼容。
+  - 按职责拆出 6 个纯标准库模块：`qoder_http_security.py`（模型闸门/SSRF/CORS/CSRF/限速/前缀缓存）、`qoder_usage_store.py`（用量提取/JSONL 轮转/`usage-summary.json` 原子持久化）、`qoder_http_base.py`（`HttpBaseMixin`）、`qoder_chat_routes.py`（`ChatRoutesMixin`）、`qoder_panel_routes.py`（`PanelRoutesMixin`）与 `qoder_cli.py`（`main()`/信号与独占端口/PID 锁/日志环/版本检测/备份）。
+- **账号子系统模块化（Phase 2：`qoder_accounts.py` 3,933 行 → 1,522 行，-61.3%）**：
+  - 按职责拆出 3 个纯标准库模块：`qoder_account_net.py`（企业 VPC 端点/SSRF/全局与单账号出站代理/重定向限制/`http_json`）、`qoder_account_helpers.py`（额度探测与归一化/签到周期与退避数学/当日用量折叠/Token 与 PKCE/`AccountAuthMixin`）及 `qoder_account_pool.py`（`SessionAffinity` 与 `AccountPool` 调度/VPC 快照切换/OAuth 与 PAT 导入）。
+  - `qoder_proxy.py` 与 `qoder_accounts.py` 保留全部运行期状态锁与向后兼容门面重导出，零外部依赖、零外部 API 破坏。
+
+### 构建与测试守卫
+
+- 同步更新 `Dockerfile` `COPY` 清单与 `docs/development.md` 模块架构说明，全套 Windows 便携包、安装包、自更新包与 Docker 镜像开箱包含全部新模块。
+- 新增架构守卫套件 `tests/_test_backend_modularization.py`（27 项检查），锁定 `GatewayRuntime` 隔离、单一运行时边界、主门面行数预算、Mixin 组合、兼容导出与零第三方依赖；强化 `tests/_test_proxy_invariant.py` 覆盖全部新拆出模块，全部 172 个 Python 套件（5,301 项检查）绿灯通过。
+
 ## v1.1.14 — 全仓代码审查加固：HTTP Keep-Alive、用量持久化、Redis 连接池与 CI 供应链锁定（2026-12-10）
 
 ### 修复
