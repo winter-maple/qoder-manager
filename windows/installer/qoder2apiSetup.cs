@@ -959,9 +959,7 @@ if (-not $Silent) {
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.RedirectStandardInput = true;
-            psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
-            psi.StandardOutputEncoding = Encoding.UTF8;
             psi.StandardErrorEncoding = Encoding.UTF8;
             psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
 

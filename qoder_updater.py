@@ -668,7 +668,7 @@ def plan_update(release_root, root=None):
     """列出会被替换的文件（相对路径），跳过保护路径与非代码文件。"""
     out = []
     for dirpath, dirnames, filenames in os.walk(release_root):
-        dirnames[:] = [d for d in dirnames if d not in PROTECTED_TOP
+        dirnames[:] = [d for d in dirnames if d.lower() not in _PROTECTED_TOP_LOWER
                        and not d.startswith(".tmp")
                        and not _is_link_or_reparse(os.path.join(dirpath, d))]
         for name in filenames:
@@ -678,7 +678,7 @@ def plan_update(release_root, root=None):
             if _is_link_or_reparse(full):
                 continue
             rel = os.path.relpath(full, release_root).replace("\\", "/")
-            if rel.split("/")[0] in PROTECTED_TOP:
+            if rel.split("/")[0].lower() in _PROTECTED_TOP_LOWER:
                 continue
             if not name.lower().endswith(COPY_SUFFIXES):
                 continue
@@ -904,12 +904,20 @@ _RESTART_TRAMPOLINE = (
     "deadline = time.monotonic() + 10.0\n"
     "if os.name == 'nt':\n"
     "    import ctypes\n"
-    "    h = ctypes.windll.kernel32.OpenProcess(0x00100000, False, ppid)\n"
+    "    from ctypes import wintypes\n"
+    "    k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+    "    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]\n"
+    "    k32.OpenProcess.restype = wintypes.HANDLE\n"
+    "    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]\n"
+    "    k32.WaitForSingleObject.restype = wintypes.DWORD\n"
+    "    k32.CloseHandle.argtypes = [wintypes.HANDLE]\n"
+    "    k32.CloseHandle.restype = wintypes.BOOL\n"
+    "    h = k32.OpenProcess(0x00100000, False, ppid)\n"
     "    if h:\n"
     "        try:\n"
-    "            ctypes.windll.kernel32.WaitForSingleObject(h, 10000)\n"
+    "            k32.WaitForSingleObject(h, 10000)\n"
     "        finally:\n"
-    "            ctypes.windll.kernel32.CloseHandle(h)\n"
+    "            k32.CloseHandle(h)\n"
     "else:\n"
     "    while time.monotonic() < deadline:\n"
     "        try:\n"
@@ -944,7 +952,7 @@ def _restart_spawn_kwargs(cwd):
     return kw
 
 
-def schedule_restart(argv, delay=1.2):
+def schedule_restart(argv, delay=1.2, on_exit=None):
     """延迟重启自己：通过等待父进程退出的短跳板进程重启（避免 EADDRINUSE 与 Windows 闪黑窗）。"""
     args = [sys.executable]
     skip_next = False
@@ -976,6 +984,17 @@ def schedule_restart(argv, delay=1.2):
         except Exception as exc:
             _log("restart failed: %s" % exc, level="ERROR")
             return
+        if callable(on_exit):
+            try:
+                on_exit()
+            except Exception:
+                pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None:
+                    stream.flush()
+            except Exception:
+                pass
         os._exit(0)
 
     threading.Thread(target=_run, daemon=True).start()
@@ -1131,5 +1150,16 @@ def apply_windows_installer_update(
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def installer_proc():
+    with _LOCK:
+        return _STATE.get("installer_proc")
+
+
+def clear_installer_proc():
+    with _LOCK:
+        _STATE["installer_proc"] = None
+
+
 def state():
-    return {"running": _STATE["running"], "last": _STATE["last"]}
+    with _LOCK:
+        return {"running": _STATE["running"], "last": _STATE["last"]}

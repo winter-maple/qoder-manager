@@ -680,12 +680,24 @@ class InferenceRoutesMixin:
                                     cur.close()
                                 except Exception:
                                     pass
+                                _notice = None
+                                _q_wait = _envelope_queue_wait(exc)
+                                if _q_wait > 0 and queue_mode() == "visible":
+                                    _notice = {
+                                        "queued": True,
+                                        "waited_seconds": int(time.time() - t_start),
+                                        "wait_seconds": int(_q_wait),
+                                        "budget_seconds": _p().QUEUE_WAIT_BUDGET_SECS,
+                                        "message": _p().QUEUE_MSG_WAIT_ZH % int(time.time() - t_start),
+                                    }
                                 if not self._wait_for_upstream_retry(
-                                        _envelope_retry_wait(exc, attempts)):
+                                        _envelope_retry_wait(exc, attempts),
+                                        info=_notice, flavor="responses"):
                                     record_error(model, 499, "client disconnected while waiting in queue",
                                                  elapsed_ms=int((time.time() - t_start) * 1000),
                                                  stream=True, account=account.uid if account else None,
-                                                 key_id=self._key_id_for_usage())
+                                                 key_id=self._key_id_for_usage(),
+                                                 session_trace=usage_ctx)
                                     return
                                 try:
                                     # 必须用转换后的 chat 请求体重开：原始

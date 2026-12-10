@@ -69,6 +69,11 @@ class JsonResultCache:
         # Each caller owns its result. Mutations never corrupt a shared snapshot.
         return json.loads(encoded)
 
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+
     def status(self):
         with self._lock:
             return {"entries": len(self._entries), "bytes": self._bytes,

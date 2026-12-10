@@ -745,6 +745,9 @@ def _route_accounts_export(wb, px, handler, method, path, query):
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Disposition", 'attachment; filename="qoder-accounts.json"')
     handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("X-Frame-Options", "DENY")
+    handler.send_header("Cache-Control", "no-store")
     handler.end_headers()
     handler.wfile.write(body)
     return True
@@ -931,7 +934,7 @@ def _route_accounts_import_pat(wb, px, handler, method, path, query):
 
 def _route_accounts_import_desktop(wb, px, handler, method, path, query):
     if not wb._is_direct_loopback(handler):
-        wb._detail_error(handler, 403, "仅允许本机回环扫描或导入本机客户端凭证")
+        wb._detail_error(handler, 403, "仅允许本机回环扫描或导入本机客户端凭证", close_connection=True)
         return True
     body = wb._read_json_body(handler) or {}
     target_path = body.get("path")

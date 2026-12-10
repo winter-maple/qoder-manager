@@ -13,6 +13,7 @@ import fnmatch
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -236,6 +237,11 @@ def save(accounts_dir, data):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
             for attempt in range(10):
                 try:
                     os.replace(tmp, path)
@@ -493,7 +499,7 @@ def _clean_key_entry(entry):
     realm = str(entry.get("realm") or "").strip().lower()
     if realm not in REALMS:
         realm = ""
-    return {
+    entry_out = {
         "id": str(entry.get("id") or secrets.token_hex(6)),
         "name": str(entry.get("name") or "").strip() or "未命名",
         "key": key,
@@ -516,6 +522,15 @@ def _clean_key_entry(entry):
                                if str(entry.get("anthropic_thinking") or "").strip().lower() in ("empty", "off")
                                else ""),
     }
+    raw_reset = entry.get("usage_reset_at")
+    if raw_reset is not None and not isinstance(raw_reset, bool):
+        try:
+            reset_ts = float(raw_reset)
+            if math.isfinite(reset_ts) and reset_ts > 0:
+                entry_out["usage_reset_at"] = reset_ts
+        except (TypeError, ValueError):
+            pass
+    return entry_out
 
 
 def api_keys(accounts_dir):
@@ -709,8 +724,8 @@ def team_max_concurrency(accounts_dir):
     return None
 
 
-def set_team_max_concurrency(accounts_dir, value):
-    """Persist per-account concurrency limit (1..16); 0/None/empty clears override."""
+def parse_team_max_concurrency(value):
+    """Validate and parse team_max_concurrency input; returns (clear_bool, int_or_None)."""
     if isinstance(value, bool):
         raise ValueError("team_max_concurrency must be an integer between %d and %d (or 0 to reset)"
                          % (TEAM_MAX_CONCURRENCY_MIN, TEAM_MAX_CONCURRENCY_MAX))
@@ -738,6 +753,12 @@ def set_team_max_concurrency(accounts_dir, value):
     if not clear and not (TEAM_MAX_CONCURRENCY_MIN <= parsed <= TEAM_MAX_CONCURRENCY_MAX):
         raise ValueError("team_max_concurrency must be an integer between %d and %d (or 0 to reset)"
                          % (TEAM_MAX_CONCURRENCY_MIN, TEAM_MAX_CONCURRENCY_MAX))
+    return clear, (None if clear else parsed)
+
+
+def set_team_max_concurrency(accounts_dir, value):
+    """Persist per-account concurrency limit (1..16); 0/None/empty clears override."""
+    clear, parsed = parse_team_max_concurrency(value)
     with _file_lock(accounts_dir):
         data = _load_for_update(accounts_dir)
         if clear:

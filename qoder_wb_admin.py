@@ -56,15 +56,35 @@ _UPDATE_JOB = {
 # API Keys Mapping Helpers
 # ---------------------------------------------------------------------------
 
-def _key_usage_map(rows):
+def _key_reset_map(entries):
+    """Build {raw_key_id: usage_reset_at_epoch} for per-key non-destructive usage reset."""
+    out = {}
+    for e in entries or ():
+        kid = str(e.get("id") or "")
+        raw = e.get("usage_reset_at")
+        if kid and raw is not None and not isinstance(raw, bool):
+            try:
+                ts = float(raw)
+                if math.isfinite(ts) and ts > 0:
+                    out[kid] = ts
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _key_usage_map(rows, reset_map=None):
     wb = _wb()
     today = wb._local_day(time.time())
+    resets = reset_map or {}
     out = {}
     for r in rows:
         if r["error"]:
             continue
         kid = r["key_id_raw"]
         if not kid:
+            continue
+        reset_at = resets.get(kid)
+        if reset_at and r["ts"] <= reset_at:
             continue
         slot = out.setdefault(kid, {"tokens": 0, "daily_tokens": 0, "credit": 0.0, "last": None})
         tok = r["total_tokens"]
@@ -420,7 +440,8 @@ def _sync_installer_exit(px):
                 if persisted.get("logs"):
                     _UPDATE_JOB["logs"] = _format_update_logs(persisted.get("logs"))
         return
-    proc = getattr(px.qoder_updater, "_STATE", {}).get("installer_proc")
+    proc_fn = getattr(px.qoder_updater, "installer_proc", None)
+    proc = proc_fn() if callable(proc_fn) else getattr(px.qoder_updater, "_STATE", {}).get("installer_proc")
     rc = None
     if proc is not None and callable(getattr(proc, "poll", None)):
         try:
@@ -593,6 +614,7 @@ def _run_system_update_job(px, install_mode, target_tag=None):
             ok = bool(res.get("ok"))
             noop = bool(res.get("noop"))
             restarting = bool(ok and not noop and res.get("restarting"))
+            logs_tail = []
             with _UPDATE_JOB_LOCK:
                 _UPDATE_JOB["from_version"] = str(res.get("from") or px.VERSION)
                 _UPDATE_JOB["to_version"] = str(res.get("to") or "")
@@ -622,6 +644,7 @@ def _run_system_update_job(px, install_mode, target_tag=None):
                     _UPDATE_JOB["finished_at"] = int(time.time())
                     _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
                     _UPDATE_JOB["logs"].append({"ts": int(time.time()), "level": "error", "text": _UPDATE_JOB["error"]})
+                logs_tail = [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]]
             if not ok:
                 px.qoder_updater.write_persisted_status(status_file, {
                     "ok": False, "running": False, "step": "failed", "mode": install_mode,
@@ -629,7 +652,7 @@ def _run_system_update_job(px, install_mode, target_tag=None):
                     "started_at": int(started), "finished_at": int(time.time()),
                     "error": str(res.get("error") or "update failed")[:300],
                     "rolled_back": bool(res.get("rolled_back")),
-                    "logs": [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]],
+                    "logs": logs_tail,
                 })
             elif restarting and proc is not None:
                 def _watch_installer():
@@ -654,16 +677,24 @@ def _run_system_update_job(px, install_mode, target_tag=None):
         restarted = False
         if ok and not noop:
             _append_update_log("restarting", "Scheduling gateway restart")
+            with _UPDATE_JOB_LOCK:
+                restart_logs = [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]]
             px.qoder_updater.write_persisted_status(status_file, {
                 "ok": None, "running": True, "step": "restarting", "mode": install_mode,
                 "from": str(res.get("from") or px.VERSION),
                 "to": str(res.get("to") or ""),
                 "version": str(res.get("to") or ""),
                 "started_at": int(started), "restarting": True, "error": "",
-                "logs": [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]],
+                "logs": restart_logs,
             })
-            restarted = bool(px.qoder_updater.schedule_restart(px._LAUNCH_ARGV, delay=1.5))
+            _on_exit = getattr(px, "_before_forced_exit", None)
+            try:
+                restarted = bool(px.qoder_updater.schedule_restart(
+                    px._LAUNCH_ARGV, delay=1.5, on_exit=_on_exit))
+            except TypeError:
+                restarted = bool(px.qoder_updater.schedule_restart(px._LAUNCH_ARGV, delay=1.5))
 
+        logs_tail = []
         with _UPDATE_JOB_LOCK:
             _UPDATE_JOB["from_version"] = str(res.get("from") or px.VERSION)
             _UPDATE_JOB["to_version"] = str(res.get("to") or "")
@@ -690,6 +721,7 @@ def _run_system_update_job(px, install_mode, target_tag=None):
                 _UPDATE_JOB["finished_at"] = int(time.time())
                 _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
                 _UPDATE_JOB["logs"].append({"ts": int(time.time()), "level": "error", "text": _UPDATE_JOB["error"]})
+            logs_tail = [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]]
         if not ok:
             px.qoder_updater.write_persisted_status(status_file, {
                 "ok": False, "running": False, "step": "failed", "mode": install_mode,
@@ -697,7 +729,7 @@ def _run_system_update_job(px, install_mode, target_tag=None):
                 "started_at": int(started), "finished_at": int(time.time()),
                 "error": str(res.get("error") or "update failed")[:300],
                 "rolled_back": bool(res.get("rolled_back")),
-                "logs": [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]],
+                "logs": logs_tail,
             })
     except Exception as exc:
         err = str(exc)[:300]
@@ -709,13 +741,14 @@ def _run_system_update_job(px, install_mode, target_tag=None):
             _UPDATE_JOB["finished_at"] = int(time.time())
             _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
             _UPDATE_JOB["logs"].append({"ts": int(time.time()), "level": "error", "text": err})
+            err_logs = [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]]
         try:
             px.qoder_updater.write_persisted_status(status_file, {
                 "ok": False, "running": False, "step": "failed", "mode": install_mode,
                 "from": px.VERSION, "to": "",
                 "started_at": int(started), "finished_at": int(time.time()),
                 "error": err, "rolled_back": False,
-                "logs": [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]],
+                "logs": err_logs,
             })
         except Exception:
             pass
@@ -739,6 +772,7 @@ def _route_login(wb, px, handler, method, path, query):
         wb._detail_error(
             handler, 403,
             "面板未设置密码：请先在终端运行 python qoder_proxy.py --set-panel-password",
+            close_connection=True,
         )
         return True
     try:
@@ -1013,8 +1047,9 @@ def _route_restart(wb, px, handler, method, path, query):
 
 def _route_keys_get(wb, px, handler, method, path, query):
     rows = wb._load_usage_rows(px)
-    umap = _key_usage_map(rows)
-    keys = [_map_key_entry(e, umap) for e in px.configured_keys()]
+    configured = px.configured_keys()
+    umap = _key_usage_map(rows, _key_reset_map(configured))
+    keys = [_map_key_entry(e, umap) for e in configured]
     handler._json(200, keys)
     return True
 
@@ -1141,7 +1176,8 @@ def _route_key_item(wb, px, handler, method, path, query, match):
         except Exception as exc:
             wb._detail_error(handler, 400, str(exc))
             return True
-        handler._json(200, _map_key_entry(updated, _key_usage_map(wb._load_usage_rows(px))))
+        handler._json(200, _map_key_entry(
+            updated, _key_usage_map(wb._load_usage_rows(px), _key_reset_map([updated]))))
         return True
 
     if not action and method == "DELETE":
@@ -1187,7 +1223,41 @@ def _route_key_item(wb, px, handler, method, path, query, match):
         }, extra_headers={"Cache-Control": "no-store"})
         return True
     if action == "reset-usage" and method == "POST":
-        handler._json(200, {"ok": True})
+        reset_ts = round(time.time(), 6)
+
+        def _reset_key(all_entries):
+            target_idx = next(
+                (i for i, e in enumerate(all_entries)
+                 if str(e.get("id") or "") == kid or str(wb.key_int_id(e.get("id") or "")) == kid),
+                -1,
+            )
+            if target_idx < 0:
+                raise KeyError("密钥不存在")
+            out = list(all_entries)
+            cur = dict(out[target_idx])
+            cur["usage_reset_at"] = reset_ts
+            out[target_idx] = cur
+            return out, cur
+
+        try:
+            if hasattr(px.qoder_settings, "mutate_api_keys"):
+                _, updated = px.qoder_settings.mutate_api_keys(px.ACCOUNTS_DIR, _reset_key)
+            else:
+                all_entries = px.qoder_settings.api_keys(px.ACCOUNTS_DIR)
+                out, updated = _reset_key(all_entries)
+                px.qoder_settings.set_api_keys(px.ACCOUNTS_DIR, out)
+        except KeyError:
+            wb._detail_error(handler, 404, "密钥不存在")
+            return True
+        except OSError as exc:
+            wb._detail_error(handler, 500, "重置密钥用量失败: %s" % exc)
+            return True
+        handler._json(200, {
+            "ok": True,
+            "id": wb.key_int_id(updated.get("id")),
+            "raw_id": str(updated.get("id") or ""),
+            "usage_reset_at": updated.get("usage_reset_at"),
+        })
         return True
     return False
 
@@ -1227,6 +1297,15 @@ def _route_qoder_settings_get(wb, px, handler, method, path, query):
 
 def _route_qoder_settings_post(wb, px, handler, method, path, query):
     body = wb._read_json_body(handler) or {}
+    # Validate all constrained fields before persisting any mutation so 400 never leaves partial writes.
+    try:
+        if "team_max_concurrency" in body:
+            parser = getattr(px.qoder_settings, "parse_team_max_concurrency", None)
+            if callable(parser):
+                parser(body["team_max_concurrency"])
+    except Exception as exc:
+        wb._detail_error(handler, 400, str(exc))
+        return True
     try:
         if "omit_default_system_prompt" in body:
             px.qoder_settings.set_omit_default_system_prompt(px.ACCOUNTS_DIR, bool(body["omit_default_system_prompt"]))
@@ -1530,8 +1609,12 @@ def _route_settings_webhooks_test(wb, px, handler, method, path, query):
         if len(hits) >= _WEBHOOK_TEST_MAX_PER_MIN:
             retry_sec = max(1, int(60.0 - (now_m - hits[0]) + 0.9))
             _WEBHOOK_TEST_RATE_HITS[client_ip] = hits
-            handler._json(429, {"detail": "Webhook 测试请求过于频繁，请 %d 秒后重试" % retry_sec},
-                          extra_headers={"Retry-After": str(retry_sec), "Cache-Control": "no-store"})
+            wb._detail_error(
+                handler, 429,
+                "Webhook 测试请求过于频繁，请 %d 秒后重试" % retry_sec,
+                close_connection=True,
+                extra_headers={"Retry-After": str(retry_sec)},
+            )
             return True
         hits.append(now_m)
         _WEBHOOK_TEST_RATE_HITS[client_ip] = hits
@@ -1742,7 +1825,11 @@ def _route_system_update_status_delete(wb, px, handler, method, path, query):
             "rolled_back": False, "touched": False,
         })
     try:
-        px.qoder_updater._STATE["installer_proc"] = None
+        clear_proc_fn = getattr(px.qoder_updater, "clear_installer_proc", None)
+        if callable(clear_proc_fn):
+            clear_proc_fn()
+        else:
+            px.qoder_updater._STATE["installer_proc"] = None
     except Exception:
         pass
     clear_fn = getattr(px.qoder_updater, "clear_persisted_status", None)
@@ -1754,20 +1841,22 @@ def _route_system_update_status_delete(wb, px, handler, method, path, query):
 
 def _route_system_update_post(wb, px, handler, method, path, query):
     if getattr(px, "UPDATE_DISABLED", False):
-        wb._detail_error(handler, 403, "update is disabled (QD_UPDATE_DISABLE=1)")
+        wb._detail_error(handler, 403, "update is disabled (QD_UPDATE_DISABLE=1)", close_connection=True)
         return True
     install_mode = _update_detect_mode(px)
     if install_mode == "docker":
         wb._detail_error(handler, 409,
                          "运行在容器里：镜像重建会覆盖本地改动，请在宿主机执行 "
-                         "docker compose pull && docker compose up -d")
+                         "docker compose pull && docker compose up -d",
+                         close_connection=True)
         return True
     allow_remote_fn = getattr(px, "_update_allow_remote", None)
     allow_remote = bool(allow_remote_fn()) if callable(allow_remote_fn) else False
     if not allow_remote and not wb._is_direct_loopback(handler):
         wb._detail_error(handler, 403,
                          "update is loopback-only and rejects forwarded requests "
-                         "(set QD_UPDATE_ALLOW_REMOTE=1 to allow)")
+                         "(set QD_UPDATE_ALLOW_REMOTE=1 to allow)",
+                         close_connection=True)
         return True
     body = wb._read_json_body(handler, allow_empty=True)
     target_tag = str((body or {}).get("tag") or "").strip() or None

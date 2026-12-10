@@ -372,15 +372,15 @@ def local_vm_status(realm=None, force=False):
     with _VM_CACHE_LOCK:
         hit = _vm_cache.get(r)
         if hit and not force and now - hit[0] < 300:
-            return hit[1]
+            return dict(hit[1])
     data = run_runtime_info(r)
     vm_info = data.get("vmInfo") if isinstance(data.get("vmInfo"), dict) else {}
     st = vm_status(bridge_vm_info=vm_info, bridge_available=bool(runtime_info_exe(r)))
     st["realm"] = r
     st["bridge_available"] = bool(runtime_info_exe(r))
     with _VM_CACHE_LOCK:
-        _vm_cache[r] = (now, st)
-    return st
+        _vm_cache[r] = (now, dict(st))
+    return dict(st)
 
 
 # ---------------------------------------------------------------------------

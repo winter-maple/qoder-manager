@@ -23,7 +23,7 @@ echo.
 echo (A User Account Control prompt will appear - choose Yes)
 echo.
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$raw = ([string]$env:QD_FW_PORT).Trim(); $port = 0; if ($raw -notmatch '^[0-9]+$' -or -not [int]::TryParse($raw, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { exit 2 }; $q = [char]34; $argStr = 'advfirewall firewall add rule name=' + $q + 'Qoder proxy (TCP ' + $port + ')' + $q + ' dir=in action=allow protocol=TCP localport=' + $port; try { $proc = Start-Process -Verb RunAs -Wait -PassThru -FilePath 'netsh' -ArgumentList $argStr; if (-not $proc) { exit 1 }; exit $proc.ExitCode } catch { Write-Host ('[ERROR] Elevation or netsh failed: ' + $_.Exception.Message); exit 1 }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$raw = ([string]$env:QD_FW_PORT).Trim(); $port = 0; if ($raw -notmatch '^[0-9]+$' -or -not [int]::TryParse($raw, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { exit 2 }; $ruleName = 'Qoder proxy (TCP ' + $port + ')'; & netsh advfirewall firewall show rule name=$ruleName *> $null; if ($LASTEXITCODE -eq 0) { Write-Host ('[INFO] Firewall rule already exists: ' + $ruleName); exit 0 }; $q = [char]34; $argStr = 'advfirewall firewall add rule name=' + $q + 'Qoder proxy (TCP ' + $port + ')' + $q + ' dir=in action=allow protocol=TCP localport=' + $port + ' profile=private'; try { $proc = Start-Process -Verb RunAs -Wait -PassThru -FilePath 'netsh' -ArgumentList $argStr; if (-not $proc) { exit 1 }; exit $proc.ExitCode } catch { Write-Host ('[ERROR] Elevation or netsh failed: ' + $_.Exception.Message); exit 1 }"
 if errorlevel 1 (
   echo.
   echo [ERROR] Failed to add firewall rule for TCP port %PORT%.

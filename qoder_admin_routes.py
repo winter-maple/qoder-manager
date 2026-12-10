@@ -137,7 +137,9 @@ class AdminRoutesMixin:
                 and type(payload["identity_guard"]) is not bool):
             return self._error(400, "identity_guard must be a boolean",
                                "invalid_request_error")
-        reply = {}
+        # Pre-validate every constrained field in the payload before persisting any setting
+        # so an invalid field (400) never leaves earlier fields partially written to disk.
+        cleaned_api_keys = None
         if "api_keys" in payload:
             raw = payload.get("api_keys")
             if not isinstance(raw, list):
@@ -183,7 +185,7 @@ class AdminRoutesMixin:
                     models_val = _prev.get("models")
                 note_val = (str(item.get("note")).strip()
                             if "note" in item else (_prev.get("note") or ""))
-                cleaned.append({
+                candidate = {
                     "id": entry_id,
                     "name": str(item.get("name") or "").strip(),
                     "key": value,
@@ -197,12 +199,55 @@ class AdminRoutesMixin:
                     "anthropic_thinking": (item.get("anthropic_thinking", _prev.get("anthropic_thinking") or "")),
                     "account_ids": item.get("account_ids", _prev.get("account_ids") or []),
                     "account_groups": item.get("account_groups", _prev.get("account_groups") or []),
-                })
+                    "usage_reset_at": item.get("usage_reset_at", _prev.get("usage_reset_at")),
+                }
+                try:
+                    qoder_settings._clean_key_entry(candidate)
+                except ValueError as error:
+                    return self._error(400, str(error), "invalid_request_error")
+                cleaned.append(candidate)
+            cleaned_api_keys = cleaned
+
+        new_key = payload.get("api_key")
+        if new_key is not None:
+            new_key = str(new_key).strip()
+            if new_key and len(new_key) < 4:
+                return self._error(400, "api key must be at least 4 characters",
+                                   "invalid_request_error")
+
+        limit_updates = None
+        if "limits" in payload:
+            raw_limits = payload.get("limits")
+            if not isinstance(raw_limits, dict):
+                return self._error(400, "limits must be an object",
+                                   "invalid_request_error")
+            limit_updates = []
+            for key, scopes in raw_limits.items():
+                if key not in qoder_settings.LIMIT_KEYS:
+                    return self._error(400, "unknown limit: %s" % key,
+                                       "invalid_request_error")
+                if not isinstance(scopes, dict):
+                    return self._error(400, "limits.%s must be an object" % key,
+                                       "invalid_request_error")
+                for scope, value in scopes.items():
+                    if scope not in qoder_settings.LIMIT_SCOPES:
+                        return self._error(400, "unknown scope: %s" % scope,
+                                           "invalid_request_error")
+                    limit_updates.append((key, scope, value))
+
+        if "team_max_concurrency" in payload:
             try:
-                qoder_settings.set_api_keys(_p().ACCOUNTS_DIR, cleaned)
+                qoder_settings.parse_team_max_concurrency(payload["team_max_concurrency"])
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+
+        reply = {}
+        if cleaned_api_keys is not None:
+            try:
+                qoder_settings.set_api_keys(_p().ACCOUNTS_DIR, cleaned_api_keys)
             except ValueError as error:
                 return self._error(400, str(error), "invalid_request_error")
-            reply["api_keys_saved"] = len(cleaned)
+            reply["api_keys_saved"] = len(cleaned_api_keys)
         if "anthropic_thinking" in payload:
             # issue #146：全局 Anthropic thinking 输出模式（empty/off/空串回退）
             reply["anthropic_thinking"] = qoder_settings.set_anthropic_thinking(
@@ -215,36 +260,13 @@ class AdminRoutesMixin:
             qoder_settings.set_auth_disabled(_p().ACCOUNTS_DIR,
                                              payload.get("auth_disabled"))
             reply["auth_disabled"] = bool(payload.get("auth_disabled"))
-        new_key = payload.get("api_key")
         if new_key is not None:
-            new_key = str(new_key).strip()
-            if new_key and len(new_key) < 4:
-                return self._error(400, "api key must be at least 4 characters",
-                                   "invalid_request_error")
             qoder_settings.set_api_key(_p().ACCOUNTS_DIR, new_key)
             _p().API_KEY = new_key
             _p().API_KEY_FILE_SET = True
             reply["api_key_set"] = bool(new_key)
-        if "limits" in payload:
-            raw_limits = payload.get("limits")
-            if not isinstance(raw_limits, dict):
-                return self._error(400, "limits must be an object",
-                                   "invalid_request_error")
-            # 先全量校验、后落盘：避免一半合法一半 400 时留下部分应用。
-            updates = []
-            for key, scopes in raw_limits.items():
-                if key not in qoder_settings.LIMIT_KEYS:
-                    return self._error(400, "unknown limit: %s" % key,
-                                       "invalid_request_error")
-                if not isinstance(scopes, dict):
-                    return self._error(400, "limits.%s must be an object" % key,
-                                       "invalid_request_error")
-                for scope, value in scopes.items():
-                    if scope not in qoder_settings.LIMIT_SCOPES:
-                        return self._error(400, "unknown scope: %s" % scope,
-                                           "invalid_request_error")
-                    updates.append((key, scope, value))
-            for key, scope, value in updates:
+        if limit_updates is not None:
+            for key, scope, value in limit_updates:
                 qoder_settings.set_limit(_p().ACCOUNTS_DIR, key, scope, value)
             reply["limits"] = qoder_settings.limits_data(_p().ACCOUNTS_DIR)
             # task-61：保存后立刻推给池（阈值 + free 名单同批），让配置真正生效；

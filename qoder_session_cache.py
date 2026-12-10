@@ -22,7 +22,7 @@ class RedisProtocolError(Exception):
 
 
 class RedisClient:
-    def __init__(self, url, timeout=0.4):
+    def __init__(self, url, timeout=0.4, max_idle=8, idle_ttl=60.0):
         parsed = urlsplit(url)
         if parsed.scheme not in ("redis", "rediss") or not parsed.hostname:
             raise ValueError("QD_SESSION_REDIS_URL must be redis:// or rediss://")
@@ -35,6 +35,10 @@ class RedisClient:
         self.password = unquote(parsed.password) if parsed.password else None
         self.tls = parsed.scheme == "rediss"
         self.timeout = float(timeout)
+        self.max_idle = max(0, int(max_idle))
+        self.idle_ttl = max(1.0, float(idle_ttl))
+        self._pool_lock = threading.Lock()
+        self._pool = []  # LIFO list of (sock, reader, last_used_mono)
 
     @staticmethod
     def _encode(*parts):
@@ -45,7 +49,7 @@ class RedisClient:
     @staticmethod
     def _read(file):
         kind = file.read(1)
-        line = file.readline()
+        line = file.readline(65536)
         if not kind or not line.endswith(b"\r\n"):
             raise RedisProtocolError("incomplete Redis response")
         line = line[:-2]
@@ -72,28 +76,109 @@ class RedisClient:
             return [RedisClient._read(file) for _ in range(count)]
         raise RedisProtocolError("unsupported Redis reply type")
 
-    def execute(self, *command):
+    @staticmethod
+    def _close_pair(sock, reader):
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:
+                pass
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _call_on(self, sock, reader, *parts):
+        sock.sendall(self._encode(*parts))
+        return self._read(reader)
+
+    def _open(self):
         sock = socket.create_connection((self.host, self.port), self.timeout)
+        reader = None
         try:
             sock.settimeout(self.timeout)
             if self.tls:
                 sock = ssl.create_default_context().wrap_socket(
                     sock, server_hostname=self.host)
                 sock.settimeout(self.timeout)
-            with sock.makefile("rb") as reader:
-                def call(*parts):
-                    sock.sendall(self._encode(*parts))
-                    return self._read(reader)
-                if self.password is not None:
-                    auth = (("AUTH", self.username, self.password)
-                            if self.username else ("AUTH", self.password))
-                    if call(*auth) != "OK":
-                        raise RedisProtocolError("Redis authentication failed")
-                if self.database and call("SELECT", self.database) != "OK":
-                    raise RedisProtocolError("Redis database selection failed")
-                return call(*command)
-        finally:
-            sock.close()
+            reader = sock.makefile("rb")
+            if self.password is not None:
+                auth = (("AUTH", self.username, self.password)
+                        if self.username else ("AUTH", self.password))
+                if self._call_on(sock, reader, *auth) != "OK":
+                    raise RedisProtocolError("Redis authentication failed")
+            if self.database and self._call_on(sock, reader, "SELECT", self.database) != "OK":
+                raise RedisProtocolError("Redis database selection failed")
+            return sock, reader
+        except BaseException:
+            self._close_pair(sock, reader)
+            raise
+
+    def _borrow(self):
+        if self.max_idle <= 0:
+            sock, reader = self._open()
+            return sock, reader, False
+        now = time.monotonic()
+        stale = []
+        picked = None
+        with self._pool_lock:
+            while self._pool:
+                sock, reader, used_at = self._pool.pop()
+                if (now - used_at) < self.idle_ttl:
+                    picked = (sock, reader)
+                    break
+                stale.append((sock, reader))
+        for s, r in stale:
+            self._close_pair(s, r)
+        if picked is not None:
+            return picked[0], picked[1], True
+        sock, reader = self._open()
+        return sock, reader, False
+
+    def _release(self, sock, reader):
+        if self.max_idle <= 0:
+            self._close_pair(sock, reader)
+            return
+        now = time.monotonic()
+        evicted = None
+        with self._pool_lock:
+            if len(self._pool) < self.max_idle:
+                self._pool.append((sock, reader, now))
+            else:
+                evicted = (sock, reader)
+        if evicted is not None:
+            self._close_pair(evicted[0], evicted[1])
+
+    def close(self):
+        with self._pool_lock:
+            items = list(self._pool)
+            self._pool.clear()
+        for sock, reader, _ in items:
+            self._close_pair(sock, reader)
+
+    def execute(self, *command):
+        sock, reader, reused = self._borrow()
+        try:
+            sock.settimeout(self.timeout)
+            result = self._call_on(sock, reader, *command)
+        except (OSError, RedisProtocolError):
+            self._close_pair(sock, reader)
+            if not reused:
+                raise
+            # Stale pooled socket closed by Redis/network: retry once on a fresh connection.
+            sock, reader = self._open()
+            try:
+                sock.settimeout(self.timeout)
+                result = self._call_on(sock, reader, *command)
+            except BaseException:
+                self._close_pair(sock, reader)
+                raise
+        except BaseException:
+            self._close_pair(sock, reader)
+            raise
+        self._release(sock, reader)
+        return result
 
 
 class PrefixSessionCache:

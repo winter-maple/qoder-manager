@@ -115,7 +115,7 @@ def ip_is_public(value):
 
 def is_loopback_host(host):
     """判断主机名或 IP 是否为本机回环地址（含 ::1 与 ::ffff:127.0.0.1）。"""
-    raw = str(host or "").strip().strip("[]").lower()
+    raw = str(host or "").strip().strip("[]").rstrip(".").lower()
     if not raw:
         return False
     if raw == "localhost":

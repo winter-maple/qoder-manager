@@ -2358,11 +2358,34 @@ def _route_logs_clear(wb, px, handler, method, path, query):
             with px._lock:
                 with open(px.USAGE_LOG, "w", encoding="utf-8"):
                     pass
+                for arch_path, _, _, _ in _usage_archive_files(px.USAGE_LOG):
+                    try:
+                        os.remove(arch_path)
+                    except FileNotFoundError:
+                        pass
                 if isinstance(getattr(px, "_usage", None), dict) and callable(getattr(px, "_empty_stats", None)):
                     px._usage.clear()
                     px._usage.update(px._empty_stats())
+                if hasattr(px, "_USAGE_SUMMARY_REV"):
+                    px._USAGE_SUMMARY_REV = int(getattr(px, "_USAGE_SUMMARY_REV", 0)) + 1
+                    px._USAGE_SUMMARY_FLUSHED_REV = px._USAGE_SUMMARY_REV
+                if hasattr(px, "_USAGE_SUMMARY_DIRTY"):
+                    px._USAGE_SUMMARY_DIRTY = False
+            summary_path = getattr(px, "USAGE_SUMMARY", "")
+            if summary_path and os.path.isfile(summary_path):
+                try:
+                    os.remove(summary_path)
+                except FileNotFoundError:
+                    pass
         with _USAGE_CACHE_LOCK:
             _USAGE_CACHE["size"] = -1
+            _USAGE_CACHE["archives_sig"] = ()
+            _USAGE_CACHE["archive_rows"] = []
+            _USAGE_CACHE["live_rows"] = []
+            _USAGE_CACHE["rows"] = []
+        report_cache = getattr(px, "_USAGE_REPORT_CACHE", None)
+        if report_cache is not None and callable(getattr(report_cache, "clear", None)):
+            report_cache.clear()
     except OSError as exc:
         wb._detail_error(handler, 500, str(exc))
         return True

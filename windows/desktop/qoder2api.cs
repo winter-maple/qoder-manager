@@ -674,6 +674,11 @@ namespace qoder2apiDesktop
                         hProcess = pi.hProcess;
                         spawnedPid = pi.dwProcessId;
                         _knownPid = spawnedPid;
+                        if (_ownedProc != null)
+                        {
+                            try { _ownedProc.Dispose(); } catch { }
+                            _ownedProc = null;
+                        }
                         try { _ownedProc = Process.GetProcessById(spawnedPid); }
                         catch { _ownedProc = null; }
                     }
@@ -775,6 +780,7 @@ namespace qoder2apiDesktop
                         if (!_ownedProc.HasExited) targets.Add(_ownedProc.Id);
                     }
                     catch { }
+                    try { _ownedProc.Dispose(); } catch { }
                     _ownedProc = null;
                 }
             }
@@ -795,25 +801,27 @@ namespace qoder2apiDesktop
                 {
                     try
                     {
-                        Process proc = Process.GetProcessById(pid);
-                        bool exited = false;
-                        // Try graceful stop first (CTRL_BREAK_EVENT -> Python SIGBREAK -> server_close + atexit)
-                        if (TrySendGracefulBreak(pid))
+                        using (Process proc = Process.GetProcessById(pid))
                         {
-                            try { exited = proc.WaitForExit(3000); }
-                            catch { exited = true; }
-                        }
-                        if (!exited)
-                        {
-                            try
+                            bool exited = false;
+                            // Try graceful stop first (CTRL_BREAK_EVENT -> Python SIGBREAK -> server_close + atexit)
+                            if (TrySendGracefulBreak(pid))
                             {
-                                if (!proc.HasExited)
-                                {
-                                    proc.Kill();
-                                    proc.WaitForExit(3000);
-                                }
+                                try { exited = proc.WaitForExit(3000); }
+                                catch { exited = true; }
                             }
-                            catch { }
+                            if (!exited)
+                            {
+                                try
+                                {
+                                    if (!proc.HasExited)
+                                    {
+                                        proc.Kill();
+                                        proc.WaitForExit(3000);
+                                    }
+                                }
+                                catch { }
+                            }
                         }
                     }
                     catch { }
@@ -1902,7 +1910,7 @@ namespace qoder2apiDesktop
         {
             _disposingApp = true;
             try { if (_trayReleaseTimer != null) { _trayReleaseTimer.Stop(); _trayReleaseTimer.Dispose(); } } catch { }
-            try { if (_healthTimer != null) _healthTimer.Stop(); } catch { }
+            try { if (_healthTimer != null) { _healthTimer.Stop(); _healthTimer.Dispose(); } } catch { }
             try { if (_webView != null) { _webView.Dispose(); _webView = null; } } catch { }
             try { if (_trayIcon != null) { _trayIcon.Visible = false; _trayIcon.Dispose(); } } catch { }
             if (_stopGatewayOnExit)

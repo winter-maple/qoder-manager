@@ -508,7 +508,10 @@ def install_console_close_handler(on_close=None):
             return False
 
         handler = PHANDLER_ROUTINE(_handler)   # keep the callback referenced
-        if not ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, True):
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.SetConsoleCtrlHandler.argtypes = [PHANDLER_ROUTINE, wintypes.BOOL]
+        kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+        if not kernel32.SetConsoleCtrlHandler(handler, True):
             return None
         return handler
     except Exception:
@@ -1309,13 +1312,13 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
             if k in fields:
                 per[k] += fields[k]
         now_flush = time.time()
+        _mark_usage_summary_dirty()
+        summary_rev = _USAGE_SUMMARY_REV
         summary = None
         if (_USAGE_SUMMARY_FLUSH_INTERVAL > 0
                 and (now_flush - _USAGE_SUMMARY_LAST_FLUSH) >= _USAGE_SUMMARY_FLUSH_INTERVAL):
             summary = copy.deepcopy(_usage)
-        else:
-            _mark_usage_summary_dirty()
-    _persist_usage(row, summary, "usage persist failed")
+    _persist_usage(row, summary, "usage persist failed", summary_rev)
     # 同步更新内存当日计数，使 daily_token/credit/model 护栏立即生效（无需等待 30min 折叠）
     try:
         if acc is not None and callable(getattr(acc, "note_daily_usage", None)):
@@ -1358,6 +1361,8 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
 _USAGE_IO_LOCK = threading.Lock()
 _USAGE_SUMMARY_LAST_FLUSH = 0.0
 _USAGE_SUMMARY_DIRTY = False
+_USAGE_SUMMARY_REV = 0
+_USAGE_SUMMARY_FLUSHED_REV = 0
 try:
     _USAGE_SUMMARY_FLUSH_INTERVAL = max(
         0.0, float(os.environ.get("QD_USAGE_SUMMARY_INTERVAL", "30") or "30"))
@@ -1406,12 +1411,14 @@ def _maybe_rotate_usage_log(usage_dir, log_path):
 
 
 def _mark_usage_summary_dirty():
-    global _USAGE_SUMMARY_DIRTY
+    """Increment summary revision and mark dirty. Caller must hold _lock."""
+    global _USAGE_SUMMARY_DIRTY, _USAGE_SUMMARY_REV
+    _USAGE_SUMMARY_REV += 1
     _USAGE_SUMMARY_DIRTY = True
 
 
 def _atomic_write_text(path, text, encoding="utf-8"):
-    """Write text atomically via a unique mkstemp temp file + os.replace."""
+    """Write text atomically via a unique mkstemp temp file + fsync + os.replace."""
     target = Path(path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(
@@ -1419,6 +1426,11 @@ def _atomic_write_text(path, text, encoding="utf-8"):
     try:
         with os.fdopen(fd, "w", encoding=encoding) as fh:
             fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         os.replace(tmp_path, str(target))
     except Exception:
         try:
@@ -1441,13 +1453,13 @@ def _bounded_cache_put(cache, key, value, max_entries=64):
 
 def flush_usage_summary(force=False):
     """Flush usage-summary.json atomically if dirty (or when force=True)."""
-    global _USAGE_SUMMARY_LAST_FLUSH, _USAGE_SUMMARY_DIRTY
-    if _USAGE_SUMMARY_FLUSH_INTERVAL <= 0 and not force:
-        return False
+    global _USAGE_SUMMARY_LAST_FLUSH, _USAGE_SUMMARY_DIRTY, _USAGE_SUMMARY_FLUSHED_REV
     with _lock:
-        if not force and not _USAGE_SUMMARY_DIRTY:
+        is_dirty = bool(_USAGE_SUMMARY_DIRTY or _USAGE_SUMMARY_REV > _USAGE_SUMMARY_FLUSHED_REV)
+        if not force and not is_dirty:
             return False
         summary = copy.deepcopy(_usage)
+        snap_rev = _USAGE_SUMMARY_REV
     try:
         usage_dir = Path(USAGE_DIR).resolve()
         if not force and not usage_dir.exists():
@@ -1457,10 +1469,15 @@ def flush_usage_summary(force=False):
         if not summary_path.is_relative_to(usage_dir):
             raise ValueError("usage path escapes base directory")
         with _USAGE_IO_LOCK:
+            if not force and snap_rev < _USAGE_SUMMARY_FLUSHED_REV:
+                return False
             _atomic_write_text(
                 summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
-            _USAGE_SUMMARY_LAST_FLUSH = time.time()
-            _USAGE_SUMMARY_DIRTY = False
+            with _lock:
+                _USAGE_SUMMARY_LAST_FLUSH = time.time()
+                if snap_rev > _USAGE_SUMMARY_FLUSHED_REV:
+                    _USAGE_SUMMARY_FLUSHED_REV = snap_rev
+                _USAGE_SUMMARY_DIRTY = (_USAGE_SUMMARY_REV > _USAGE_SUMMARY_FLUSHED_REV)
         return True
     except Exception:
         return False
@@ -1469,7 +1486,7 @@ def flush_usage_summary(force=False):
 atexit.register(flush_usage_summary)
 
 
-def _persist_usage(row, summary, fail_label):
+def _persist_usage(row, summary, fail_label, summary_rev=None):
     """Append one JSONL row under _USAGE_IO_LOCK and debounce usage-summary.json.
 
     Serializing appends and summary replaces under _USAGE_IO_LOCK prevents Windows
@@ -1477,7 +1494,7 @@ def _persist_usage(row, summary, fail_label):
     usage-summary.json eliminates a full deep-copy + temp-file + os.replace on
     every single hot-path request.
     """
-    global _USAGE_SUMMARY_LAST_FLUSH, _USAGE_SUMMARY_DIRTY
+    global _USAGE_SUMMARY_LAST_FLUSH, _USAGE_SUMMARY_DIRTY, _USAGE_SUMMARY_FLUSHED_REV
     try:
         usage_dir = Path(USAGE_DIR).resolve()
         usage_dir.mkdir(parents=True, exist_ok=True)
@@ -1492,11 +1509,19 @@ def _persist_usage(row, summary, fail_label):
             with open(log_path, "a", encoding="utf-8") as fh:
                 fh.write(line)
             if (summary is not None and _USAGE_SUMMARY_FLUSH_INTERVAL > 0
-                    and (time.time() - _USAGE_SUMMARY_LAST_FLUSH) >= _USAGE_SUMMARY_FLUSH_INTERVAL):
+                    and (time.time() - _USAGE_SUMMARY_LAST_FLUSH) >= _USAGE_SUMMARY_FLUSH_INTERVAL
+                    and (summary_rev is None or summary_rev > _USAGE_SUMMARY_FLUSHED_REV)):
                 _atomic_write_text(
                     summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
-                _USAGE_SUMMARY_LAST_FLUSH = time.time()
-                _USAGE_SUMMARY_DIRTY = False
+                with _lock:
+                    _USAGE_SUMMARY_LAST_FLUSH = time.time()
+                    if summary_rev is not None:
+                        if summary_rev > _USAGE_SUMMARY_FLUSHED_REV:
+                            _USAGE_SUMMARY_FLUSHED_REV = summary_rev
+                        _USAGE_SUMMARY_DIRTY = (_USAGE_SUMMARY_REV > _USAGE_SUMMARY_FLUSHED_REV)
+                    else:
+                        _USAGE_SUMMARY_FLUSHED_REV = _USAGE_SUMMARY_REV
+                        _USAGE_SUMMARY_DIRTY = False
     except Exception as exc:
         log("%s: %s" % (fail_label, exc))
 
@@ -1554,13 +1579,13 @@ def record_error(model, status, message, elapsed_ms=None,
             _usage["wall_ms_sum"] += elapsed_ms
             _usage["wall_samples"] += 1
         now_flush = time.time()
+        _mark_usage_summary_dirty()
+        summary_rev = _USAGE_SUMMARY_REV
         summary = None
         if (_USAGE_SUMMARY_FLUSH_INTERVAL > 0
                 and (now_flush - _USAGE_SUMMARY_LAST_FLUSH) >= _USAGE_SUMMARY_FLUSH_INTERVAL):
             summary = copy.deepcopy(_usage)
-        else:
-            _mark_usage_summary_dirty()
-    _persist_usage(row, summary, "error persist failed")
+    _persist_usage(row, summary, "error persist failed", summary_rev)
     dur = " %dms" % elapsed_ms if elapsed_ms is not None else ""
     log("request error: model=%s%s status=%s msg=%s"
         % (model, dur, status, str(message)[:360]),
@@ -2295,8 +2320,29 @@ def _is_loopback(host):
 SHUTDOWN_DISABLED = str(os.environ.get("QD_SHUTDOWN_DISABLE") or "").strip().lower() \
     in ("1", "on", "true", "yes", "enable", "enabled")
 _ACTIVE_SERVER = None                  # main() 里绑定；plan 用它判断可执行性
+_ACTIVE_DROP_PID = None                 # main() 里绑定；强制退出/自更新重启前同步清理 PID
 _SHUTDOWN_STARTED = False              # 一次进程只关一次（连点/并发去重）
 _SHUTDOWN_LOCK = threading.Lock()
+
+
+def _before_forced_exit():
+    """Flush buffered usage summary, remove PID file and close listening socket before os._exit."""
+    try:
+        flush_usage_summary(force=True)
+    except Exception:
+        pass
+    drop = _ACTIVE_DROP_PID
+    if callable(drop):
+        try:
+            drop()
+        except Exception:
+            pass
+    srv = _ACTIVE_SERVER
+    if srv is not None:
+        try:
+            srv.socket.close()
+        except Exception:
+            pass
 
 
 def _shutdown_allow_remote():
@@ -2984,7 +3030,6 @@ class Handler(AdminRoutesMixin, InferenceRoutesMixin, WebToolsRoutesMixin, BaseH
         anthropic 走 `ping` 事件（带 qoder_queue 附加字段，客户端会忽略未知键）。
         """
         self._sse_write(b": ping\n\n")
-        body = json.dumps(info, ensure_ascii=False)
         if flavor == "anthropic":
             self._sse_write(("event: ping\ndata: "
                              + json.dumps({"type": "ping", "qoder_queue": info},
@@ -3028,7 +3073,7 @@ class Handler(AdminRoutesMixin, InferenceRoutesMixin, WebToolsRoutesMixin, BaseH
                 ensure_ascii=False) + "\n\n").encode("utf-8"))
             self._sse_write(b"data: [DONE]\n\n")
 
-    def _wait_for_upstream_retry(self, seconds, info=None):
+    def _wait_for_upstream_retry(self, seconds, info=None, flavor="chat"):
         """重开上游前的等待（issue #178）。
 
         info 为 None：还没向客户端提交响应，静默等一小段（瞬时错误的退避）。
@@ -3042,7 +3087,7 @@ class Handler(AdminRoutesMixin, InferenceRoutesMixin, WebToolsRoutesMixin, BaseH
             seconds = 0.0
         try:
             if info is not None:
-                self._queue_notice("chat", info)
+                self._queue_notice(flavor, info)
             if not getattr(self, "_chunked", False):
                 time.sleep(seconds)
                 return True
@@ -3080,7 +3125,7 @@ class Handler(AdminRoutesMixin, InferenceRoutesMixin, WebToolsRoutesMixin, BaseH
         """Drain small unread Content-Length body before closing on early error (avoids Windows TCP RST 10053)."""
         if getattr(self, "_body_consumed", False):
             return
-        if getattr(self, "command", None) not in ("POST", "PUT", "PATCH"):
+        if getattr(self, "command", None) not in ("POST", "PUT", "PATCH", "DELETE"):
             return
         hdrs = getattr(self, "headers", None)
         rfile = getattr(self, "rfile", None)
@@ -3436,6 +3481,7 @@ class Handler(AdminRoutesMixin, InferenceRoutesMixin, WebToolsRoutesMixin, BaseH
 
     def _dispatch_api_method(self, method):
         self.key_entry = None
+        self._body_consumed = False
         _CLIENT_CTX.key_entry = None
         try:
             _CLIENT_CTX.ip = self.client_address[0]
@@ -4204,6 +4250,7 @@ class Handler(AdminRoutesMixin, InferenceRoutesMixin, WebToolsRoutesMixin, BaseH
         if "chunked" in transfer_encoding:
             try:
                 raw = self._read_chunked_body(max_bytes=max_bytes)
+                self._body_consumed = True
                 data = json.loads(raw.decode("utf-8", "replace") or "{}")
             except (BodyTooLarge, BadJSON):
                 raise
@@ -4419,7 +4466,7 @@ class Handler(AdminRoutesMixin, InferenceRoutesMixin, WebToolsRoutesMixin, BaseH
                 return self._json(200, res)
             if res.get("noop"):
                 return self._json(200, dict(res, restarting=False))
-            restarted = qoder_updater.schedule_restart(_LAUNCH_ARGV, delay=1.5)
+            restarted = qoder_updater.schedule_restart(_LAUNCH_ARGV, delay=1.5, on_exit=_before_forced_exit)
             log("update: %s -> %s (%d files, backup=%s), restarting=%s"
                 % (res.get("from"), res.get("to"), len(res.get("files") or []),
                    res.get("backup") or "-", restarted), tag="update")
@@ -4508,7 +4555,7 @@ class Handler(AdminRoutesMixin, InferenceRoutesMixin, WebToolsRoutesMixin, BaseH
                 return self._error(401, "panel password required",
                                    "invalid_request_error")
             if not _same_origin_request_ok(self.headers):
-                return self._error(403, "cross-origin state-changing GET blocked", "permission_error")
+                return self._error(403, "cross-origin panel mutation blocked", "permission_error")
             payload = self._payload_or_error()
             if payload is None:
                 return
@@ -5473,11 +5520,12 @@ def main():
     log("dashboard  : http://%s:%d/" % (args.host, args.port))
     # 面板「关闭网关」只允许作用于本进程真正在服务的监听器：把它登记下来，
     # schedule_shutdown() 才有对象可关（子进程/测试里会是 None）。
-    global _ACTIVE_SERVER
+    global _ACTIVE_SERVER, _ACTIVE_DROP_PID
     _ACTIVE_SERVER = server
     # issue #50：端口独占绑定成功后再把 PID 落盘，避免重复启动/绑定失败覆盖或
     # 误删正在运行实例的 PID 文件；退出时按 PID 归属校验后再删除。
     _drop_pid = _register_pid_file(args.pid_file) if args.pid_file else None
+    _ACTIVE_DROP_PID = _drop_pid
 
     # 启动预热（后台线程，不阻塞监听）：拉一次动态模型清单并注册显示名，
     # 让「客户端跳过 /v1/models 直接发新模型名」的第一条请求也能解析对
@@ -5515,12 +5563,7 @@ def main():
             % (qoder_keepalive.interval(), qoder_keepalive.max_age(),
                qoder_keepalive.max_convs()), tag="keepalive")
     def _console_close_cleanup():
-        if _drop_pid is not None:
-            _drop_pid()
-        try:
-            server.socket.close()
-        except Exception:
-            pass
+        _before_forced_exit()
 
     # 进程生命周期内保持 handler 引用：SetConsoleCtrlHandler 存的是裸指针，
     # 回调被 GC 会在关窗时崩溃。

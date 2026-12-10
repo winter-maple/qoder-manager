@@ -525,7 +525,7 @@ check("release.yml gates on tsc/eslint/Python tests, uses least-privilege publis
       and "--repo $repo" in _rel_yml
       and "GH_REPO: ${{ github.repository }}" in _rel_yml
       and "concurrency:" in _rel_yml
-      and "actions/checkout@v7" in _rel_yml)
+      and bool(re.search(r"actions/checkout@(?:v7|[0-9a-f]{40}\s*#\s*v7\b)", _rel_yml)))
 
 _dpub_yml = io.open(os.path.join(ROOT, ".github", "workflows", "docker-publish.yml"), encoding="utf-8").read()
 check("docker-publish.yml gates on version/tag + Python tests, AST module scan & REQUIRE_UMID=1",
@@ -534,12 +534,12 @@ check("docker-publish.yml gates on version/tag + Python tests, AST module scan &
       and "tests/run_all.py" in _dpub_yml
       and "REQUIRE_UMID=1" in _dpub_yml
       and "concurrency:" in _dpub_yml
-      and "actions/checkout@v7" in _dpub_yml)
+      and bool(re.search(r"actions/checkout@(?:v7|[0-9a-f]{40}\s*#\s*v7\b)", _dpub_yml)))
 
 _tests_yml = io.open(os.path.join(ROOT, ".github", "workflows", "tests.yml"), encoding="utf-8").read()
 check("tests.yml upgraded to Node 24 actions and Node 22 runtime",
-      "actions/checkout@v7" in _tests_yml
-      and "actions/setup-node@v7" in _tests_yml
+      bool(re.search(r"actions/checkout@(?:v7|[0-9a-f]{40}\s*#\s*v7\b)", _tests_yml))
+      and bool(re.search(r"actions/setup-node@(?:v7|[0-9a-f]{40}\s*#\s*v7\b)", _tests_yml))
       and 'node-version: "20"' not in _tests_yml)
 
 finish()

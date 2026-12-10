@@ -2175,6 +2175,11 @@ class Account(AccountQuotaMixin):
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+                    fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
                 try:
                     os.chmod(tmp_str, 0o600)
                 except OSError:

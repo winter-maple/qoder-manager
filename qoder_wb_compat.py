@@ -19,6 +19,7 @@ import math
 import mimetypes
 import os
 import re
+import socket
 import sys
 import time
 import urllib.parse
@@ -539,6 +540,7 @@ def _read_json_body(handler, allow_empty=True, expect_dict=True):
     te = str(_header_ci(handler, "Transfer-Encoding") or "").lower()
     if "chunked" in te:
         raw = _read_chunked_bytes(handler, 10 * 1024 * 1024)
+        handler._body_consumed = True
     else:
         raw_len = _header_ci(handler, "Content-Length")
         if raw_len is None or str(raw_len).strip() == "":
@@ -556,8 +558,13 @@ def _read_json_body(handler, allow_empty=True, expect_dict=True):
             _close_handler_conn(handler)
             raise BadRequestBody("request body too large", status=413, close_connection=True)
         if length == 0:
+            handler._body_consumed = True
             return {} if allow_empty else None
         raw = handler.rfile.read(length)
+        handler._body_consumed = True
+        if len(raw) < length:
+            _close_handler_conn(handler)
+            raise BadRequestBody("incomplete request body", status=400, close_connection=True)
     if not raw.strip():
         return {} if allow_empty else None
     try:
@@ -569,14 +576,53 @@ def _read_json_body(handler, allow_empty=True, expect_dict=True):
     return parsed
 
 
-def _detail_error(handler, code, msg, close_connection=False):
+def _has_unread_request_body(handler):
+    """True when a mutating HTTP/1.1 request still has unconsumed body bytes on rfile."""
+    if getattr(handler, "_body_consumed", False):
+        return False
+    cmd = str(getattr(handler, "command", "") or "").upper()
+    if cmd not in ("POST", "PUT", "PATCH", "DELETE"):
+        return False
+    te = str(_header_ci(handler, "Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        return True
+    raw_len = str(_header_ci(handler, "Content-Length") or "").strip()
+    if not raw_len:
+        return False
+    try:
+        return int(raw_len) > 0
+    except ValueError:
+        return True
+
+
+def _detail_error(handler, code, msg, close_connection=False, extra_headers=None):
     extra = {"Cache-Control": "no-store"}
-    if close_connection:
+    if extra_headers:
+        for _k, _v in extra_headers.items():
+            extra[str(_k)] = str(_v)
+    should_close = bool(close_connection) or _has_unread_request_body(handler)
+    if should_close:
+        drain = getattr(handler, "_drain_small_unread_body", None)
+        if callable(drain):
+            try:
+                drain()
+            except Exception:
+                pass
         if hasattr(handler, "close_connection"):
             handler.close_connection = True
         extra["Connection"] = "close"
     handler._json(code, {"detail": msg, "error": {"message": msg, "code": code}},
                   extra_headers=extra)
+    if should_close:
+        try:
+            wfile = getattr(handler, "wfile", None)
+            if wfile is not None:
+                wfile.flush()
+            conn = getattr(handler, "connection", None)
+            if conn is not None and hasattr(conn, "shutdown"):
+                conn.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
 
 
 def _parse_multipart_files(handler):
@@ -589,6 +635,7 @@ def _parse_multipart_files(handler):
     te = str(_header_ci(handler, "Transfer-Encoding") or "").lower()
     if "chunked" in te:
         raw = _read_chunked_bytes(handler, max_upload)
+        handler._body_consumed = True
         if not raw:
             return []
     else:
@@ -605,8 +652,13 @@ def _parse_multipart_files(handler):
             _close_handler_conn(handler)
             raise BadRequestBody("上传文件过大（上限 20MB）", status=413, close_connection=True)
         if length == 0:
+            handler._body_consumed = True
             return []
         raw = handler.rfile.read(length)
+        handler._body_consumed = True
+        if len(raw) < length:
+            _close_handler_conn(handler)
+            raise BadRequestBody("incomplete request body", status=400, close_connection=True)
     if "multipart/form-data" in ctype.lower():
         header_bytes = ("Content-Type: %s\r\nMIME-Version: 1.0\r\n\r\n" % ctype).encode("utf-8", "replace")
         msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(header_bytes + raw)
@@ -774,12 +826,14 @@ def _handle_api_inner(px, handler, method, path, query):
 
     # 2. All other /api/* require panel session
     if not handler._panel_ok():
-        _detail_error(handler, 401, "panel password required")
+        _detail_error(handler, 401, "panel password required",
+                      close_connection=(method in ("POST", "PUT", "PATCH", "DELETE")))
         return True
 
     # 3. Authenticated domain routes (exact table first, then ordered regex table)
     if _dispatch_routes(wb, px, handler, method, path, query, _AUTH_EXACT_ROUTES, _AUTH_REGEX_ROUTES):
         return True
 
-    _detail_error(handler, 404, "unsupported api endpoint: %s" % path)
+    _detail_error(handler, 404, "unsupported api endpoint: %s" % path,
+                  close_connection=(method in ("POST", "PUT", "PATCH", "DELETE")))
     return True
