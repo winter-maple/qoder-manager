@@ -270,6 +270,6 @@ SIGTERM 相同的收尾路径：`server_close()` → atexit（pid 文件清理�
 | POST | `/api/settings/routing/preview` | 按区域与模型预览候选账号优先级排序（支持未保存草稿预览） |
 | GET | `/api/system/check-update` | 检测 GitHub 最新 Release（`?force=1` 绕过缓存，受同源校验保护） |
 | GET / DELETE | `/api/system/update-status` | 查询 / 清除热更新任务状态与日志 |
-| POST | `/api/system/update` | 发起桌面安装包静默升级或源码/便携包事务热更新 |
+| POST | `/api/system/update` | 发起源码/便携包事务热更新 |
 | GET | `/api/logs` | 请求流水查询，附带 `agent_summary` 与每条记录的 `trace`（协议、首字/生成耗时、重试换号轮次、工具调用与思考过程） |
 

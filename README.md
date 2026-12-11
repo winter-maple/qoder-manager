@@ -5,7 +5,7 @@
 <h1 align="center">qoder2api</h1>
 
 <p align="center">
-  将 Qoder 国内版（<code>qoder.com.cn</code>）与国际版（<code>qoder.com</code>）封装为 OpenAI / Anthropic 兼容接口的多账号反代网关、现代化 Web 控制台与 Windows 原生桌面客户端
+  将 Qoder 国内版（<code>qoder.com.cn</code>）与国际版（<code>qoder.com</code>）封装为 OpenAI / Anthropic 兼容接口的多账号反代网关与现代化 Web 控制台
 </p>
 
 <p align="center">
@@ -22,8 +22,7 @@
 
 ## 核心特性
 
-- **现代化暗黑控制台（Next.js 15 + React 19）**：提供仪表盘、账号池、API 密钥、模型目录、用量统计、请求流水（含 Agent 调试追踪、工具调用与思考过程分面过滤）、实时流式测试台（Playground）与定时任务，支持 5 种语言切换（简中 / 繁中 / English / 日本語 / 한국어）与 `Ctrl+K` 命令面板；前端静态导出后由 Python 网关直接托管，无需常驻 Node 进程。
-- **Windows 原生桌面客户端与一键热更新（`qoder2api.exe`）**：基于系统 Edge WebView2 + 系统托盘的轻量原生壳，支持单实例防重开、托盘驻留、开机自启、一键切换直连 / 系统代理网络模式，以及在「设置 → 系统更新」内一键静默校验升级并自动重启；Release 页同时提供免装 Python 的单文件安装包与轻量便携 ZIP。
+- **现代化暗黑 Web 控制台（Next.js 15 + React 19）**：提供仪表盘、账号池、API 密钥、模型目录、用量统计、请求流水（含 Agent 调试追踪、工具调用与思考过程分面过滤）、实时流式测试台（Playground）与定时任务，支持 5 种语言切换（简中 / 繁中 / English / 日本語 / 한국어）、`Ctrl+K` 命令面板、出口网络模式切换（直连 / 系统代理 / 自定义代理）与「设置 → 系统更新」一键校验 SHA-256 热更新；前端静态导出后由 Python 网关直接托管，无需常驻 Node 进程。
 - **三种主流 API 协议**：原生支持 OpenAI Chat Completions（`/v1/chat/completions`）、Responses API（`/v1/responses`，适配 Codex CLI）、Anthropic Messages（`/v1/messages`，适配 Claude Code），完整覆盖流式思考、多模态图片与工具调用。
 - **双区多账号池、临期优先路由与多通道 Webhook 告警**：国内版（CN）/ 国际版（INTL）独立账号池、出口代理与官方动态模型目录，按模型自动选区；支持轮询、会话亲和、临期积分优先（`expiring-first`）路由与故障/满槽自动换号，并内置飞书 / 企业微信 / 钉钉 / Telegram / Discord / Bark / 通用 JSON 告警推送。
 - **精准积分构成与临期提醒**：主余额仅统计通用可用积分（套餐内 + 资源包 + 共享池），限时活动赠送的 SOTA / QBot 专属积分包以 `+N 专属` 徽章和到期倒计时独立呈现，账目一目了然。
@@ -33,10 +32,16 @@
 
 ## 快速开始
 
-### 方式一：Windows 一键安装包 / 便携包（推荐，免装 Python 与 Node.js）
+### 方式一：下载便携包直接运行（推荐，无需 Docker / Node.js）
 
-- **单文件一键安装包（最省心，约 14 MB）**：前往 [GitHub Releases](https://github.com/winter-maple/qoder2api/releases) 下载 **`qoder2apiSetup.exe`** 双击运行即可。已内置官方 Python 3.12 免安装运行时与 WebUI，首次安装可在图形向导中直接设置面板密码（支持一键随机生成并复制），覆盖升级自动保留 `accounts/` 与 `logs/`，并注册 Windows 标准卸载入口。
-- **轻量便携 ZIP（约 2.7 MB，需本机已装 Python 3.9+）**：下载 `qoder2api-vX.Y.Z-windows-x64.zip` 解压后，先执行 `python qoder_proxy.py --set-panel-password`，再双击 **`qoder2api.exe`** 启动。
+仅需本机已安装 **Python 3.9+**（零第三方依赖，无需 `pip install`）：
+
+- 前往 [GitHub Releases](https://github.com/winter-maple/qoder2api/releases) 下载 **`qoder2api-vX.Y.Z-portable.zip`**（已内置预构建 Web 控制台），解压后先初始化面板密码：
+  ```bash
+  python qoder_proxy.py --set-panel-password
+  ```
+- **Windows**：双击 **`start-qoder-proxy.bat`**，后台启动并自动用默认浏览器打开 `http://127.0.0.1:8790/`（设置 `QD_NO_OPEN=1` 可跳过自动打开浏览器；停止时双击 `stop-qoder-proxy.bat`）。
+- **Linux / macOS**：执行 `chmod +x *.sh && ./start-qoder-proxy.sh`，然后浏览器访问 `http://127.0.0.1:8790/`。
 
 ### 方式二：Docker Compose（推荐用于服务器 / NAS）
 
@@ -66,18 +71,11 @@ cd web && npm ci && npm run build:export && cd ..
 python qoder_proxy.py --set-panel-password
 ```
 
-Windows 如需自行编译原生桌面端 `qoder2api.exe`（需提前 `pip install pywebview` 提供 WebView2 DLL）：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File windows\desktop\build.ps1 -CreateDesktopShortcut
-```
-
 按平台启动网关：
 
 | 平台 | 启动 | 停止 |
 |---|---|---|
-| Windows 桌面端 | 双击 `qoder2api.exe`（WebView2 窗口 + 系统托盘） | 托盘右键 → 退出 |
-| Windows 后台脚本 | 双击 `start-qoder-proxy.bat`（日志写入 `logs\gateway.log`） | `stop-qoder-proxy.bat` |
+| Windows | 双击 `start-qoder-proxy.bat`（后台运行并自动打开浏览器，日志写入 `logs\gateway.log`） | `stop-qoder-proxy.bat` |
 | Linux / macOS | `chmod +x *.sh && ./start-qoder-proxy.sh`（写 `qoder-proxy.pid`） | `Ctrl+C` 或 `./stop-qoder-proxy.sh` |
 | Docker | `docker compose up -d` | `docker compose down` |
 
@@ -112,7 +110,7 @@ curl http://127.0.0.1:8790/v1/chat/completions \
 
 | 文档 | 说明 |
 |---|---|
-| [WebUI 与桌面端说明](WEBUI.md) | Next.js 控制台架构、静态构建、本地联调与安全说明 |
+| [WebUI 说明](WEBUI.md) | Next.js 控制台架构、静态构建、本地联调与安全说明 |
 | [部署指南](docs/deployment.md) | 本机 / 局域网 / Docker 部署、防火墙、出口代理与升级 |
 | [配置参考](docs/configuration.md) | 命令行参数、环境变量、API Key、模型闸门与限额护栏 |
 | [账号与签到](docs/accounts.md) | 添加账号、凭证生命周期、10:00 签到周期与定时调度 |

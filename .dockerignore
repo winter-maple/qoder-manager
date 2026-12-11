@@ -36,10 +36,8 @@ web/.next/
 web/out/
 web/*.tsbuildinfo
 
-# 发布包、Windows 桌面端与测试文件（绝不进镜像构建上下文）
+# 发布包与测试文件（绝不进镜像构建上下文）
 dist/
-desktop-runtime/
-desktop-data/
 backups/
 tests/
 *.exe

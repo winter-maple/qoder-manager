@@ -13,7 +13,7 @@
 
 | 脚本 | 平台 | 行为 |
 |---|---|---|
-| `start-qoder-proxy.bat [端口]` | Windows | 后台分离运行。可以关掉启动窗口，日志写入 `logs\gateway.log` / `logs\gateway.err.log` |
+| `start-qoder-proxy.bat [端口]` | Windows | 后台分离运行并自动用默认浏览器打开控制台（设 `QD_NO_OPEN=1` 可跳过）。可以关掉启动窗口，日志写入 `logs\gateway.log` / `logs\gateway.err.log` |
 | `stop-qoder-proxy.bat` | Windows | 按 `qoder-proxy.pid` 停止。只停命令行里含 `qoder_proxy.py` 的那个进程，不会误杀其他 Python |
 | `./start-qoder-proxy.sh [端口]` | Linux / macOS | 前台运行，终端就是进程的生命周期，`Ctrl+C` 或关闭终端即停止；同时写 `qoder-proxy.pid` |
 | `./stop-qoder-proxy.sh [端口]` | Linux / macOS | 按 `qoder-proxy.pid` 停止（先 TERM，10s 不退再 KILL）。只停命令行里含 `qoder_proxy.py` 的那个进程；pid 文件缺失时按「进程名 + --port」兜底，不会误杀编辑器或另一份检出 |

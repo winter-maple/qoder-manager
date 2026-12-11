@@ -771,13 +771,6 @@ class PanelRoutesMixin(object):
                     "invalid_request_error",
                 )
                 return True
-            if qoder_updater.detect_install_mode(r.APP_ROOT) == "windows_installer":
-                self._error(
-                    409,
-                    "Windows 安装版请通过 POST /api/system/update 执行事务化安装包升级",
-                    "invalid_request_error",
-                )
-                return True
             if getattr(qoder_wb_compat, "_UPDATE_JOB", {}).get("running") or qoder_updater.state().get("running"):
                 self._error(409, "another update is already running", "invalid_request_error")
                 return True

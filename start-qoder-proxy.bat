@@ -3,6 +3,7 @@ setlocal EnableExtensions
 rem ===========================================================
 rem  Qoder proxy - launcher (CN + Intl)  ** detached mode **
 rem  Usage: double-click, or  start-qoder-proxy.bat [port]
+rem  Set QD_NO_OPEN=1 to skip auto-opening the Web console in browser.
 rem
 rem  issue #50: the server now runs DETACHED. Closing this
 rem  window no longer stops it; use stop-qoder-proxy.bat.
@@ -104,6 +105,7 @@ if errorlevel 1 goto launch
 echo [INFO] qoder-proxy already running (PID %OLDPID%) on port %PORT%.
 echo        Dashboard: http://127.0.0.1:%PORT%/
 echo        Stop it with: stop-qoder-proxy.bat
+if not "%QD_NO_OPEN%"=="1" start "" "http://127.0.0.1:%PORT%/"
 goto end
 
 :running_other_port
@@ -174,6 +176,7 @@ echo   Log      : %LOGFILE%
 echo.
 echo   This window can be closed now - the server keeps running.
 echo   Stop it with: stop-qoder-proxy.bat
+if not "%QD_NO_OPEN%"=="1" start "" "http://127.0.0.1:%PORT%/"
 goto :end
 
 :launch_failed

@@ -35,16 +35,12 @@ _spec.loader.exec_module(BV)
 print("[P2-1] Unified version checker & bumper (scripts/bump_version.py)")
 _base, _slots, _errs = BV.check_versions(ROOT, require_changelog=True)
 check("live repo passes bump_version --check --require-changelog",
-      not _errs and len(_slots) == 11 and _base == P.VERSION,
+      not _errs and len(_slots) == 5 and _base == P.VERSION,
       {"base": _base, "slots": len(_slots), "errors": _errs})
 
 with tempfile.TemporaryDirectory(prefix="p2-bump-") as td:
     for rel in (
         "qoder_proxy.py",
-        "windows/desktop/qoder2api.cs",
-        "windows/desktop/qoder2api.manifest",
-        "windows/installer/qoder2apiSetup.cs",
-        "windows/installer/qoder2apiSetup.manifest",
         "web/package.json",
         "web/package-lock.json",
         "docs/deployment.md",
@@ -65,9 +61,9 @@ with tempfile.TemporaryDirectory(prefix="p2-bump-") as td:
     _ver, _changes = BV.bump_versions(td, "v2.3.4", dry_run=False)
     _b2, _s2, _e2 = BV.check_versions(td, expected_tag="v2.3.4")
     _dep_txt = io.open(os.path.join(td, "docs", "deployment.md"), encoding="utf-8").read()
-    check("bump_versions updates all 8 files / 11 slots cleanly to 2.3.4",
+    check("bump_versions updates all 4 files / 5 slots cleanly to 2.3.4",
           _ver == "2.3.4" and _b2 == "2.3.4" and not _e2
-          and len(_changes) == 8 and "`2.3`" in _dep_txt and "`2.3.4`" in _dep_txt,
+          and len(_changes) == 4 and "`2.3`" in _dep_txt and "`2.3.4`" in _dep_txt,
           {"ver": _ver, "errors": _e2})
 
 print("[P2-2] WebUI dead code, Radix unification & dynamic code-splitting")

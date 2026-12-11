@@ -1,4 +1,4 @@
-name: Release Windows Portable
+name: Release Portable Package
 
 on:
   push:
@@ -15,14 +15,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-windows-${{ github.ref }}
+  group: release-portable-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release-windows:
-    name: Verify & build Windows portable + installer
-    runs-on: windows-latest
-    timeout-minutes: 30
+  release-portable:
+    name: Verify & build portable bundle + update tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
     outputs:
@@ -49,259 +49,200 @@ jobs:
 
       - name: Resolve and validate release tag
         id: ver
-        shell: pwsh
         env:
           GH_REF: ${{ github.ref }}
           GH_REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $proxyContent = Get-Content -Raw -Encoding UTF8 "qoder_proxy.py"
-          if ($proxyContent -notmatch 'VERSION\s*=\s*"([^"]+)"') {
-            throw "Could not read VERSION from qoder_proxy.py"
-          }
-          $srcVer = $Matches[1]
-
-          $ghRef = [string]$env:GH_REF
-          $ghRefName = [string]$env:GH_REF_NAME
-          $inputTag = ([string]$env:INPUT_TAG).Trim()
-
-          if ($ghRef.StartsWith("refs/tags/v")) {
-            $tag = $ghRefName
-          } elseif ($inputTag -ne "") {
-            $tag = $inputTag
-          } else {
-            $tag = "v$srcVer"
-          }
-
-          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
-            throw "Invalid release tag format ($tag): expected vMAJOR.MINOR.PATCH"
-          }
-
-          $cleanTag = $tag.TrimStart("v")
-          if ($cleanTag -ne $srcVer) {
-            throw "Release tag ($tag) does not match qoder_proxy.py VERSION ($srcVer)"
-          }
-
-          $csContent = Get-Content -Raw -Encoding UTF8 "windows\desktop\qoder2api.cs"
-          if ($csContent -notmatch 'AssemblyVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
-            throw "qoder2api.cs AssemblyVersion missing or does not match $srcVer.0"
-          }
-          if ($csContent -notmatch 'AssemblyFileVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
-            throw "qoder2api.cs AssemblyFileVersion missing or does not match $srcVer.0"
-          }
-          $manifestContent = Get-Content -Raw -Encoding UTF8 "windows\desktop\qoder2api.manifest"
-          if ($manifestContent -notmatch 'assemblyIdentity\s+version="([^"]+)"' -or $Matches[1] -ne "$srcVer.0") {
-            throw "qoder2api.manifest version missing or does not match $srcVer.0"
-          }
-          $setupCsContent = Get-Content -Raw -Encoding UTF8 "windows\installer\qoder2apiSetup.cs"
-          if ($setupCsContent -notmatch 'AssemblyVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
-            throw "qoder2apiSetup.cs AssemblyVersion missing or does not match $srcVer.0"
-          }
-          if ($setupCsContent -notmatch 'AssemblyFileVersion\("([^"]+)"\)' -or $Matches[1] -ne "$srcVer.0") {
-            throw "qoder2apiSetup.cs AssemblyFileVersion missing or does not match $srcVer.0"
-          }
-          $setupManContent = Get-Content -Raw -Encoding UTF8 "windows\installer\qoder2apiSetup.manifest"
-          if ($setupManContent -notmatch 'assemblyIdentity\s+version="([^"]+)"' -or $Matches[1] -ne "$srcVer.0") {
-            throw "qoder2apiSetup.manifest version missing or does not match $srcVer.0"
-          }
-          $webPkg = Get-Content -Raw -Encoding UTF8 "web\package.json" | ConvertFrom-Json
-          if ($webPkg.version -ne $srcVer) {
-            throw "web/package.json version ($($webPkg.version)) does not match $srcVer"
-          }
-
-          echo "tag=$tag" >> $env:GITHUB_OUTPUT
-          echo "version=$srcVer" >> $env:GITHUB_OUTPUT
-          Write-Host "Validated release tag: $tag (version=$srcVer)"
+          set -euo pipefail
+          SRC_VER=$(python -c 'import re; m = re.search(r"VERSION\s*=\s*\"([^\"]+)\"", open("qoder_proxy.py", encoding="utf-8").read()); assert m; print(m.group(1))')
+          if [[ "${GH_REF}" == refs/tags/v* ]]; then
+            TAG="${GH_REF_NAME}"
+          elif [[ -n "${INPUT_TAG// /}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${SRC_VER}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag format (${TAG}): expected vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          python scripts/bump_version.py --check --tag "${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${SRC_VER}" >> "$GITHUB_OUTPUT"
+          echo "Validated release tag: ${TAG} (version=${SRC_VER})"
 
       - name: Build Next.js static WebUI
         working-directory: web
-        shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
+          set -euo pipefail
           npm ci
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --experimental-strip-types --test lib/*.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx tsc --noEmit --incremental false
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx eslint .
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build:export
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path "out\index.html")) {
-            throw "web/out/index.html was not generated"
-          }
+          test -f out/index.html
 
       - name: Run Python regression gate
-        shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
+          set -euo pipefail
           python -m pip install --upgrade pip
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install "Pillow>=11.3,<14"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/run_all.py --jobs 4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Install pinned pywebview for WebView2 runtime DLLs
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          python -m pip install "pywebview==5.4"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build qoder2api.exe desktop shell
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File windows\desktop\build.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path "qoder2api.exe")) {
-            throw "qoder2api.exe was not built"
-          }
-
-      - name: Stage clean portable bundle and run self-test
+      - name: Package portable ZIP, self-update tarball & SHA256SUMS
         id: pkg
-        shell: pwsh
         env:
           REL_TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $tag = [string]$env:REL_TAG
-          $bundleName = "qoder2api-$tag-windows-x64"
-          $distDir = Join-Path (Get-Location) "dist"
-          $stageDir = Join-Path $distDir $bundleName
+          set -euo pipefail
+          python - <<'PY'
+          import gzip
+          import hashlib
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          import time
+          import urllib.request
+          import zipfile
 
-          if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
-          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-          New-Item -ItemType Directory -Path (Join-Path $stageDir "accounts") -Force | Out-Null
-          New-Item -ItemType Directory -Path (Join-Path $stageDir "web\out") -Force | Out-Null
+          tag = os.environ["REL_TAG"]
+          dist_dir = os.path.abspath("dist")
+          bundle_name = f"qoder2api-{tag}-portable"
+          stage_dir = os.path.join(dist_dir, bundle_name)
+          if os.path.exists(dist_dir):
+              shutil.rmtree(dist_dir)
+          os.makedirs(os.path.join(stage_dir, "accounts"), exist_ok=True)
+          os.makedirs(os.path.join(stage_dir, "web", "out"), exist_ok=True)
 
-          # Python core modules & diagnostic helpers (zero test/temp/personal files)
-          Get-ChildItem -File -Filter "qoder_*.py" | ForEach-Object {
-            Copy-Item $_.FullName -Destination $stageDir -Force
-          }
-          foreach ($helper in @(
-            "_install_umid.py",
-            "_diag_gateway.py",
-            "_diag_campaign.py",
-            "_verify_models.py",
-            "_refresh_catalog.py",
-            "baseprompt.json",
-            "qoder_catalog_cn.json",
-            "qoder_catalog_intl.json",
-            "start-qoder-proxy.bat",
-            "stop-qoder-proxy.bat",
-            "allow-firewall.bat",
-            "qoder2api.exe",
-            "README.md",
-            "WEBUI.md",
-            "CHANGELOG.md",
-            "LICENSE",
-            "SECURITY.md",
-            "THIRD_PARTY_NOTICES.md"
-          )) {
-            if (Test-Path $helper) {
-              Copy-Item $helper -Destination $stageDir -Force
-            }
-          }
-
-          Copy-Item "accounts\README.txt" -Destination (Join-Path $stageDir "accounts\README.txt") -Force
-          Copy-Item "desktop-runtime" -Destination (Join-Path $stageDir "desktop-runtime") -Recurse -Force
-          Copy-Item "web\out\*" -Destination (Join-Path $stageDir "web\out") -Recurse -Force
-
-          # Verify portable directory itself passes qoder2api.exe --self-test
-          Push-Location $stageDir
-          try {
-            $proc = Start-Process -FilePath (Join-Path $stageDir "qoder2api.exe") -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
-            if (Test-Path "logs\desktop-selftest.txt") {
-              Get-Content "logs\desktop-selftest.txt" -Encoding UTF8 | Write-Host
-            }
-            if ($proc.ExitCode -ne 0) {
-              throw "qoder2api.exe --self-test failed with exit code $($proc.ExitCode)"
-            }
-          } finally {
-            Pop-Location
-          }
-
-          # Remove transient self-test logs before zipping
-          $stageLogs = Join-Path $stageDir "logs"
-          if (Test-Path $stageLogs) { Remove-Item -Recurse -Force $stageLogs }
-
-          $zipName = "$bundleName.zip"
-          $zipPath = Join-Path $distDir $zipName
-          Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal -Force
-
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $shaPath = Join-Path $distDir "SHA256SUMS.txt"
-          Set-Content -Path $shaPath -Value "$hash  $zipName" -Encoding Ascii -NoNewline
-          Add-Content -Path $shaPath -Value "" -Encoding Ascii
-
-          Write-Host "Packaged $zipPath ($('{0:N2}' -f ((Get-Item $zipPath).Length / 1MB)) MB)"
-          Write-Host "SHA256: $hash"
-
-          # Build all-in-one single-file installer (bundles official Python 3.12 embeddable runtime)
-          $setupExePath = Join-Path $distDir "qoder2apiSetup.exe"
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File windows\installer\build-setup.ps1 -SkipWebBuild -SkipDesktopBuild -VerifySilentInstall -OutputPath $setupExePath
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path $setupExePath)) {
-            throw "qoder2apiSetup.exe was not built"
-          }
-          $setupShaPath = "$setupExePath.sha256"
-          $setupHash = (Get-FileHash -Path $setupExePath -Algorithm SHA256).Hash.ToLowerInvariant()
-          Add-Content -Path $shaPath -Value "$setupHash  qoder2apiSetup.exe" -Encoding Ascii
-
-          # Build deterministic self-update tarball (runtime Python + catalogs + prebuilt web/out; zero tests/accounts/exe)
-          $updateTarName = "qoder2api-$tag-update.tar.gz"
-          $updateTarPath = Join-Path $distDir $updateTarName
-          $env:UPD_TAR_PATH = $updateTarPath
-          $env:UPD_TAG = $tag
-          @'
-          import gzip, os, tarfile
-
-          tag = os.environ["UPD_TAG"]
-          out_path = os.environ["UPD_TAR_PATH"]
-          root_prefix = f"qoder2api-{tag}"
+          runtime_helpers = (
+              "_install_umid.py",
+              "_diag_gateway.py",
+              "_diag_campaign.py",
+              "_verify_models.py",
+              "_refresh_catalog.py",
+              "baseprompt.json",
+              "qoder_catalog_cn.json",
+              "qoder_catalog_intl.json",
+              "start-qoder-proxy.bat",
+              "stop-qoder-proxy.bat",
+              "allow-firewall.bat",
+              "start-qoder-proxy.sh",
+              "start-qoder-proxy-lan.sh",
+              "stop-qoder-proxy.sh",
+              "allow-firewall.sh",
+              "README.md",
+              "WEBUI.md",
+              "CHANGELOG.md",
+              "LICENSE",
+              "SECURITY.md",
+              "THIRD_PARTY_NOTICES.md",
+          )
 
           files = []
           for name in sorted(os.listdir(".")):
               if not os.path.isfile(name):
                   continue
-              if name.startswith("qoder_") and name.endswith(".py"):
+              if (name.startswith("qoder_") and name.endswith(".py")) or name in runtime_helpers:
                   files.append(name)
-              elif name in (
-                  "_install_umid.py",
-                  "_diag_gateway.py",
-                  "_diag_campaign.py",
-                  "_verify_models.py",
-                  "_refresh_catalog.py",
-                  "baseprompt.json",
-                  "qoder_catalog_cn.json",
-                  "qoder_catalog_intl.json",
-                  "start-qoder-proxy.bat",
-                  "stop-qoder-proxy.bat",
-                  "allow-firewall.bat",
-                  "start-qoder-proxy.sh",
-                  "start-qoder-proxy-lan.sh",
-                  "stop-qoder-proxy.sh",
-                  "allow-firewall.sh",
-                  "README.md",
-                  "WEBUI.md",
-                  "CHANGELOG.md",
-                  "LICENSE",
-                  "SECURITY.md",
-                  "THIRD_PARTY_NOTICES.md",
-              ):
-                  files.append(name)
+                  shutil.copy2(name, os.path.join(stage_dir, name))
+
+          shutil.copy2(
+              os.path.join("accounts", "README.txt"),
+              os.path.join(stage_dir, "accounts", "README.txt"),
+          )
 
           for dirpath, dirnames, filenames in os.walk(os.path.join("web", "out")):
               dirnames.sort()
               for fn in sorted(filenames):
-                  files.append(os.path.join(dirpath, fn).replace("\\", "/"))
+                  rel = os.path.join(dirpath, fn).replace("\\", "/")
+                  files.append(rel)
+                  dst = os.path.join(stage_dir, rel)
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  shutil.copy2(rel, dst)
 
+          # Smoke-test the staged portable directory: start gateway and check /ping & /
+          proc = subprocess.Popen(
+              [sys.executable, "qoder_proxy.py", "--host", "127.0.0.1", "--port", "18791"],
+              cwd=stage_dir,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+          )
+          try:
+              ready = False
+              for _ in range(30):
+                  if proc.poll() is not None:
+                      out = proc.stdout.read().decode("utf-8", "replace")
+                      raise RuntimeError(f"staged gateway exited early ({proc.returncode}): {out}")
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:18791/ping", timeout=2) as r:
+                          if r.status == 200:
+                              ready = True
+                              break
+                  except Exception:
+                      time.sleep(0.5)
+              if not ready:
+                  raise RuntimeError("staged gateway did not respond to /ping within 15s")
+              with urllib.request.urlopen("http://127.0.0.1:18791/", timeout=5) as r:
+                  body = r.read(4096)
+                  assert r.status == 200 and b"<html" in body.lower(), "WebUI index.html not served"
+              print("Portable bundle smoke test OK (/ping and WebUI / verified)")
+          finally:
+              proc.terminate()
+              try:
+                  proc.wait(timeout=10)
+              except subprocess.TimeoutExpired:
+                  proc.kill()
+                  proc.wait(timeout=5)
+              for transient in ("logs", "qoder-proxy.pid"):
+                  p = os.path.join(stage_dir, transient)
+                  if os.path.isdir(p):
+                      shutil.rmtree(p, ignore_errors=True)
+                  elif os.path.exists(p):
+                      os.unlink(p)
+              # Remove any runtime-generated files inside staged accounts/
+              staged_acc = os.path.join(stage_dir, "accounts")
+              for fn in os.listdir(staged_acc):
+                  if fn != "README.txt":
+                      fp = os.path.join(staged_acc, fn)
+                      if os.path.isdir(fp):
+                          shutil.rmtree(fp, ignore_errors=True)
+                      else:
+                          os.unlink(fp)
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest().lower()
+
+          # 1. Universal portable ZIP (Windows / Linux / macOS; zero .exe)
+          zip_name = f"{bundle_name}.zip"
+          zip_path = os.path.join(dist_dir, zip_name)
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for dirpath, dirnames, filenames in os.walk(stage_dir):
+                  dirnames.sort()
+                  for fn in sorted(filenames):
+                      full = os.path.join(dirpath, fn)
+                      rel = os.path.relpath(full, dist_dir).replace("\\", "/")
+                      zi = zipfile.ZipInfo(rel, date_time=(2026, 1, 1, 0, 0, 0))
+                      mode = 0o755 if rel.endswith(".sh") else 0o644
+                      zi.external_attr = (0o100000 | mode) << 16
+                      with open(full, "rb") as fh:
+                          zf.writestr(zi, fh.read(), compress_type=zipfile.ZIP_DEFLATED)
+
+          zip_hash = sha256_file(zip_path)
+          print(f"Packaged {zip_path} ({os.path.getsize(zip_path) / 1048576:.2f} MB) SHA256={zip_hash}")
+
+          # 2. Deterministic self-update tarball (runtime Python + catalogs + prebuilt web/out)
+          update_tar_name = f"qoder2api-{tag}-update.tar.gz"
+          update_tar_path = os.path.join(dist_dir, update_tar_name)
+          root_prefix = f"qoder2api-{tag}"
           files = sorted(set(files))
-          with gzip.GzipFile(filename=out_path, mode="wb", mtime=0) as gz:
+          with gzip.GzipFile(filename=update_tar_path, mode="wb", mtime=0) as gz:
               with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
                   for rel in files:
                       ti = tf.gettarinfo(rel, arcname=f"{root_prefix}/{rel}")
@@ -313,33 +254,31 @@ jobs:
                       ti.mode = 0o755 if rel.endswith(".sh") else 0o644
                       with open(rel, "rb") as fh:
                           tf.addfile(ti, fh)
-          print(f"Built self-update tarball {out_path} ({len(files)} files)")
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path $updateTarPath)) {
-            throw "Self-update tarball $updateTarPath was not built"
-          }
-          $updateTarHash = (Get-FileHash -Path $updateTarPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          Add-Content -Path $shaPath -Value "$updateTarHash  $updateTarName" -Encoding Ascii
-          Write-Host "Self-update tarball SHA256: $updateTarHash"
 
-          echo "zip_path=$zipPath" >> $env:GITHUB_OUTPUT
-          echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
-          echo "sha_path=$shaPath" >> $env:GITHUB_OUTPUT
-          echo "setup_path=$setupExePath" >> $env:GITHUB_OUTPUT
-          echo "setup_sha_path=$setupShaPath" >> $env:GITHUB_OUTPUT
-          echo "update_tar_path=$updateTarPath" >> $env:GITHUB_OUTPUT
-          echo "update_tar_name=$updateTarName" >> $env:GITHUB_OUTPUT
+          update_tar_hash = sha256_file(update_tar_path)
+          print(f"Built self-update tarball {update_tar_path} ({len(files)} files) SHA256={update_tar_hash}")
+
+          sha_path = os.path.join(dist_dir, "SHA256SUMS.txt")
+          with open(sha_path, "w", encoding="ascii", newline="\n") as fh:
+              fh.write(f"{zip_hash}  {zip_name}\n")
+              fh.write(f"{update_tar_hash}  {update_tar_name}\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"zip_path={zip_path}\n")
+              out.write(f"zip_name={zip_name}\n")
+              out.write(f"update_tar_path={update_tar_path}\n")
+              out.write(f"update_tar_name={update_tar_name}\n")
+              out.write(f"sha_path={sha_path}\n")
+          PY
 
       - name: Generate Release Notes from CHANGELOG.md
-        shell: pwsh
         env:
           REL_TAG: ${{ steps.ver.outputs.tag }}
           REL_VER: ${{ steps.ver.outputs.version }}
           REL_ZIP: ${{ steps.pkg.outputs.zip_name }}
         run: |
-          $ErrorActionPreference = "Stop"
-          @'
+          set -euo pipefail
+          python - <<'PY'
           import os, re, textwrap
 
           tag = os.environ["REL_TAG"]
@@ -373,13 +312,15 @@ jobs:
 
           ### 下载与运行
 
-          - **Windows 单文件一键安装包（推荐，免装 Python / Node.js）**：下载下方 `qoder2apiSetup.exe` 双击安装（默认用户级安装到 `%LocalAppData%\\qoder2api`，内置官方 Python 3.12 运行时，首次安装可在向导中直接设置面板密码，覆盖升级自动保留 `accounts` 与 `logs`；可在 Windows「设置 → 应用」卸载）。
-          - **Windows 轻量便携包**：下载 `{zip_name}` 解压后，先在终端执行 `python qoder_proxy.py --set-panel-password`，再双击 `qoder2api.exe` 启动（需本机已安装 Python 3.9+）。
+          - **通用便携包（Windows / Linux / macOS，内置预构建 Web 控制台，零 Python 第三方依赖）**：下载下方 `{zip_name}` 解压后，先在终端执行 `python qoder_proxy.py --set-panel-password`（需 Python 3.9+），再运行：
+            - Windows：双击 `start-qoder-proxy.bat`（后台启动并自动打开浏览器访问 `http://127.0.0.1:8790/`）
+            - Linux / macOS：执行 `chmod +x *.sh && ./start-qoder-proxy.sh`，浏览器访问 `http://127.0.0.1:8790/`
+          - **Web 控制台一键更新**：源码 / 便携包部署可直接在控制台「设置 → 系统更新」一键校验 SHA-256 升级（使用 `qoder2api-{tag}-update.tar.gz`）。
           - **Docker 多架构镜像（amd64 / arm64）**：
             ```bash
             docker pull ghcr.io/{repo.lower()}:{ver}
             ```
-          - **文件校验**：请使用 `SHA256SUMS.txt` 或 `qoder2apiSetup.exe.sha256` 核对安装包完整性。
+          - **文件校验**：请使用 `SHA256SUMS.txt` 核对发布包完整性。
           """).strip()
 
           os.makedirs("dist", exist_ok=True)
@@ -387,24 +328,21 @@ jobs:
               out.write(body + "\n\n" + footer + "\n")
           print("Generated dist/RELEASE_NOTES.md:")
           print(open(os.path.join("dist", "RELEASE_NOTES.md"), encoding="utf-8").read())
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          PY
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-portable-${{ steps.ver.outputs.tag }}
+          name: portable-release-${{ steps.ver.outputs.tag }}
           path: |
             ${{ steps.pkg.outputs.zip_path }}
-            ${{ steps.pkg.outputs.setup_path }}
-            ${{ steps.pkg.outputs.setup_sha_path }}
             ${{ steps.pkg.outputs.update_tar_path }}
             ${{ steps.pkg.outputs.sha_path }}
             dist/RELEASE_NOTES.md
 
   publish-release:
     name: Publish GitHub Release
-    needs: release-windows
+    needs: release-portable
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -413,39 +351,28 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows-portable-${{ needs.release-windows.outputs.tag }}
+          name: portable-release-${{ needs.release-portable.outputs.tag }}
           path: dist
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          REL_TAG: ${{ needs.release-windows.outputs.tag }}
-          ZIP_NAME: ${{ needs.release-windows.outputs.zip_name }}
-          UPDATE_TAR_NAME: ${{ needs.release-windows.outputs.update_tar_name }}
-        shell: pwsh
+          REL_TAG: ${{ needs.release-portable.outputs.tag }}
+          ZIP_NAME: ${{ needs.release-portable.outputs.zip_name }}
+          UPDATE_TAR_NAME: ${{ needs.release-portable.outputs.update_tar_name }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $repo = [string]$env:GH_REPO
-          $tag = [string]$env:REL_TAG
-          $zipPath = Join-Path "dist" ([string]$env:ZIP_NAME)
-          $setupPath = Join-Path "dist" "qoder2apiSetup.exe"
-          $setupShaPath = Join-Path "dist" "qoder2apiSetup.exe.sha256"
-          $updateTarPath = Join-Path "dist" ([string]$env:UPDATE_TAR_NAME)
-          $shaPath = Join-Path "dist" "SHA256SUMS.txt"
-          $notesPath = Join-Path "dist" "RELEASE_NOTES.md"
-          $env:UPDATE_TAR_PATH = $updateTarPath
+          set -euo pipefail
+          repo="${GH_REPO}"
+          tag="${REL_TAG}"
+          zipPath="dist/${ZIP_NAME}"
+          updateTarPath="dist/${UPDATE_TAR_NAME}"
+          shaPath="dist/SHA256SUMS.txt"
+          notesPath="dist/RELEASE_NOTES.md"
 
-          $exists = $false
-          gh release view $tag --repo $repo *> $null
-          if ($LASTEXITCODE -eq 0) { $exists = $true }
-
-          if ($exists) {
-            gh release edit $tag --repo $repo --title "qoder2api $tag" --notes-file $notesPath
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release upload $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --repo $repo --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            gh release create $tag $setupPath $setupShaPath $zipPath $updateTarPath $shaPath --repo $repo --title "qoder2api $tag" --notes-file $notesPath
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+            gh release edit "$tag" --repo "$repo" --title "qoder2api $tag" --notes-file "$notesPath"
+            gh release upload "$tag" "$zipPath" "$updateTarPath" "$shaPath" --repo "$repo" --clobber
+          else
+            gh release create "$tag" "$zipPath" "$updateTarPath" "$shaPath" --repo "$repo" --title "qoder2api $tag" --notes-file "$notesPath"
+          fi

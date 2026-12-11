@@ -86,7 +86,7 @@ check("H-01a no ${{ inputs.* / github.* / steps.* }} inside PowerShell double-qu
       not re.search(r'"\$\{\{\s*(?:inputs|github|steps)\.[^}]+\}\}"', _rel_yml),
       re.findall(r'"\$\{\{\s*(?:inputs|github|steps)\.[^}]+\}\}"', _rel_yml))
 check("H-01b release.yml validates strict vX.Y.Z tag pattern",
-      "^v\\d+\\.\\d+\\.\\d+$" in _rel_yml)
+      "^v\\d+\\.\\d+\\.\\d+$" in _rel_yml or "^v[0-9]+\\.[0-9]+\\.[0-9]+$" in _rel_yml)
 
 # ================================================================ H-02 & H-03 bat scripts
 print("[H-02][H-03] allow-firewall.bat and start-qoder-proxy.bat injection & quoting fixes")

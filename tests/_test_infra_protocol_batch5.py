@@ -158,41 +158,37 @@ check("start-qoder-proxy.sh aligns default safety guards with start-qoder-proxy.
 
 _tests_yml = open(os.path.join(ROOT, ".github", "workflows", "tests.yml"), encoding="utf-8").read()
 _rel_yml = open(os.path.join(ROOT, ".github", "workflows", "release.yml"), encoding="utf-8").read()
-check("tests.yml includes tsc, eslint, desktop-compile, and manifest/package.json version-assert",
+check("tests.yml includes tsc, eslint, bump_version version-assert and drops desktop-compile",
       "tsc --noEmit" in _tests_yml and "npx eslint ." in _tests_yml
-      and "desktop-compile:" in _tests_yml and "qoder2api.manifest" in _tests_yml
-      and "web/package.json" in _tests_yml)
-check("release.yml pins pywebview and validates manifest + web/package.json versions",
-      ("pywebview==5.4" in _rel_yml or "pywebview>=5.3,<6" in _rel_yml)
-      and "qoder2api.manifest" in _rel_yml
-      and "web\\package.json" in _rel_yml)
+      and "bump_version.py --check" in _tests_yml
+      and "desktop-compile:" not in _tests_yml)
+check("release.yml validates via bump_version.py and packages pure-web portable zip + update tarball",
+      "bump_version.py --check" in _rel_yml
+      and "-portable" in _rel_yml
+      and "-update.tar.gz" in _rel_yml
+      and "pywebview" not in _rel_yml
+      and "qoder2apiSetup.exe" not in _rel_yml)
 
-# Live cross-file version check across all 4 sources
-_cs = open(os.path.join(ROOT, "windows", "desktop", "qoder2api.cs"), encoding="utf-8").read()
-_man = open(os.path.join(ROOT, "windows", "desktop", "qoder2api.manifest"), encoding="utf-8").read()
+# Live cross-file version check across qoder_proxy.py and web/package.json
 _wpkg = json.load(open(os.path.join(ROOT, "web", "package.json"), encoding="utf-8"))
-_m_cs = re.search(r'AssemblyVersion\("([^"]+)"\)', _cs)
-_m_man = re.search(r'assemblyIdentity\s+version="([^"]+)"', _man)
-check("all 4 version sources match (qoder_proxy.VERSION, qoder2api.cs, manifest, web/package.json)",
-      _m_cs and _m_man and _m_cs.group(1) == P.VERSION + ".0"
-      and _m_man.group(1) == P.VERSION + ".0" and _wpkg["version"] == P.VERSION,
-      (P.VERSION, _m_cs and _m_cs.group(1), _m_man and _m_man.group(1), _wpkg.get("version")))
+check("version sources match (qoder_proxy.VERSION and web/package.json)",
+      _wpkg["version"] == P.VERSION,
+      (P.VERSION, _wpkg.get("version")))
 
 _deploy_doc = open(os.path.join(ROOT, "docs", "deployment.md"), encoding="utf-8").read()
 _env_ex = open(os.path.join(ROOT, "web", ".env.example"), encoding="utf-8").read()
 _webui_md = open(os.path.join(ROOT, "WEBUI.md"), encoding="utf-8").read()
-_desk_md = open(os.path.join(ROOT, "windows", "desktop", "README.md"), encoding="utf-8").read()
-check("documentation & template drift fixed (no start-qoder-proxy-lan.bat, port 8790, Python 3.9+, desktop icon/devtools)",
+check("documentation & template drift fixed (no start-qoder-proxy-lan.bat, port 8790, Python 3.9+, no desktop exe)",
       "start-qoder-proxy-lan.bat" not in _deploy_doc
       and "8790" in _env_ex and "7864" not in _env_ex and "FastAPI" not in _env_ex
-      and "Python 3.9+" in _webui_md and "原创双环 Q 图标" in _desk_md and "--devtools" in _desk_md)
+      and "Python 3.9+" in _webui_md and "qoder2api.exe" not in _webui_md)
 
 # ---------------------------------------------------------------- 6) DNS transient failover & aligned INTL default gateway
 print("[6] DNS transient failover, launcher INTL gateway default & SSRF preservation")
-check("qoder2api.cs and start-qoder-proxy.bat default QD_INTL_GATEWAY to https://api.qoder.sh",
-      'SetEnvDefault(envMap, "QD_INTL_GATEWAY", "https://api.qoder.sh");' in _cs
-      and 'QD_INTL_GATEWAY=https://api.qoder.sh' in _start_bat
-      and "api1.qoder.sh" not in _cs and "api1.qoder.sh" not in _start_bat)
+check("start-qoder-proxy.bat defaults QD_INTL_GATEWAY to https://api.qoder.sh and supports QD_NO_OPEN browser launch",
+      'QD_INTL_GATEWAY=https://api.qoder.sh' in _start_bat
+      and "api1.qoder.sh" not in _start_bat
+      and 'if not "%QD_NO_OPEN%"=="1" start "" "http://127.0.0.1:%PORT%/"' in _start_bat)
 
 _dns_err = ValueError("cannot resolve URL host 'api.qoder.sh': [Errno 11001] getaddrinfo failed")
 _dns_err.__cause__ = socket.gaierror(11001, "getaddrinfo failed")
@@ -513,28 +509,7 @@ with mock.patch.object(socket, "getaddrinfo", side_effect=_fake_gai_priv), \
 check("http_json does NOT retry SSRF private-IP rejection (fails on attempt 1)",
       _ssrf_blocked and _ssrf_calls[0] == 1, (_ssrf_blocked, _ssrf_calls[0]))
 
-# ---------------------------------------------------------------- 7) Single-file Windows Setup installer invariants
-print("[7] Single-file Windows installer (qoder2apiSetup.exe) & CI invariants")
-_setup_cs = open(os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.cs"), encoding="utf-8").read()
-_setup_man = open(os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.manifest"), encoding="utf-8").read()
-_setup_ps1 = open(os.path.join(ROOT, "windows", "installer", "build-setup.ps1"), encoding="utf-8").read()
-_m_scs = re.search(r'AssemblyVersion\("([^"]+)"\)', _setup_cs)
-_m_sman = re.search(r'assemblyIdentity\s+version="([^"]+)"', _setup_man)
-check("qoder2apiSetup.cs and manifest versions match qoder_proxy.VERSION",
-      _m_scs and _m_sman and _m_scs.group(1) == P.VERSION + ".0" and _m_sman.group(1) == P.VERSION + ".0",
-      (P.VERSION, _m_scs and _m_scs.group(1), _m_sman and _m_sman.group(1)))
-check("qoder2apiSetup.cs enforces Zip-Slip path boundary, stdin password piping & accounts/logs preservation",
-      "StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase)" in _setup_cs
-      and "RedirectStandardInput = true" in _setup_cs
-      and 'normRel.StartsWith("accounts/"' in _setup_cs
-      and "ContainsPathWithBoundary(" in _setup_cs)
-check("build-setup.ps1 verifies official Python embeddable SHA-256 and patches python*._pth with '..'",
-      "PythonSha256" in _setup_ps1 and "SHA-256 mismatch" in _setup_ps1 and 'python*._pth' in _setup_ps1)
-check("release.yml and tests.yml integrate qoder2apiSetup.exe build, compile smoke & version assert",
-      "build-setup.ps1" in _rel_yml and "qoder2apiSetup.exe" in _rel_yml
-      and "qoder2apiSetup.cs" in _tests_yml and "qoder2apiSetup.manifest" in _tests_yml)
-
-# ---------------------------------------------------------------- 8) Global outbound proxy settings & hot-reload
+# ---------------------------------------------------------------- 7) Global outbound proxy settings & hot-reload
 print("[8] Global outbound proxy settings (direct / system / custom / env) & credential preservation")
 import tempfile
 import shutil

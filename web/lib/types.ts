@@ -960,7 +960,7 @@ export interface UpdateLogLine {
   text: string;
 }
 
-export type InstallMode = 'windows_installer' | 'windows_portable' | 'source' | 'docker';
+export type InstallMode = 'source' | 'docker';
 
 export interface UpdateStatus {
   available: boolean;
@@ -1033,7 +1033,6 @@ export interface ManagerVersion extends VersionSide {
    * 只会拿到 404，界面要**先说清楚**。`null` = 未知（旧缓存）。
    */
   assets_ready: boolean | null;
-  installer_ready?: boolean;
   install_mode?: InstallMode;
   can_apply?: boolean;
   blocked_reasons?: string[];

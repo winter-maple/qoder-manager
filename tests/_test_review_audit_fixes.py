@@ -322,16 +322,14 @@ check("M5a _RESTART_TRAMPOLINE declares Win32 OpenProcess restype=wintypes.HANDL
       and "k32.CloseHandle.argtypes" in U._RESTART_TRAMPOLINE)
 
 with U._LOCK:
-    _orig_proc = U._STATE.get("installer_proc")
-    U._STATE["installer_proc"] = "sentinel-proc"
+    _orig_last = U._STATE.get("last")
+    U._STATE["last"] = {"to": "9.9.9"}
 try:
-    check("M5b qoder_updater.installer_proc() and clear_installer_proc() work under _LOCK",
-          U.installer_proc() == "sentinel-proc"
-          and (U.clear_installer_proc() is None)
-          and U.installer_proc() is None)
+    check("M5b qoder_updater.state() reads state safely under _LOCK without installer_proc",
+          U.state()["last"] == {"to": "9.9.9"} and not hasattr(U, "installer_proc"))
 finally:
     with U._LOCK:
-        U._STATE["installer_proc"] = _orig_proc
+        U._STATE["last"] = _orig_last
 
 with mock.patch.object(MI, "run_runtime_info", return_value={}), \
      mock.patch.object(MI, "runtime_info_exe", return_value=""):

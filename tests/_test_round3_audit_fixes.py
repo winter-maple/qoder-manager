@@ -37,7 +37,6 @@ declare_suite(
         "qoder_anthropic.py",
         "qoder_wb_compat.py",
         "qoder_pricing.py",
-        "windows/installer/qoder2apiSetup.cs",
     ],
 )
 
@@ -275,56 +274,6 @@ with tempfile.TemporaryDirectory(prefix="r3-quota-") as _qtmp:
         P.USAGE_DIR = _orig_usage_dir
         P.USAGE_LOG = _orig_usage_log
         P.USAGE_SUMMARY = _orig_usage_sum
-
-
-# ----------------------------------------------------------------------------
-# [P1-4] Windows installer directory guard & manifest-driven uninstaller
-# ----------------------------------------------------------------------------
-print("[P1-4] Windows installer & uninstaller path boundary + manifest safety")
-_setup_path = os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.cs")
-_setup_src = open(_setup_path, encoding="utf-8").read()
-_ps_match = re.search(r'string psScript = @"([\s\S]*?)";', _setup_src)
-check("P1-4a extracted embedded uninstall.ps1 template", _ps_match is not None)
-_ps_script = _ps_match.group(1).replace('""', '"') if _ps_match else ""
-
-check("P1-4b installer validates directory in both RunInstall and OnInstallClick",
-      "ValidateInstallDir(" in _setup_src
-      and _setup_src.count("ValidateInstallDir(") >= 3)
-check("P1-4c installer writes install-manifest.txt",
-      "WriteInstallManifest(" in _setup_src and "install-manifest.txt" in _ps_script)
-check("P1-4d uninstall.ps1 removes unbounded StartsWith($norm)/IndexOf($norm), recursive Get-ChildItem wipe, and rmdir /s /q",
-      "StartsWith($norm," not in _ps_script
-      and "IndexOf($norm," not in _ps_script
-      and "Get-ChildItem -LiteralPath $InstallDir -Force | ForEach-Object" not in _ps_script
-      and "rmdir /s /q" not in _ps_script
-      and "StartsWith($normPrefix," in _ps_script
-      and "Test-PathBoundaryMatch" in _ps_script)
-
-if sys.platform == "win32":
-    _ps_check = (
-        "$src = Get-Content -Raw -Encoding UTF8 '" + _setup_path.replace("'", "''") + "'; "
-        "$m = [regex]::Match($src, 'string psScript = @\"([\\s\\S]*?)\";'); "
-        "$ps = $m.Groups[1].Value.Replace('\"\"', '\"'); "
-        "$t=$null; $e=$null; "
-        "[void][System.Management.Automation.Language.Parser]::ParseInput($ps, [ref]$t, [ref]$e); "
-        "$fn = [regex]::Match($ps, 'function Test-PathBoundaryMatch[\\s\\S]*?\\r?\\n\\}').Value; "
-        "Invoke-Expression $fn; "
-        "$r = @("
-        "$e.Count, "
-        "(Test-PathBoundaryMatch 'C:\\Qoder-dev\\python.exe' 'C:\\Qoder'), "
-        "(Test-PathBoundaryMatch 'C:\\Qoder\\python\\python.exe' 'C:\\Qoder'), "
-        "(Test-PathBoundaryMatch 'python.exe \"C:\\Qoder\\qoder_proxy.py\"' 'C:\\Qoder'), "
-        "(Test-PathBoundaryMatch 'python.exe C:\\Qoder2\\app.py' 'C:\\Qoder')"
-        "); "
-        "Write-Output ($r -join ',')"
-    )
-    _proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command", _ps_check],
-        capture_output=True, text=True, timeout=15,
-    )
-    check("P1-4e PowerShell AST parse clean & boundary matcher rejects sibling dirs",
-          _proc.returncode == 0 and _proc.stdout.strip() == "0,False,True,True,False",
-          (_proc.returncode, _proc.stdout.strip(), _proc.stderr.strip()))
 
 
 # ----------------------------------------------------------------------------

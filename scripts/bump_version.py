@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Unified version checker and bumper for qoder2api.
 
-Keeps every version declaration across Python, C# desktop/installer, XML manifests,
-Next.js package/lockfile, and deployment docs strictly synchronized.
+Keeps every version declaration across Python, Next.js package/lockfile,
+and deployment docs strictly synchronized.
 
 Usage:
     python scripts/bump_version.py --check
@@ -80,40 +80,12 @@ def collect_versions(root):
     )
     _add("qoder_proxy.VERSION", proxy_rel, proxy_ver, proxy_ver)
 
-    # 2. windows/desktop/qoder2api.cs
-    desk_rel = "windows/desktop/qoder2api.cs"
-    desk_txt = _read_text(_p(desk_rel))
-    for attr in ("AssemblyVersion", "AssemblyFileVersion"):
-        v = _extract_regex(desk_txt, r'%s\("([^"]+)"\)' % attr, "%s:%s" % (desk_rel, attr))
-        _add("desktop.%s" % attr, desk_rel, v, v[:-2] if v.endswith(".0") else v)
-
-    # 3. windows/desktop/qoder2api.manifest
-    dman_rel = "windows/desktop/qoder2api.manifest"
-    dman_v = _extract_regex(
-        _read_text(_p(dman_rel)), r'assemblyIdentity\s+version="([^"]+)"', dman_rel
-    )
-    _add("desktop.manifest", dman_rel, dman_v, dman_v[:-2] if dman_v.endswith(".0") else dman_v)
-
-    # 4. windows/installer/qoder2apiSetup.cs
-    setup_rel = "windows/installer/qoder2apiSetup.cs"
-    setup_txt = _read_text(_p(setup_rel))
-    for attr in ("AssemblyVersion", "AssemblyFileVersion"):
-        v = _extract_regex(setup_txt, r'%s\("([^"]+)"\)' % attr, "%s:%s" % (setup_rel, attr))
-        _add("installer.%s" % attr, setup_rel, v, v[:-2] if v.endswith(".0") else v)
-
-    # 5. windows/installer/qoder2apiSetup.manifest
-    sman_rel = "windows/installer/qoder2apiSetup.manifest"
-    sman_v = _extract_regex(
-        _read_text(_p(sman_rel)), r'assemblyIdentity\s+version="([^"]+)"', sman_rel
-    )
-    _add("installer.manifest", sman_rel, sman_v, sman_v[:-2] if sman_v.endswith(".0") else sman_v)
-
-    # 6. web/package.json
+    # 2. web/package.json
     pkg_rel = "web/package.json"
     pkg_v = str(json.loads(_read_text(_p(pkg_rel))).get("version") or "")
     _add("web/package.json", pkg_rel, pkg_v, pkg_v)
 
-    # 7. web/package-lock.json
+    # 3. web/package-lock.json
     lock_rel = "web/package-lock.json"
     lock_data = json.loads(_read_text(_p(lock_rel)))
     lock_root = str(lock_data.get("version") or "")
@@ -121,7 +93,7 @@ def collect_versions(root):
     _add("web/package-lock.json:version", lock_rel, lock_root, lock_root)
     _add("web/package-lock.json:packages['']", lock_rel, lock_pkg, lock_pkg)
 
-    # 8. docs/deployment.md (pinned tag row)
+    # 4. docs/deployment.md (pinned tag row)
     dep_rel = "docs/deployment.md"
     dep_txt = _read_text(_p(dep_rel))
     dep_v = _extract_regex(dep_txt, r"\|\s*`(\d+\.\d+\.\d+)`\s*\|\s*固定版本", dep_rel)
@@ -147,8 +119,6 @@ def check_versions(root, expected_tag="", require_changelog=False):
     for slot, rel, actual, norm in slots:
         if norm != base:
             errors.append("%s (%s) = %s (normalized %s) != %s" % (slot, rel, actual, norm, base))
-        if slot.startswith(("desktop.", "installer.")) and actual != ("%s.0" % base):
-            errors.append("%s (%s) = %s != %s.0" % (slot, rel, actual, base))
     if expected_tag:
         want = _normalize_version(expected_tag)
         if want != base:
@@ -160,7 +130,6 @@ def check_versions(root, expected_tag="", require_changelog=False):
 
 def bump_versions(root, new_version, dry_run=False):
     ver = _normalize_version(new_version)
-    ver4 = "%s.0" % ver
     m = SEMVER_RE.match(ver)
     minor = "%s.%s" % (m.group(1), m.group(2))
 
@@ -186,31 +155,7 @@ def bump_versions(root, new_version, dry_run=False):
         ),
     )
 
-    # 2 & 4. C# desktop + installer
-    for cs_rel in ("windows/desktop/qoder2api.cs", "windows/installer/qoder2apiSetup.cs"):
-        def _upd_cs(s, _rel=cs_rel):
-            s = _replace_regex_exact(
-                s, r'(AssemblyVersion\(")([^"]+)("\))',
-                lambda g: g.group(1) + ver4 + g.group(3), _rel + ":AssemblyVersion"
-            )
-            s = _replace_regex_exact(
-                s, r'(AssemblyFileVersion\(")([^"]+)("\))',
-                lambda g: g.group(1) + ver4 + g.group(3), _rel + ":AssemblyFileVersion"
-            )
-            return s
-        _apply(cs_rel, _upd_cs)
-
-    # 3 & 5. XML manifests
-    for man_rel in ("windows/desktop/qoder2api.manifest", "windows/installer/qoder2apiSetup.manifest"):
-        _apply(
-            man_rel,
-            lambda s, _rel=man_rel: _replace_regex_exact(
-                s, r'(assemblyIdentity\s+version=")([^"]+)(")',
-                lambda g: g.group(1) + ver4 + g.group(3), _rel
-            ),
-        )
-
-    # 6. web/package.json
+    # 2. web/package.json
     _apply(
         "web/package.json",
         lambda s: _replace_regex_exact(
@@ -219,7 +164,7 @@ def bump_versions(root, new_version, dry_run=False):
         ),
     )
 
-    # 7. web/package-lock.json (root version + packages[""].version only)
+    # 3. web/package-lock.json (root version + packages[""].version only)
     def _upd_lock(s):
         s = _replace_regex_exact(
             s, r'(\A\{\s*\r?\n\s*"name"\s*:\s*"qoder2api-web"\s*,\s*\r?\n\s*"version"\s*:\s*")([^"]+)(")',
@@ -233,7 +178,7 @@ def bump_versions(root, new_version, dry_run=False):
 
     _apply("web/package-lock.json", _upd_lock)
 
-    # 8. docs/deployment.md (minor series + fixed tag rows)
+    # 4. docs/deployment.md (minor series + fixed tag rows)
     def _upd_dep(s):
         s = _replace_regex_exact(
             s, r'(\|\s*`)(\d+\.\d+)(`\s*\|\s*)(\d+\.\d+)(\.x 系列的最新版)',

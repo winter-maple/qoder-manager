@@ -37,7 +37,6 @@ declare_suite(
         "qoder_http_pool.py",
         "qoder_routing.py",
         "qoder_updater.py",
-        "windows/installer/qoder2apiSetup.cs",
         "CHANGELOG.md",
         "Dockerfile",
         ".github/workflows/release.yml",
@@ -495,15 +494,9 @@ with tempfile.TemporaryDirectory(prefix="p1-http-") as td:
 
 
 # ==========================================================================
-# 7) Installer ACL/reparse/legacy cleanup, CHANGELOG dedup & CI workflow gates
+# 7) CHANGELOG dedup & CI workflow gates
 # ==========================================================================
-print("[P1-7] Installer, CHANGELOG & CI workflow gates")
-_setup_cs = io.open(os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.cs"), encoding="utf-8").read()
-check("qoder2apiSetup.cs guards reparse points, tightens ACLs & cleans legacy QoderManager files",
-      "IsReparsePoint" in _setup_cs
-      and "RestrictDirectoryAclToCurrentUser" in _setup_cs
-      and "QoderManager.exe" in _setup_cs)
-
+print("[P1-7] CHANGELOG & CI workflow gates")
 _changelog = io.open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8").read()
 _v11_headings = re.findall(r"^##\s+v1\.1\.\d+\b", _changelog, re.M)
 check("CHANGELOG.md has no duplicate ## v1.1.x headings",
@@ -522,7 +515,7 @@ check("release.yml gates on tsc/eslint/Python tests, uses least-privilege publis
       and "npx eslint ." in _rel_yml
       and "tests/run_all.py" in _rel_yml
       and "publish-release:" in _rel_yml
-      and "--repo $repo" in _rel_yml
+      and ('--repo "$repo"' in _rel_yml or "--repo $repo" in _rel_yml)
       and "GH_REPO: ${{ github.repository }}" in _rel_yml
       and "concurrency:" in _rel_yml
       and bool(re.search(r"actions/checkout@(?:v7|[0-9a-f]{40}\s*#\s*v7\b)", _rel_yml)))

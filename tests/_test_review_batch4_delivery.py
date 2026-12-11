@@ -38,9 +38,6 @@ declare_suite(__file__, [
     "stop-qoder-proxy.bat",
     "stop-qoder-proxy.sh",
     "allow-firewall.sh",
-    "windows/desktop/qoder2api.cs",
-    "windows/installer/qoder2apiSetup.cs",
-    "windows/installer/build-setup.ps1",
 ])
 
 
@@ -61,8 +58,8 @@ class _FakeResponse:
 
 # ================================================================ 1) H-18 qoder_updater.py
 print("[1] H-18 qoder_updater: deterministic update tarball, checksums, URL/redirect/size guards, restart")
-check("PROTECTED_TOP protects desktop-runtime, desktop-data, umid, .env",
-      all(k in UPD.PROTECTED_TOP for k in ("desktop-runtime", "desktop-data", "umid", ".env")))
+check("PROTECTED_TOP protects umid, .env, accounts, python, backups",
+      all(k in UPD.PROTECTED_TOP for k in ("umid", ".env", "accounts", "python", "backups")))
 check("COPY_SUFFIXES includes .webmanifest", ".webmanifest" in UPD.COPY_SUFFIXES)
 
 _rel_data = {
@@ -92,8 +89,7 @@ check("_parse_release_payload selects deterministic -update.tar.gz asset and tar
 
 _fake_hash = "a" * 64
 _sums_txt = (
-    ("b" * 64) + "  qoder2api-v1.2.3-windows-x64.zip\n"
-    + ("c" * 64) + "  qoder2apiSetup.exe\n"
+    ("b" * 64) + "  qoder2api-v1.2.3-portable.zip\n"
     + _fake_hash + "  qoder2api-v1.2.3-update.tar.gz\n"
 ).encode("utf-8")
 with mock.patch.object(UPD.urllib.request, "urlopen", return_value=_FakeResponse(_sums_txt)):
@@ -281,10 +277,10 @@ check("Dockerfile pins QODERCLI_VERSION, installs su-exec, keeps /app code root-
       and 'ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]' in _docker)
 
 _dignore = open(os.path.join(ROOT, ".dockerignore"), encoding="utf-8").read()
-check(".dockerignore excludes web/node_modules, web/.next, web/out, dist, desktop-runtime, tests, .env.*, *.exe",
+check(".dockerignore excludes web/node_modules, web/.next, web/out, dist, backups, tests, .env.*, *.exe",
       all(p in _dignore for p in (
           "web/node_modules/", "web/.next/", "web/out/", "dist/",
-          "desktop-runtime/", "desktop-data/", "backups/", "tests/", "*.exe", ".env.*",
+          "backups/", "tests/", "*.exe", ".env.*",
       )))
 
 _dpub = open(os.path.join(ROOT, ".github", "workflows", "docker-publish.yml"), encoding="utf-8").read()
@@ -297,21 +293,17 @@ check("docker-publish.yml gates :latest on stable v* tag and smoke-tests bind mo
 
 _rel_yml = open(os.path.join(ROOT, ".github", "workflows", "release.yml"), encoding="utf-8").read()
 _tests_yml = open(os.path.join(ROOT, ".github", "workflows", "tests.yml"), encoding="utf-8").read()
-check("release.yml pins pywebview==5.4, checks AssemblyVersion + AssemblyFileVersion fail-closed",
-      '"pywebview==5.4"' in _rel_yml
-      and "-notmatch 'AssemblyVersion" in _rel_yml
-      and "-notmatch 'AssemblyFileVersion" in _rel_yml
-      and "$csContent -match 'AssemblyVersion" not in _rel_yml)
-check("release.yml builds deterministic update tarball, hashes into SHA256SUMS.txt, and uploads to Release",
-      "qoder2api-$tag-update.tar.gz" in _rel_yml
-      and "$updateTarHash  $updateTarName" in _rel_yml
-      and "UPDATE_TAR_PATH" in _rel_yml
-      and "$updateTarPath" in _rel_yml)
-check("tests.yml pins pywebview==5.4 and checks AssemblyVersion + AssemblyFileVersion fail-closed",
-      '"pywebview==5.4"' in _tests_yml
-      and "AssemblyFileVersion" in _tests_yml
-      and '[ -z "$DESK" ] || [ "$DESK"' in _tests_yml
-      and '[ -z "$SETUP_FILE" ] || [ "$SETUP_FILE"' in _tests_yml)
+check("release.yml validates via bump_version.py and builds portable zip + deterministic update tarball + SHA256SUMS.txt",
+      "bump_version.py --check" in _rel_yml
+      and "qoder2api-{tag}-portable" in _rel_yml
+      and "qoder2api-{tag}-update.tar.gz" in _rel_yml
+      and "SHA256SUMS.txt" in _rel_yml
+      and "UPDATE_TAR_NAME" in _rel_yml
+      and "pywebview" not in _rel_yml)
+check("tests.yml checks cross-file versions via bump_version.py and omits Windows desktop compile job",
+      "bump_version.py --check" in _tests_yml
+      and "desktop-compile:" not in _tests_yml
+      and "pywebview" not in _tests_yml)
 
 
 # ================================================================ 4) Shell & BAT scripts
@@ -349,75 +341,5 @@ check("allow-firewall.sh validates port 1..65535 and checks firewall command exi
       and "if ! firewall-cmd --permanent" in _fw_sh
       and "if ! nft add rule" in _fw_sh
       and "if ! iptables -I INPUT" in _fw_sh)
-
-
-# ================================================================ 5) Windows Desktop qoder2api.cs
-print("[5] Windows Desktop qoder2api.cs: popup lockdown, desktop-data folder, supervisor locking & PID match")
-_desk_cs = open(os.path.join(ROOT, "windows", "desktop", "qoder2api.cs"), encoding="utf-8").read()
-check("qoder2api.cs locks down NewWindowRequested unconditionally, hooks FrameNavigationStarting, uses AbsoluteUri",
-      "core.FrameNavigationStarting += OnFrameNavigationStarting;" in _desk_cs
-      and "private void OnFrameNavigationStarting(" in _desk_cs
-      and "e.Handled = true;" in _desk_cs[_desk_cs.index("private void OnNewWindowRequested"):_desk_cs.index("private void OnNewWindowRequested") + 400]
-      and "parsed.AbsoluteUri" in _desk_cs)
-check("qoder2api.cs moves WebView2 UserDataFolder out of logs\\ to desktop-data\\webview2",
-      'Path.Combine(_repoDir, "desktop-data", "webview2")' in _desk_cs
-      and "desktop-webview2" not in _desk_cs)
-check("GatewaySupervisor serializes ops with SemaphoreSlim, watches hProcess exit, and checks h.Pid == spawnedPid",
-      "SemaphoreSlim _opLock = new SemaphoreSlim(1, 1);" in _desk_cs
-      and "WaitForSingleObject(hProcess, 0)" in _desk_cs
-      and "GetExitCodeProcess(hProcess, out exitCode)" in _desk_cs
-      and "h.Pid == spawnedPid" in _desk_cs)
-check("qoder2api.cs scopes single-instance mutex by exeDir+port and keeps CLI --port non-persistent",
-      "ComputeInstanceScopeHash(" in _desk_cs
-      and "int effectivePort = portOverride > 0 ? portOverride : prefs.Port;" in _desk_cs
-      and "if (portOverride > 0) prefs.Port = portOverride;" not in _desk_cs[_desk_cs.index("private static int RunDesktopUi"):])
-
-
-# ================================================================ 6) H-21 qoder2apiSetup.cs & build-setup.ps1
-print("[6] H-21 Windows Setup: pre-validation, staging+rollback, panel_password_default, uninstall order, build-setup.ps1")
-_setup_cs = open(os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.cs"), encoding="utf-8").read()
-_build_ps1 = open(os.path.join(ROOT, "windows", "installer", "build-setup.ps1"), encoding="utf-8").read()
-
-check("HasExistingPanelPassword rejects legacy panel_password_default: true",
-      "panel_password_default" in _setup_cs
-      and "ValidatePanelPassword(" in _setup_cs)
-check("RunInstall uses sibling staging + rollback dirs, verifies critical files, and SafeDeleteDir throws IOException",
-      ".qm-staging-" in _setup_cs
-      and ".qm-rollback-" in _setup_cs
-      and "MoveDirectoryWithRetry(" in _setup_cs
-      and "throw new IOException(" in _setup_cs[_setup_cs.index("SafeDeleteDir"):_setup_cs.index("MoveDirectoryWithRetry")])
-check("StopTargetProcesses includes msedgewebview2.exe and narrows python matching to installDir/qoder_proxy.py",
-      "msedgewebview2.exe" in _setup_cs
-      and 'cmd.IndexOf("qoder_proxy.py"' in _setup_cs)
-
-_ps_match = re.search(r'string psScript = @"([\s\S]*?)";', _setup_cs)
-_ps_script = _ps_match.group(1).replace('""', '"') if _ps_match else ""
-check("uninstall.ps1 deletes program files BEFORE removing HKCU Uninstall entry and cleans backups/umid/desktop-data/pid",
-      bool(_ps_script)
-      and _ps_script.index("install-manifest.txt") < _ps_script.index("HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\qoder2api")
-      and "msedgewebview2.exe" in _ps_script
-      and "qoder-proxy.pid" in _ps_script
-      and "'backups','umid','desktop-data'" in _ps_script)
-
-check("build-setup.ps1 asserts AssemblyFileVersion fail-closed and preserves developer HKCU Uninstall registry on VerifySilentInstall",
-      "-notmatch 'AssemblyFileVersion" in _build_ps1
-      and "--no-register" in _build_ps1
-      and "$regBackup" in _build_ps1)
-
-if sys.platform == "win32":
-    # Verify embedded uninstall.ps1 PowerShell AST has 0 syntax errors
-    _ast_cmd = (
-        "$src = Get-Content -Raw -Encoding UTF8 '" + os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.cs").replace("'", "''") + "'; "
-        "$m = [regex]::Match($src, 'string psScript = @\"([\\s\\S]*?)\";'); "
-        "$ps = $m.Groups[1].Value.Replace('\"\"', '\"'); "
-        "$t=$null; $e=$null; "
-        "[void][System.Management.Automation.Language.Parser]::ParseInput($ps, [ref]$t, [ref]$e); "
-        "Write-Output $e.Count"
-    )
-    _ast_res = subprocess.run(["powershell.exe", "-NoProfile", "-Command", _ast_cmd],
-                              capture_output=True, text=True, timeout=15)
-    check("embedded uninstall.ps1 passes PowerShell AST syntax check with 0 errors",
-          _ast_res.returncode == 0 and _ast_res.stdout.strip() == "0",
-          (_ast_res.returncode, _ast_res.stdout.strip(), _ast_res.stderr.strip()))
 
 finish()

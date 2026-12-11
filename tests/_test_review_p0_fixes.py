@@ -46,7 +46,6 @@ declare_suite(__file__, [
     "qoder_scheduler.py",
     "qoder_updater.py",
     "qoder_wb_compat.py",
-    "windows/installer/qoder2apiSetup.cs",
     "web/components/common/settings/SystemUpdateCard.tsx",
 ])
 
@@ -308,16 +307,16 @@ try:
           and "blockedRaw.includes('lookup_failed')" in _card_src)
 
     # =========================================================================
-    # P0-8: Hot-update anti-wedge sync, obsolete file cleanup & C# status order
+    # P0-8: Hot-update persisted status & tarball obsolete file cleanup
     # =========================================================================
-    print("[P0-8] Hot-update anti-wedge, tarball obsolete cleanup & installer fixes")
+    print("[P0-8] Hot-update persisted status & tarball obsolete cleanup")
     _upd_dir = os.path.join(TMP, "upd_app")
     os.makedirs(os.path.join(_upd_dir, "logs"), exist_ok=True)
     _status_file = os.path.join(_upd_dir, "logs", "update-status.json")
     UP.write_persisted_status(_status_file, {
-        "ok": False, "running": False, "step": "failed", "mode": "windows_installer",
+        "ok": False, "running": False, "step": "failed", "mode": "source",
         "error": "disk full", "rolled_back": True, "finished_at": int(time.time()),
-        "logs": ["Install failed: disk full"],
+        "logs": ["Update failed: disk full"],
     })
     _px_stub = types.SimpleNamespace(
         VERSION="1.1.4",
@@ -330,17 +329,17 @@ try:
     )
     with WB._UPDATE_JOB_LOCK:
         WB._UPDATE_JOB.update({
-            "running": True, "ok": None, "step": "launching_installer",
-            "mode": "windows_installer", "from_version": "1.1.4", "to_version": "1.1.5",
-            "logs": [], "started_at": int(time.time()), "finished_at": None,
-            "duration": None, "pid": 99999, "error": "", "restarting": True,
-            "rolled_back": False, "touched": True,
+            "running": False, "ok": None, "step": "",
+            "mode": "", "from_version": "", "to_version": "",
+            "logs": [], "started_at": None, "finished_at": None,
+            "duration": None, "pid": None, "error": "", "restarting": False,
+            "rolled_back": False, "touched": False,
         })
     _st_payload = WB._build_update_status_payload(_px_stub)
-    check("P0-8a _build_update_status_payload reconciles persisted installer failure (no permanent 409 wedge)",
+    check("P0-8a _build_update_status_payload reports persisted source failure cleanly",
           _st_payload["running"] is False and _st_payload["ok"] is False
           and _st_payload["step"] == "failed" and _st_payload["error"] == "disk full"
-          and WB._UPDATE_JOB["running"] is False,
+          and _st_payload["rolled_back"] is True,
           _st_payload)
 
     # Tarball apply_update removes obsolete qoder_*.py & stale web/out/* files
@@ -388,20 +387,10 @@ try:
         else:
             os.environ["QD_UPDATE_ALLOW_UNVERIFIED"] = _orig_unver
 
-    # Legacy POST /update/apply rejects windows_installer & does not restart on noop
+    # Legacy POST /update/apply skips restart on noop
     _px_src = read_proxy_sources()
-    check("P0-8c legacy POST /update/apply blocks windows_installer and skips restart on noop",
-          bool(re.search(r'detect_install_mode\((?:r\.)?APP_ROOT\) == "windows_installer"', _px_src))
-          and 'if res.get("noop"):' in _px_src)
-
-    # C# installer writes status before launching & prunes prior manifest obsolete files
-    _cs_src = open(os.path.join(ROOT, "windows", "installer", "qoder2apiSetup.cs"), encoding="utf-8").read()
-    _idx_write = _cs_src.find("WriteSilentStatus(opts.StatusFile, true, dir,")
-    _idx_launch = _cs_src.find("if (opts.LaunchAfterInstall && File.Exists(exePath))")
-    check("P0-8d qoder2apiSetup.cs writes terminal status BEFORE launching new exe, uses File.Replace, and prunes obsolete manifest files",
-          _idx_write > 0 and _idx_launch > _idx_write
-          and "File.Replace(tmp, full, null, true)" in _cs_src
-          and "ReadPriorLooseManifestEntries" in _cs_src)
+    check("P0-8c legacy POST /update/apply skips restart on noop",
+          'if res.get("noop"):' in _px_src)
 
 finally:
     shutil.rmtree(TMP, ignore_errors=True)

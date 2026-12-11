@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _suite_head import *  # noqa: F401,F403
 
 P, A = bootstrap()
-declare_suite(__file__, ["qoder_proxy.py", "windows/desktop/qoder2api.cs"])
+declare_suite(__file__, ["qoder_proxy.py"])
 
 
 def _free_port():
@@ -122,14 +122,5 @@ with tempfile.TemporaryDirectory(prefix="qd-start-fast-") as _tmp:
     check("gateway startup completes fast (< 5s, no synchronous DNS/clock-skew block)",
           _ready_elapsed is not None and _ready_elapsed < 5.0,
           _ready_elapsed)
-
-
-# 3) Desktop shell avoids duplicate log tee and allows ample readiness headroom
-print("[3] qoder2api.cs sets QD_LOG_REDIRECTED=1 and 25s readiness headroom")
-_desktop_src = open(os.path.join(ROOT, "windows", "desktop", "qoder2api.cs"), encoding="utf-8").read()
-check("qoder2api.cs sets QD_LOG_REDIRECTED=1 to prevent duplicate gateway log lines",
-      'envMap["QD_LOG_REDIRECTED"] = "1";' in _desktop_src)
-check("qoder2api.cs waits up to 25s for gateway readiness",
-      "sw.ElapsedMilliseconds < 25000" in _desktop_src)
 
 finish()

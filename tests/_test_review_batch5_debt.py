@@ -176,7 +176,7 @@ check("qoder_catalog.resolve_upstream_key falls back to parenthetical display na
       bool(_expect_key) and _paren_key == _expect_key, (_expect_key, _paren_key))
 
 _readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
-check("README.md aligns 5-language support and desktop direct/system-proxy switching",
+check("README.md aligns 5-language support and outbound direct/system-proxy switching",
       "中英双语" not in _readme
       and "一键切换本机/局域网模式" not in _readme
       and "5 种语言" in _readme

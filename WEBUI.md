@@ -38,7 +38,7 @@ python qoder_proxy.py --set-panel-password
 python qoder_proxy.py --host 127.0.0.1 --port 8790
 ```
 
-浏览器访问 `http://127.0.0.1:8790` 即可进入控制台（Windows 下也可直接运行 `qoder2api.exe` 桌面应用）。
+浏览器访问 `http://127.0.0.1:8790` 即可进入控制台（Windows 下也可直接双击 `start-qoder-proxy.bat` 后台启动并自动打开浏览器）。
 
 ### 3. 本地前端开发热重载（可选）
 

@@ -762,7 +762,6 @@ _update_status_file = _wb_admin._update_status_file
 _update_detect_mode = _wb_admin._update_detect_mode
 _update_blocked_reasons = _wb_admin._update_blocked_reasons
 _format_update_logs = _wb_admin._format_update_logs
-_sync_installer_exit = _wb_admin._sync_installer_exit
 _build_update_status_payload = _wb_admin._build_update_status_payload
 _append_update_log = _wb_admin._append_update_log
 _run_system_update_job = _wb_admin._run_system_update_job

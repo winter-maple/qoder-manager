@@ -21,10 +21,6 @@ import type {InstallMode, UpdateCheck, UpdateStatus} from '@/lib/types';
 
 function modeLabelKey(mode?: InstallMode | string): string {
   switch (mode) {
-    case 'windows_installer':
-      return 'settings.sysUpdateModeInstaller';
-    case 'windows_portable':
-      return 'settings.sysUpdateModePortable';
     case 'docker':
       return 'settings.sysUpdateModeDocker';
     default:
@@ -42,8 +38,6 @@ function stepLabelKey(step: string): string {
       return 'settings.sysUpdateStepVerifying';
     case 'applying':
       return 'settings.sysUpdateStepApplying';
-    case 'launching_installer':
-      return 'settings.sysUpdateStepLaunching';
     case 'restarting':
       return 'settings.sysUpdateStepRestarting';
     case 'rolling_back':
@@ -65,8 +59,6 @@ function blockedReasonKey(reason: string): string {
       return 'settings.sysUpdateBlockedContainer';
     case 'remote':
       return 'settings.sysUpdateBlockedRemote';
-    case 'installer_missing':
-      return 'settings.sysUpdateBlockedInstallerMissing';
     case 'lookup_failed':
       return 'settings.sysUpdateBlockedLookupFailed';
     default:
@@ -165,7 +157,7 @@ export function SystemUpdateCard({
           return;
         }
       } catch {
-        // Expected while desktop installer/gateway is restarting
+        // Expected while gateway is restarting
       }
       if (reconnectAttemptsRef.current >= 60) {
         if (mountedRef.current) {
@@ -187,7 +179,7 @@ export function SystemUpdateCard({
       const st = await systemApi.updateStatus();
       if (!mountedRef.current) return;
       setStatus(st);
-      if (st.restarting || st.step === 'launching_installer' || st.step === 'restarting') {
+      if (st.restarting || st.step === 'restarting') {
         wasRunningRef.current = true;
         scheduleReconnect(st.to_version || '');
         return;
@@ -291,12 +283,9 @@ export function SystemUpdateCard({
           {hasUpdate && canApply && (
             <ConfirmDialog
               title={t('settings.sysUpdateConfirmTitle', {v: String(mgr?.latest || '')})}
-              description={t(
-                installMode === 'windows_installer'
-                  ? 'settings.sysUpdateConfirmDescInstaller'
-                  : 'settings.sysUpdateConfirmDescSource',
-                {v: String(mgr?.latest || '')},
-              )}
+              description={t('settings.sysUpdateConfirmDescSource', {
+                v: String(mgr?.latest || ''),
+              })}
               confirmText={t('settings.sysUpdateBtn')}
               onConfirm={handleStartUpdate}
               trigger={

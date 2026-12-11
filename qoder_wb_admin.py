@@ -389,8 +389,6 @@ def _update_blocked_reasons(px, handler, info=None):
             reasons.append("lookup_failed")
         elif not info.get("has_update"):
             reasons.append("up_to_date")
-        elif mode == "windows_installer" and not info.get("installer_ready", True):
-            reasons.append("installer_missing")
     return (len(reasons) == 0, reasons, mode)
 
 
@@ -413,66 +411,7 @@ def _format_update_logs(raw_logs):
     return out
 
 
-def _sync_installer_exit(px):
-    """Reconcile in-memory _UPDATE_JOB when an async Windows installer exits or times out."""
-    status_file = _update_status_file(px)
-    with _UPDATE_JOB_LOCK:
-        if not (_UPDATE_JOB["touched"] and _UPDATE_JOB["running"]
-                and _UPDATE_JOB["mode"] == "windows_installer"
-                and _UPDATE_JOB["step"] == "launching_installer"):
-            return
-        started_at = _UPDATE_JOB.get("started_at")
-    read_fn = getattr(px.qoder_updater, "read_persisted_status", None)
-    persisted = read_fn(status_file) if callable(read_fn) else None
-    if isinstance(persisted, dict) and persisted.get("running") is False:
-        with _UPDATE_JOB_LOCK:
-            if _UPDATE_JOB["running"] and _UPDATE_JOB["step"] == "launching_installer":
-                _UPDATE_JOB["running"] = False
-                _UPDATE_JOB["restarting"] = False
-                _UPDATE_JOB["ok"] = bool(persisted.get("ok"))
-                _UPDATE_JOB["step"] = str(persisted.get("step") or ("done" if persisted.get("ok") else "failed"))
-                _UPDATE_JOB["error"] = str(persisted.get("error") or "")[:300]
-                _UPDATE_JOB["rolled_back"] = bool(persisted.get("rolled_back"))
-                fin = persisted.get("finished_at") or int(time.time())
-                _UPDATE_JOB["finished_at"] = fin
-                if isinstance(started_at, (int, float)):
-                    _UPDATE_JOB["duration"] = max(0, int(fin - started_at))
-                if persisted.get("logs"):
-                    _UPDATE_JOB["logs"] = _format_update_logs(persisted.get("logs"))
-        return
-    proc_fn = getattr(px.qoder_updater, "installer_proc", None)
-    proc = proc_fn() if callable(proc_fn) else getattr(px.qoder_updater, "_STATE", {}).get("installer_proc")
-    rc = None
-    if proc is not None and callable(getattr(proc, "poll", None)):
-        try:
-            rc = proc.poll()
-        except Exception:
-            rc = None
-    timed_out = isinstance(started_at, (int, float)) and (time.time() - float(started_at)) > 300
-    if rc is not None or timed_out:
-        with _UPDATE_JOB_LOCK:
-            if _UPDATE_JOB["running"] and _UPDATE_JOB["step"] == "launching_installer":
-                _UPDATE_JOB["running"] = False
-                _UPDATE_JOB["restarting"] = False
-                fin = int(time.time())
-                _UPDATE_JOB["finished_at"] = fin
-                if isinstance(started_at, (int, float)):
-                    _UPDATE_JOB["duration"] = max(0, int(fin - started_at))
-                if rc == 0:
-                    _UPDATE_JOB["ok"] = True
-                    _UPDATE_JOB["step"] = "done"
-                else:
-                    _UPDATE_JOB["ok"] = False
-                    _UPDATE_JOB["step"] = "failed"
-                    _UPDATE_JOB["error"] = (
-                        "installer status timed out" if timed_out
-                        else ("installer exited with code %s before restarting gateway" % rc)
-                    )
-                    _UPDATE_JOB["logs"].append({"ts": fin, "level": "error", "text": _UPDATE_JOB["error"]})
-
-
 def _build_update_status_payload(px):
-    _sync_installer_exit(px)
     mode = _update_detect_mode(px)
     in_container = bool(mode == "docker" or px.env_report().get("container"))
     status_file = _update_status_file(px)
@@ -513,7 +452,7 @@ def _build_update_status_payload(px):
             ok = False
             step = "failed"
             restarting = False
-            err = err or "installer status timed out"
+            err = err or "update status timed out"
 
         logs = _format_update_logs(raw_logs)
         duration = None
@@ -591,8 +530,6 @@ def _run_system_update_job(px, install_mode, target_tag=None):
             step = "verifying"
         elif "extract" in low or "backup" in low or "replac" in low:
             step = "applying"
-        elif "launch" in low:
-            step = "launching_installer"
         elif "roll" in low:
             step = "rolling_back"
         elif "check" in low:
@@ -601,75 +538,6 @@ def _run_system_update_job(px, install_mode, target_tag=None):
 
     started = time.time()
     try:
-        if install_mode == "windows_installer":
-            with px._UPDATE_LOCK:
-                res = px.qoder_updater.apply_windows_installer_update(
-                    px.APP_ROOT,
-                    tag=target_tag,
-                    progress=_progress,
-                    status_file=status_file,
-                    register_uninstall=True,
-                )
-            proc = res.get("_proc")
-            ok = bool(res.get("ok"))
-            noop = bool(res.get("noop"))
-            restarting = bool(ok and not noop and res.get("restarting"))
-            logs_tail = []
-            with _UPDATE_JOB_LOCK:
-                _UPDATE_JOB["from_version"] = str(res.get("from") or px.VERSION)
-                _UPDATE_JOB["to_version"] = str(res.get("to") or "")
-                _UPDATE_JOB["pid"] = res.get("pid")
-                _UPDATE_JOB["restarting"] = restarting
-                if ok and noop:
-                    _UPDATE_JOB["running"] = False
-                    _UPDATE_JOB["ok"] = True
-                    _UPDATE_JOB["step"] = "done"
-                    _UPDATE_JOB["finished_at"] = int(time.time())
-                    _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
-                    _UPDATE_JOB["logs"].append({"ts": int(time.time()), "level": "info", "text": "Already up to date"})
-                elif ok:
-                    _UPDATE_JOB["running"] = True
-                    _UPDATE_JOB["ok"] = None
-                    _UPDATE_JOB["step"] = "launching_installer"
-                    _UPDATE_JOB["logs"].append({
-                        "ts": int(time.time()),
-                        "level": "info",
-                        "text": "Installer launched; desktop app and gateway are restarting",
-                    })
-                else:
-                    _UPDATE_JOB["running"] = False
-                    _UPDATE_JOB["ok"] = False
-                    _UPDATE_JOB["step"] = "failed"
-                    _UPDATE_JOB["error"] = str(res.get("error") or "update failed")[:300]
-                    _UPDATE_JOB["finished_at"] = int(time.time())
-                    _UPDATE_JOB["duration"] = max(0, int(time.time() - started))
-                    _UPDATE_JOB["logs"].append({"ts": int(time.time()), "level": "error", "text": _UPDATE_JOB["error"]})
-                logs_tail = [x.get("text") or x.get("msg") or "" for x in _UPDATE_JOB["logs"][-40:]]
-            if not ok:
-                px.qoder_updater.write_persisted_status(status_file, {
-                    "ok": False, "running": False, "step": "failed", "mode": install_mode,
-                    "from": px.VERSION, "to": str(res.get("to") or ""),
-                    "started_at": int(started), "finished_at": int(time.time()),
-                    "error": str(res.get("error") or "update failed")[:300],
-                    "rolled_back": bool(res.get("rolled_back")),
-                    "logs": logs_tail,
-                })
-            elif restarting and proc is not None:
-                def _watch_installer():
-                    for _ in range(15):
-                        time.sleep(0.1)
-                        if proc.poll() is not None:
-                            _sync_installer_exit(px)
-                            return
-                    sched_fn = getattr(px, "schedule_shutdown", None)
-                    if callable(sched_fn) and getattr(px, "_ACTIVE_SERVER", None) is not None:
-                        try:
-                            sched_fn(delay=0.2)
-                        except Exception:
-                            pass
-                threading.Thread(target=_watch_installer, name="qd-installer-watch", daemon=True).start()
-            return
-
         with px._UPDATE_LOCK:
             res = px.qoder_updater.apply_update(px.APP_ROOT, tag=target_tag, progress=_progress)
         ok = bool(res.get("ok"))
@@ -1812,7 +1680,6 @@ def _route_system_update_status_get(wb, px, handler, method, path, query):
 
 
 def _route_system_update_status_delete(wb, px, handler, method, path, query):
-    _sync_installer_exit(px)
     with _UPDATE_JOB_LOCK:
         if _UPDATE_JOB["running"]:
             wb._detail_error(handler, 409, "update is currently running")
@@ -1824,14 +1691,6 @@ def _route_system_update_status_delete(wb, px, handler, method, path, query):
             "pid": None, "error": "", "restarting": False,
             "rolled_back": False, "touched": False,
         })
-    try:
-        clear_proc_fn = getattr(px.qoder_updater, "clear_installer_proc", None)
-        if callable(clear_proc_fn):
-            clear_proc_fn()
-        else:
-            px.qoder_updater._STATE["installer_proc"] = None
-    except Exception:
-        pass
     clear_fn = getattr(px.qoder_updater, "clear_persisted_status", None)
     if callable(clear_fn):
         clear_fn(_update_status_file(px))
@@ -1866,7 +1725,6 @@ def _route_system_update_post(wb, px, handler, method, path, query):
         except Exception as exc:
             wb._detail_error(handler, 400, str(exc))
             return True
-    _sync_installer_exit(px)
     with _UPDATE_JOB_LOCK:
         if _UPDATE_JOB["running"] or px.qoder_updater.state().get("running"):
             wb._detail_error(handler, 409, "another update is already running")
@@ -1919,18 +1777,13 @@ def _route_system_check_update(wb, px, handler, method, path, query):
             latest_ver = str(rel.get("version") or px.VERSION).lstrip("vV")
             cur_t = px.qoder_updater._version_tuple(px.VERSION)
             lat_t = px.qoder_updater._version_tuple(latest_ver)
-            has_installer = bool(str(rel.get("installer_url") or "").strip())
-            has_checksum = bool(
-                str(rel.get("checksums_url") or "").strip()
-                or str(rel.get("installer_sha256_url") or "").strip()
-            )
+            has_checksum = bool(str(rel.get("checksums_url") or "").strip())
             info = {
                 "latest": latest_ver,
                 "has_update": lat_t > cur_t,
                 "url": str(rel.get("url") or "https://github.com/winter-maple/qoder2api/releases"),
                 "error": "",
                 "notes": str(rel.get("release_notes") or "")[:2000],
-                "installer_ready": has_installer and has_checksum,
                 "assets_ready": bool(str(rel.get("tarball") or "").strip()) and has_checksum,
             }
         except Exception as exc:
@@ -1941,7 +1794,6 @@ def _route_system_check_update(wb, px, handler, method, path, query):
                 "url": "https://github.com/winter-maple/qoder2api/releases",
                 "error": "" if is_no_release else str(exc)[:200],
                 "notes": "",
-                "installer_ready": False,
                 "assets_ready": False,
             }
         with _UPDATE_CACHE_LOCK:
@@ -1950,7 +1802,7 @@ def _route_system_check_update(wb, px, handler, method, path, query):
     latest = str(info.get("latest") or px.VERSION)
     has_upd = bool(info.get("has_update"))
     can_apply, blocked_reasons, install_mode = _update_blocked_reasons(px, handler, info)
-    assets_ready = bool(info.get("installer_ready") if install_mode == "windows_installer" else info.get("assets_ready", True))
+    assets_ready = bool(info.get("assets_ready", True))
     handler._json(200, {
         "checked_at": int(now),
         "cached": cached_hit,
@@ -1959,7 +1811,6 @@ def _route_system_check_update(wb, px, handler, method, path, query):
             "error": str(info.get("error") or ""),
             "url": str(info.get("url") or "https://github.com/winter-maple/qoder2api/releases"),
             "assets_ready": assets_ready,
-            "installer_ready": bool(info.get("installer_ready")),
             "install_mode": install_mode,
             "can_apply": can_apply,
             "blocked_reasons": blocked_reasons,
